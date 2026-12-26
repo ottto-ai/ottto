@@ -1017,11 +1017,11 @@ fn codex_counted_alignment_round_trips_a_restart() {
 }
 
 /// [behaviour] A saved state may hold more compaction sizes than this version
-/// keeps. It loads with the newest 64, sends those, and goes on: the next
-/// compaction takes the place of the oldest, and the next state saves 64.
+/// keeps. It loads with the newest 256, sends those, and goes on: the next
+/// compaction takes the place of the oldest, and the next state saves 256.
 #[test]
-fn a_saved_state_with_256_compaction_sizes_keeps_its_newest_64() {
-    const SAVED: usize = 256;
+fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
+    const SAVED: usize = 320;
     let item = |acc: SnapshotAccumulator| {
         let item = acc
             .into_items(owned_rollout(), &at(700), "fp".into(), None)
@@ -1044,22 +1044,19 @@ fn a_saved_state_with_256_compaction_sizes_keeps_its_newest_64() {
     let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
 
     let mut restored = loaded(&staged);
-    assert_eq!(
-        indices(&restored),
-        (193..=256).map(Some).collect::<Vec<_>>()
-    );
+    assert_eq!(indices(&restored), (65..=320).map(Some).collect::<Vec<_>>());
     let first = item(restored.clone());
-    assert_eq!(first.compaction_count, Some(256));
-    assert_eq!(first.compaction_events[0].at, saved[192]);
-    assert_eq!(first.compaction_events[0].before, Some(1_193));
-    assert_eq!(first.compaction_events[0].after, Some(193));
+    assert_eq!(first.compaction_count, Some(320));
+    assert_eq!(first.compaction_events[0].at, saved[64]);
+    assert_eq!(first.compaction_events[0].before, Some(1_065));
+    assert_eq!(first.compaction_events[0].after, Some(65));
 
-    apply_codex_line(&marker_line(400), &mut restored);
+    apply_codex_line(&marker_line(500), &mut restored);
     let next = item(restored.clone());
-    assert_eq!(next.compaction_count, Some(257));
-    assert_eq!(next.compaction_events[..63], first.compaction_events[1..]);
-    assert_eq!(next.compaction_events[63].at, at(400));
-    assert_eq!(next.compaction_events[63].after, None);
+    assert_eq!(next.compaction_count, Some(321));
+    assert_eq!(next.compaction_events[..255], first.compaction_events[1..]);
+    assert_eq!(next.compaction_events[255].at, at(500));
+    assert_eq!(next.compaction_events[255].after, None);
 
     let (_, report, scalars) = reduction.finish_view();
     let view = PreFinalization::new(&restored, report, scalars);

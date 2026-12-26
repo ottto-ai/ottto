@@ -19612,7 +19612,7 @@ fn v6_snapshot_preflight_rejects_invalid_compaction() {
                 request.snapshots[0].compaction_timestamps =
                     vec!["2026-07-20T12:00:00Z".to_string(); MAX_COMPACTION_TIMESTAMPS + 1];
             },
-            "more than 64 compaction_timestamps",
+            "more than 256 compaction_timestamps",
         ),
         (
             |request: &mut SnapshotBatchRequest| {
@@ -19627,7 +19627,7 @@ fn v6_snapshot_preflight_rejects_invalid_compaction() {
                     MAX_COMPACTION_TIMESTAMPS + 1
                 ];
             },
-            "more than 64 compaction_events",
+            "more than 256 compaction_events",
         ),
     ];
     for (mutate, expected) in cases {

@@ -26,7 +26,6 @@ use crate::snapshots::{
     bounded_compaction_events, bounded_compaction_timestamps, LocalContextPoint,
     SnapshotCompactionEvent, SnapshotItem, SnapshotModelUsage, SnapshotSource,
     CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
-    MAX_COMPACTION_TIMESTAMPS,
 };
 use crate::transcript_acquisition::{SourceStamp, StampedFacts};
 
@@ -50,6 +49,8 @@ pub(crate) enum WatermarkPrune {
     Skip,
 }
 const MAX_ACTIVE_SESSIONS: usize = 100;
+/// The compactions a row of the local list shows; `compaction_count` counts all.
+const LISTED_COMPACTIONS: usize = 64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveSessionCache {
@@ -542,8 +543,9 @@ fn active_session_from_snapshot(
     agent_status: Option<&AgentStatusSnapshot>,
 ) -> ActiveSession {
     let attribution = agent_status.and_then(|status| account_attribution(snapshot, status));
-    let compaction_timestamps =
-        bounded_compaction_timestamps(snapshot.compaction_timestamps.clone());
+    let compaction_timestamps = listed(bounded_compaction_timestamps(
+        snapshot.compaction_timestamps.clone(),
+    ));
     let latest_row = latest_model_row(snapshot);
     let (latest_model, latest_reasoning_effort) = latest_model_identity(latest_row);
     // Pi has no account to label, so its card names the provider route of the
@@ -659,10 +661,14 @@ fn session_accounts(
     }
 }
 
-/// The uploaded compaction list, bounded the same way as the timestamps the
-/// row carries, with the app's key names.
+fn listed<T>(mut oldest_first: Vec<T>) -> Vec<T> {
+    oldest_first.split_off(oldest_first.len().saturating_sub(LISTED_COMPACTIONS))
+}
+
+/// The uploaded compaction list, cut like the timestamps the row carries, with
+/// the app's key names.
 fn active_session_compactions(events: &[SnapshotCompactionEvent]) -> Vec<ActiveSessionCompaction> {
-    bounded_compaction_events(events.to_vec())
+    listed(bounded_compaction_events(events.to_vec()))
         .into_iter()
         .map(|event| ActiveSessionCompaction {
             at: event.at,
@@ -1248,12 +1254,10 @@ fn read_cache(path: &Path) -> ActiveSessionCache {
         .iter_mut()
         .flat_map(|r| &mut r.sessions)
     {
-        let (times, events) = (
-            &mut session.compaction_timestamps,
-            &mut session.compaction_events,
-        );
-        times.drain(..times.len().saturating_sub(MAX_COMPACTION_TIMESTAMPS));
-        events.drain(..events.len().saturating_sub(MAX_COMPACTION_TIMESTAMPS));
+        let times = &mut session.compaction_timestamps;
+        *times = listed(std::mem::take(times));
+        let events = &mut session.compaction_events;
+        *events = listed(std::mem::take(events));
     }
     cache
 }

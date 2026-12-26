@@ -863,7 +863,7 @@ fn independent_fold_keeps_the_original_certified_evidence() {
 /// [behaviour] A folded revert session's context posture covers every branch:
 /// the highest peak with its own window (ties keep the earlier branch), the
 /// most recently active branch's last request, every branch's compactions
-/// (count summed, markers kept newest 64 and paired with their timestamps),
+/// (count summed, markers kept newest 256 and paired with their timestamps),
 /// and the original's first request.
 #[test]
 fn independent_fold_composes_context_posture_across_branches() {
@@ -898,11 +898,11 @@ fn independent_fold_composes_context_posture_across_branches() {
             ..SnapshotItem::default()
         }
     };
-    // Original: 60 markers. Branch A: the latest activity, a tied peak. Branch
+    // Original: 252 markers. Branch A: the latest activity, a tied peak. Branch
     // B (the carrier): the highest peak, active before A, no last request.
-    let original = member(0, 100, (120_000, 400_000), Some(80_000), 100..160);
-    let branch_a = member(110, 300, (150_000, 272_000), Some(60_000), 160..170);
-    let branch_b = member(120, 250, (180_000, 1_000_000), None, 170..172);
+    let original = member(0, 100, (120_000, 400_000), Some(80_000), 100..352);
+    let branch_a = member(110, 300, (150_000, 272_000), Some(60_000), 352..362);
+    let branch_b = member(120, 250, (180_000, 1_000_000), None, 362..364);
     let mut last = vec![branch_b];
     fold_independent(&mut last, vec![branch_a, original]).unwrap();
     let folded = &last[0];
@@ -922,8 +922,8 @@ fn independent_fold_composes_context_posture_across_branches() {
         (Some(60_000), Some(400_110)),
         "the most recently active branch with a last request"
     );
-    assert_eq!(folded.compaction_count, Some(72));
-    let expected = (108..172).map(at).collect::<Vec<_>>();
+    assert_eq!(folded.compaction_count, Some(264));
+    let expected = (108..364).map(at).collect::<Vec<_>>();
     assert_eq!(folded.compaction_timestamps, expected);
     assert_eq!(
         folded
