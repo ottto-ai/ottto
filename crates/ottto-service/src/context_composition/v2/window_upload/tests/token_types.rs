@@ -672,6 +672,7 @@ fn restarted(e: Example) -> Example {
         dir,
         handed: Handed::default(),
         now: instant(12 * DAY * 1_000_000),
+        start: e.start,
         relay: Relay {
             live: Some(Hint {
                 token_types: true,

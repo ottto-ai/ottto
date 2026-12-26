@@ -67,6 +67,7 @@ impl File {
             ctx: ctx(),
             images: ImageRule::claude(Some("claude-opus-5-5")),
             labels,
+            names: 0..=i128::MAX,
         };
         let bytes = &self.bytes;
         let read = |at: At| {

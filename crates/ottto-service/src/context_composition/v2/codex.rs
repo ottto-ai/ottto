@@ -709,8 +709,8 @@ fn start_line(
         Author::You
     };
     let images = image_rule(out, state, copied);
-    let ctx = out.ctx(state, state.cwd.as_deref().map(Path::new), false, author);
     let labels = out.counter_labels(state, ts);
+    let ctx = out.ctx(state, state.cwd.as_deref().map(Path::new), false, author);
     let input = Input {
         ctx,
         images,
