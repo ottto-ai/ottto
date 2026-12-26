@@ -1074,6 +1074,49 @@ fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
     assert_eq!(item(again).compaction_events, next.compaction_events);
 }
 
+/// [behaviour] A saved state with 100 compaction times and only the newest 64
+/// sizes goes on: a new compaction adds to both, and the 36 times without a
+/// size stay without one.
+#[test]
+fn a_saved_state_with_fewer_sizes_than_times_goes_on() {
+    let item = |acc: SnapshotAccumulator| {
+        let item = acc
+            .into_items(owned_rollout(), &at(700), "fp".into(), None)
+            .remove(0);
+        validate_snapshot_item(0, &item).expect("the upload check takes the item");
+        item
+    };
+    let (mut reduction, certificate) = parse(&lines(1));
+    let saved: Vec<String> = (0..100).map(|n| at(100 + n)).collect();
+    let acc = reduction.accumulator_for_test();
+    acc.compaction_count = 100;
+    acc.compaction_timestamps = saved.clone().into();
+    acc.codex_compaction_sizes = CodexCompactionSizes::of_any_length_for_test(&saved[36..]);
+    let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
+
+    let mut restored = loaded(&staged);
+    let first = item(restored.clone());
+    assert_eq!(first.compaction_timestamps, saved);
+    assert_eq!(first.compaction_events.len(), 64);
+    assert_eq!(first.compaction_events[0].at, saved[36]);
+
+    apply_codex_line(&marker_line(500), &mut restored);
+    let next = item(restored.clone());
+    assert_eq!(next.compaction_count, Some(101));
+    assert_eq!(next.compaction_timestamps[..100], saved);
+    assert_eq!(next.compaction_timestamps[100], at(500));
+    assert_eq!(next.compaction_events[..64], first.compaction_events);
+    assert_eq!(next.compaction_events.len(), 65);
+    assert_eq!(next.compaction_events[64].at, at(500));
+
+    let (_, report, scalars) = reduction.finish_view();
+    let view = PreFinalization::new(&restored, report, scalars);
+    let staged = stage_full::<Codex>(&view, &certificate, &identity());
+    let again = item(loaded(&staged));
+    assert_eq!(again.compaction_timestamps, next.compaction_timestamps);
+    assert_eq!(again.compaction_events, next.compaction_events);
+}
+
 /// [format] A known zero count is not unknown: `Some` with count 0 comes back
 /// from the revision-2 head as `Some`, never as `None`.
 #[test]

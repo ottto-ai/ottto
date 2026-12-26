@@ -543,9 +543,9 @@ fn active_session_from_snapshot(
     agent_status: Option<&AgentStatusSnapshot>,
 ) -> ActiveSession {
     let attribution = agent_status.and_then(|status| account_attribution(snapshot, status));
-    let compaction_timestamps = listed(bounded_compaction_timestamps(
-        snapshot.compaction_timestamps.clone(),
-    ));
+    let mut compaction_timestamps =
+        bounded_compaction_timestamps(snapshot.compaction_timestamps.clone());
+    keep_listed(&mut compaction_timestamps);
     let latest_row = latest_model_row(snapshot);
     let (latest_model, latest_reasoning_effort) = latest_model_identity(latest_row);
     // Pi has no account to label, so its card names the provider route of the
@@ -661,14 +661,16 @@ fn session_accounts(
     }
 }
 
-fn listed<T>(mut oldest_first: Vec<T>) -> Vec<T> {
-    oldest_first.split_off(oldest_first.len().saturating_sub(LISTED_COMPACTIONS))
+fn keep_listed<T>(oldest_first: &mut Vec<T>) {
+    oldest_first.drain(..oldest_first.len().saturating_sub(LISTED_COMPACTIONS));
 }
 
 /// The uploaded compaction list, cut like the timestamps the row carries, with
 /// the app's key names.
 fn active_session_compactions(events: &[SnapshotCompactionEvent]) -> Vec<ActiveSessionCompaction> {
-    listed(bounded_compaction_events(events.to_vec()))
+    let mut events = bounded_compaction_events(events.to_vec());
+    keep_listed(&mut events);
+    events
         .into_iter()
         .map(|event| ActiveSessionCompaction {
             at: event.at,
@@ -1254,10 +1256,8 @@ fn read_cache(path: &Path) -> ActiveSessionCache {
         .iter_mut()
         .flat_map(|r| &mut r.sessions)
     {
-        let times = &mut session.compaction_timestamps;
-        *times = listed(std::mem::take(times));
-        let events = &mut session.compaction_events;
-        *events = listed(std::mem::take(events));
+        keep_listed(&mut session.compaction_timestamps);
+        keep_listed(&mut session.compaction_events);
     }
     cache
 }

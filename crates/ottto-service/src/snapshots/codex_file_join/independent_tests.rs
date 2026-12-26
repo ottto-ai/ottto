@@ -934,7 +934,7 @@ fn independent_fold_composes_context_posture_across_branches() {
         expected
     );
     assert_eq!(folded.compaction_events[0].before, Some(1));
-    assert_eq!(folded.compaction_events[63].before, Some(121));
+    assert_eq!(folded.compaction_events[255].before, Some(121));
     // A tie keeps the earlier branch's peak and window.
     let mut last = vec![member(120, 250, (120_000, 9), None, 0..0)];
     fold_independent(
