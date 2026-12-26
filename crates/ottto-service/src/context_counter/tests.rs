@@ -1198,7 +1198,7 @@ fn each_request_says_where_its_types_cut_the_start() {
         w.reply_starts(Some(at), None);
         charged(&mut w, [100, 0, 50, 0], None);
     }
-    // The prompt shrinks; the cache read proves 40 tokens of the start.
+    // The prompt shrinks below the start: only what it holds is counted.
     w.reply_starts(Some(4), None);
     charged(&mut w, [40, 0, 0, 20], None);
     w.close();
@@ -1208,33 +1208,98 @@ fn each_request_says_where_its_types_cut_the_start() {
     assert_eq!(
         starts,
         [
-            cut([40, 40, 40, 40], 1),
+            cut([60, 40, 40, 40], 1),
             cut([100, 0, 0, 100], 1),
             cut([100, 100, 100, 100], 2),
         ]
     );
 }
 
-#[test]
-fn a_compaction_starts_the_order_again() {
+/// A window that holds a start of 100 tokens and an item of 50.
+fn start_and_item() -> Window {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
-    charged(&mut w, [0, 0, 500, 0], None);
-    w.compacted(None, Some(2));
-    assert!(json!(w).get("order").is_none());
+    charged(&mut w, [0, 0, 100, 0], None);
+    w.entered(Key::part("a"), 50);
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 50, 0], None);
+    w
+}
+
+#[test]
+fn a_smaller_request_keeps_the_start_and_what_it_read_from_the_cache() {
+    // The third request's types, then what it adds to the start, the item
+    // and the tokens no item explains.
+    for (types, start, item, rest) in [
+        // Nothing cached, as after a change of model.
+        ([0, 0, 120, 0], [0, 0, 100, 0], [0; 4], [0, 0, 20, 0]),
+        // The cache ends inside the start, then behind it.
+        ([30, 0, 90, 0], [30, 0, 70, 0], [0; 4], [0, 0, 20, 0]),
+        (
+            [110, 0, 0, 10],
+            [100, 0, 0, 0],
+            [10, 0, 0, 0],
+            [0, 0, 0, 10],
+        ),
+        // Smaller than the start: never more than the request holds.
+        ([0, 0, 60, 0], [0, 0, 60, 0], [0; 4], [0; 4]),
+    ] {
+        let mut w = start_and_item();
+        w.reply_starts(Some(3), None);
+        charged(&mut w, types, None);
+        w.close();
+        let mut day = w.drain().remove(0);
+        let mut added = |part, before: InputTypes| {
+            let after = typed(&mut day, part);
+            std::array::from_fn(|kind| after[kind] - before[kind])
+        };
+        let got: [InputTypes; 3] = [
+            added("opening", [100, 0, 100, 0]),
+            added("a", [0, 0, 50, 0]),
+            added("not_placed", [0; 4]),
+        ];
+        assert_eq!(got, [start, item, rest], "{types:?}");
+    }
+}
+
+#[test]
+fn a_smaller_request_keeps_only_a_start_at_the_front() {
+    // A saved order can have lost its start: the item is now in front.
+    let mut saved = json!(start_and_item());
+    saved["order"].as_array_mut().unwrap().remove(0);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
     w.reply_starts(Some(3), None);
-    charged(&mut w, [0, 0, 80, 0], None);
+    charged(&mut w, [0, 0, 30, 0], None);
     w.close();
-    let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
     assert_eq!(
-        *day.type_cells(3, &Key::part("opening"), &None),
-        [0, 0, 80, 0, 0]
+        typed(&mut w.drain().remove(0), "not_placed"),
+        [0, 0, 30, 0, 0]
     );
-    assert_eq!(
-        day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
-        2
-    );
+}
+
+#[test]
+fn a_compaction_starts_the_order_again() {
+    // Neither a smaller nor a larger next request takes over the old start.
+    for next in [80, 600] {
+        let mut w = Window::default();
+        w.reply_starts(Some(1), None);
+        charged(&mut w, [0, 0, 500, 0], None);
+        w.compacted(None, Some(2));
+        assert!(json!(w).get("order").is_none());
+        w.reply_starts(Some(3), None);
+        charged(&mut w, [0, 0, next, 0], None);
+        w.close();
+        let mut day = w.drain().remove(0);
+        assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
+        assert_eq!(
+            *day.type_cells(3, &Key::part("opening"), &None),
+            [0, 0, next, 0, 0]
+        );
+        assert_eq!(
+            day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+            2
+        );
+    }
 }
 
 #[test]

@@ -1240,8 +1240,12 @@ impl Window {
     fn prompt_is(&mut self, total: u64, read: u64) {
         let opening = self.order.is_empty();
         if self.order.total() > total {
-            // Only the cached prefix proves which items survived a shrink.
-            self.order.keep_front(read);
+            // The cached prefix proves which items survived a shrink. The
+            // start is sent again even when none of it was cached. It keeps
+            // the size it was counted at until the next compaction, also when
+            // it lost a tool or the thinking inside its kept conversation.
+            self.order
+                .keep_front(read.max(self.start_length().unwrap_or(0)));
         }
         let short = self.order.short_of(total);
         if short > 0 {
@@ -1250,19 +1254,18 @@ impl Window {
         }
     }
 
+    /// Tokens of the window's start, while it is at the front of the prompt.
+    fn start_length(&self) -> Option<u64> {
+        let (row, length) = self.order.front()?;
+        (self.rows.get(row)?.k == Key::part("opening")).then_some(length)
+    }
+
     /// Notes where this request's types cut the window's start, while the
     /// start is still at the front of the prompt.
     fn start_cuts(&mut self, day: Day, types: InputTypes) {
-        let Some((row, length)) = self.order.front() else {
+        let Some(length) = self.start_length() else {
             return;
         };
-        if self
-            .rows
-            .get(row)
-            .is_none_or(|row| row.k != Key::part("opening"))
-        {
-            return;
-        }
         let mut cuts = [length; 4];
         let mut end = 0u64;
         for (cut, tokens) in cuts[1..].iter_mut().zip(types) {
