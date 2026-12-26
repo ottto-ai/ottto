@@ -230,6 +230,23 @@ impl Fixture {
             .unwrap();
         self.uploader.restart(self.source, &context);
     }
+    /// Nothing is read or sent, neither now nor after a restart.
+    fn assert_quiet_also_after_a_restart(&mut self, mode: Mode) {
+        e2_pipeline_scan_fixture::retain_indexed_walk_for_test(
+            &mut self.index,
+            self.source,
+            std::slice::from_ref(&self.root),
+            COLLECTED_AT,
+            BACKFILL_WINDOW_DAYS,
+        );
+        let saved = self.index.clone();
+        self.assert_flip_quiet(mode, "unchanged");
+        self.assert_quiet();
+        self.index = saved;
+        self.restart(mode);
+        self.assert_flip_quiet(mode, "unchanged after a restart");
+        self.assert_quiet();
+    }
 }
 
 /// Title, workspace and link material where the source's format carries them.
@@ -534,6 +551,121 @@ fn upgrade_from_delivery_bound_state_reads_and_holds_nothing() {
         assert!(f.reads_nothing(), "{source:?}");
         f.assert_quiet();
     }
+}
+
+/// [money] A session whose text holds the shape of a key, first read with the
+/// rule off: the unchanged file is not read and nothing is
+/// sent, also after a restart. A read of the same bytes sends one body that
+/// differs in that text only, and then it is quiet.
+#[test]
+fn a_sent_text_with_a_key_shape_is_left_out_from_the_next_read_on() {
+    // Reopens a store it just published; see `test_isolation`.
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let line = |more: Value| {
+        let mut line = json!({"timestamp":"2026-10-29T10:00:00Z","sessionId":SESSION,"cwd":"/synthetic/repo","gitBranch":"main"});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line
+    };
+
+    let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
+    let [first, second] = sent_before_and_after_the_rule(line(json!({"summary":title})), "api_key");
+    assert_eq!(first["session_display_name"], json!(title));
+    assert!(second["session_display_name"].is_null());
+    assert_eq!(first["tool_usage"], second["tool_usage"]);
+
+    // Only the tool list changes, so the session keeps its fingerprint.
+    let call = |id: &str, name: &str| json!({"type":"tool_use","id":id,"name":name,"input":{}});
+    let [first, second] = sent_before_and_after_the_rule(
+        line(
+            json!({"type":"assistant","requestId":"tools-request","message":{"id":"tools","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":5,"output_tokens":3},"content":[
+                call("1", &shaped),
+                call("2", &format!("{shaped}_two")),
+                call("3", &format!("mcp__server__{shaped}")),
+            ]}}),
+        ),
+        &shaped,
+    );
+    assert_eq!(first["tool_usage"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        second["tool_usage"],
+        json!([
+            {"name":"other","count":2},
+            {"name":crate::upload_policy::HIDDEN_MCP_NAME,"count":1},
+        ])
+    );
+    assert_eq!(
+        first["snapshot_fingerprint"],
+        second["snapshot_fingerprint"]
+    );
+
+    // The label of a folder goes, and the session has a new fingerprint.
+    let folder = format!("/synthetic/{shaped}");
+    let named = line(json!({"summary":"Synthetic title","cwd":folder}));
+    let [first, second] = sent_before_and_after_the_rule(named, &shaped);
+    assert_eq!(first["workspace_display_label"], json!(shaped));
+    assert!(second["workspace_display_label"].is_null());
+    assert_eq!(first["workspace_hash"], second["workspace_hash"]);
+    assert_ne!(
+        first["snapshot_fingerprint"],
+        second["snapshot_fingerprint"]
+    );
+}
+
+/// The body sent with the rule off and the one a later read sends with it on.
+fn sent_before_and_after_the_rule(line: Value, shaped: &str) -> [Value; 2] {
+    let source = SnapshotSource::ClaudeCode;
+    let on = mode(true);
+    let mut f = crate::key_shapes::without_the_rule(|| {
+        let mut f = Fixture::new(source);
+        f.append(&[line]);
+        f.flip_to(on);
+        assert_eq!(f.adopt().files, 1);
+        f
+    });
+    let first = f.uploader.posts.concat();
+    assert!(first[0].to_string().contains(shaped));
+    f.assert_quiet_also_after_a_restart(on);
+
+    let posts = f.uploader.posts.len();
+    f.rearm_for_read();
+    // The settings are the same, so the file owes no new receipt; its new
+    // body goes up as an ordinary page.
+    let previous = f.index.clone();
+    let (scan, _) = f.walk(true);
+    f.uploader
+        .send(source, &mut f.index, &previous, &scan.snapshots)
+        .unwrap();
+    // A restart needs every other handle on the index closed.
+    drop(previous);
+    assert_eq!(f.uploader.posts.len(), posts + 1, "one upload");
+    let sent = f.uploader.posts.last().unwrap();
+    assert_eq!(sent.len(), 1, "one body");
+    let second = sent[0].clone();
+    assert!(!second.to_string().contains(shaped));
+    for same in [
+        "source_session_id",
+        "status",
+        "request_count",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_5m_tokens",
+        "cache_creation_1h_tokens",
+    ] {
+        assert_eq!(second[same], first[0][same], "{same}");
+    }
+    let label = &first[0]["workspace_display_label"];
+    if *label != json!(shaped) {
+        assert_eq!(second["workspace_display_label"], *label);
+    }
+    f.assert_quiet_also_after_a_restart(on);
+    [first[0].clone(), second]
 }
 
 /// [behaviour] Links are collected whatever the toggle says, and the toggle

@@ -394,15 +394,15 @@ pub(in crate::snapshots) fn pi_selector_from_usage_message(value: &Value) -> Sel
 
 pub(in crate::snapshots) fn bounded_activity_label(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.is_empty()
-        || value.len() > 96
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
-    {
-        return None;
-    }
-    Some(value.to_string())
+    is_activity_label(value).then(|| value.to_string())
+}
+
+fn is_activity_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 96 && value.chars().all(is_label_char)
+}
+
+fn is_label_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':')
 }
 
 pub(in crate::snapshots) fn nested_unified_exec_tools(material: &str) -> Vec<String> {
@@ -431,20 +431,14 @@ const SKILL_MD: &str = "SKILL.md";
 
 /// Calls `on_name` with the immediate parent directory of every `…/<name>/SKILL.md`
 /// path token in `material` (any root: `.agents/skills`, plugin caches,
-/// `skills/.system`, synced buckets, relative paths). Returns false when a
+/// `skills/.system`, synced buckets, relative paths), and with each folder of
+/// `…/{<name>,<name>}/SKILL.md`. Returns false when a
 /// SKILL.md reference could not be named (`cat SKILL.md`, `skills/*/SKILL.md`,
 /// `"$D/SKILL.md"`). A delimiter scan, not a shell parser; no file is read.
 pub(in crate::snapshots) fn for_each_skill_md_reference(
     material: &str,
     mut on_name: impl FnMut(String),
 ) -> bool {
-    let is_delimiter = |ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | ',' | '`'
-            )
-    };
     let mut named_all = true;
     for (index, _) in material.match_indices(SKILL_MD) {
         let after = &material[index + SKILL_MD.len()..];
@@ -457,25 +451,57 @@ pub(in crate::snapshots) fn for_each_skill_md_reference(
         }
         let before = &material[..index];
         let Some(directory) = before.strip_suffix('/') else {
-            if before.chars().next_back().map_or(true, is_delimiter) {
+            if before.chars().next_back().map_or(true, is_path_delimiter) {
                 named_all = false; // bare SKILL.md: a reference to an unknown skill
             }
             continue; // MY_SKILL.md and similar are other files
         };
+        if let Some(names) = listed_skills(directory) {
+            names.split(',').for_each(|name| on_name(name.to_string()));
+            continue;
+        }
         // Walk back only over the parent segment: segments of different
         // matches are disjoint, so the whole scan stays linear.
         let parent_start = directory
             .char_indices()
             .rev()
-            .find(|&(_, ch)| ch == '/' || is_delimiter(ch))
+            .find(|&(_, ch)| ch == '/' || is_path_delimiter(ch))
             .map_or(0, |(at, ch)| at + ch.len_utf8());
         let parent = &directory[parent_start..];
-        match bounded_activity_label(parent).filter(|name| name != "." && name != "..") {
-            Some(name) => on_name(name),
-            None => named_all = false,
+        if is_skill_folder(parent) {
+            on_name(parent.to_string());
+        } else {
+            named_all = false;
         }
     }
     named_all
+}
+
+fn is_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | ',' | '`'
+        )
+}
+
+fn is_skill_folder(name: &str) -> bool {
+    is_activity_label(name) && name != "." && name != ".."
+}
+
+/// The names in a `{one,two}` list that is a whole path segment at the end of
+/// `directory`. `None` unless every one is a plain name: other forms a shell
+/// expands (a prefix, a range, a nested list) are not read.
+fn listed_skills(directory: &str) -> Option<&str> {
+    let list = directory.strip_suffix('}')?;
+    // Stops at the slash before the list at the latest, as the walk below does.
+    let open = list.rfind(|ch: char| ch != ',' && !is_label_char(ch))?;
+    let names = list[open..].strip_prefix('{')?;
+    let whole_segment = list[..open]
+        .chars()
+        .next_back()
+        .map_or(true, |ch| ch == '/' || is_path_delimiter(ch));
+    (whole_segment && names.contains(',') && names.split(',').all(is_skill_folder)).then_some(names)
 }
 
 pub(in crate::snapshots) fn bounded_activity_counts(
@@ -551,3 +577,6 @@ pub(in crate::snapshots) fn bounded_tool_usage_name(value: &str) -> Option<Strin
     }
     Some(value.chars().take(MAX_TOOL_USAGE_NAME_LENGTH).collect())
 }
+
+#[cfg(test)]
+mod tests;

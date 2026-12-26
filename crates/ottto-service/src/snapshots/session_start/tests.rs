@@ -2995,3 +2995,5 @@ impl SessionStartState {
 
 mod command_files;
 mod instruction_files;
+
+mod key_shapes;

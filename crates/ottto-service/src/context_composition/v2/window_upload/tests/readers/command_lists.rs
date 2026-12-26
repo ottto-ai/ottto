@@ -63,6 +63,7 @@ fn a_saved_call_with_joined_words_still_names_its_file() {
     index.gate.labels_confirmed_at = Some(1);
     state.counts[0].labels_on_since = Some(0);
     state.counts[0].labels_confirmed_at = Some(1);
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
         for line in ran(json!(["/bin/zsh", "-lc", "cat src/a.rs"])) {
             codex::handle_line(out, &mut state, line.as_bytes());

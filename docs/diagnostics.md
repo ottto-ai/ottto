@@ -1182,21 +1182,24 @@ records it (length, modification time and birth; the re-arm itself changes none
 of these): one attempt per unchanged file per process, and a changed file is
 attempted again no sooner than six hours after its last attempt. Attempts are
 remembered in RAM only, for at most 4,096 files, so a restart allows one more
-attempt per file. The re-read reads Full as `census_verify`, and a loss-free one
-releases the root. When an attempt's read finishes on the same file state and
-leaves the record unverified (a parse that is never loss-free), the root stays
-held and the file is not read again until it changes.
+attempt per file. The re-read reads Full as `census_verify`, also when the file
+has grown since it was queued, and a loss-free one releases the root. It takes
+no growth claim, so another Full of the same file keeps its own six-hour pace.
+A re-read that has started is not repeated for a file that grew: the next page
+reads its appended bytes as usual. When an attempt's read finishes on the same
+file state and leaves the record unverified (a parse that is never loss-free),
+the root stays held and the file is not read again until it changes.
 `census_hold_release_full{outcome}` counts these attempts as process totals on
 the existing `local snapshot census claude parse reasons` stderr line, after
 `identity_incomplete_holds_cleared_process_total`, one
 ` census_hold_release_full{outcome="<name>"}=<count>` field per nonzero
-outcome: `attempted` (a re-read was queued), `verified` (its read finished on
-the same file state with the record verified, so the root is released),
-`unverifiable` (it finished with the record still unverified; counted once per
-file state) and `waiting` (owed, but the attempt memory was full of files it
-must remember, so it waits for a later page). A read's outcome is counted at
-the next pre-save step, so it shows on a later line; the line prints only on a
-page with one of its other reasons. Counts only, no path or id. A
+outcome: `attempted` (a re-read was queued), `verified` (the record is verified
+at the next look, also after the file grew), `unverifiable` (it finished on
+the same file state with the record still unverified; counted once per file
+state) and `waiting` (owed, but the attempt memory was full of files it must
+remember, so it waits for a later page). A read's outcome is counted at the
+next pre-save step, so it shows on a later line; the line prints only on a page
+with one of its other reasons. Counts only, no path or id. A
 held account is retired only after two consecutive rooted NotFound observations at least
 600 seconds apart under the same validated parent, after a later directory
 walk has started and completed (details below). Elapsed witness time uses
@@ -1297,6 +1300,16 @@ reader-health recovery) wakes only after restart: a delay while a recorded hold
 keeps the file discoverable, not an age-based drop. A never-binding account
 keeps usage off the server; token/age disclosure is implemented, and
 bounded-lifetime release remains a SOURCE follow-up.
+
+## Heap Points Of A Collection Page
+
+After each source's `native_collection_page` line on macOS, a `native_page_heap`
+line carries `counts.malloc_in_use_bytes`: the heap in use at `page_start`,
+`sidecars_read` (title and state files), `files_listed`, `work_list_built`,
+`codex_files_planned` (Codex only: its files' headers read and grouped by
+session) and `files_read`. The page line's own `malloc_in_use_bytes` is the
+value at the end. A page that resumes an earlier one can miss points. Sizes
+only, local diagnostics only; nothing in the service reads them.
 
 ## Change Reason Counters
 
@@ -1641,8 +1654,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex daily
-usage totals, and Verify smoke prompts. Use it to count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, and Codex daily
+usage totals. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests
@@ -1657,9 +1670,10 @@ the Ottto support directory, readable only by the user:
 ```
 
 - `provider` is `openai`, `anthropic`, or `unknown` for a model request whose
-  provider the daemon cannot tell (the Pi smoke prompt on Pi's default route).
+  provider the daemon cannot tell. Retained logs can include
+  `pi_smoke_prompt` and `claude_smoke_prompt`.
 - `trigger` is `schedule`, `explicit_refresh`, `setup`, `startup` or `other`.
-  A person's Verify is `setup`; the first status pass after the daemon starts
+  The first status pass after the daemon starts
   is `startup`, and the first pass after the Mac wakes is `schedule`. Older
   retained lines may still show `older_app_compat`.
 - `account` is the first 8 hex characters of the account identifier hash, or

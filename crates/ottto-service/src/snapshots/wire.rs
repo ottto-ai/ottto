@@ -144,6 +144,15 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source's log can name a connector's tools by an id alone.
+    /// Claude Code does so for a claude.ai connector.
+    pub(crate) const fn names_connectors_by_id(self) -> bool {
+        match self {
+            Self::ClaudeCode => true,
+            Self::Codex | Self::Pi => false,
+        }
+    }
+
     /// With no per-file evidence, only a combined prelude proves why.
     pub(crate) const fn missing_instruction_files(self) -> &'static str {
         match self {

@@ -335,6 +335,137 @@ fn scheduler_label_wire_matches_the_shared_fixture() {
     }
 }
 
+/// [money] A title or a label that holds the shape of a key is left out, one
+/// at a time and all together. The fact and its id, the requests and the usage
+/// are as in the same body without that text, and the fingerprint names it.
+#[test]
+fn a_title_or_label_with_a_key_shape_is_left_out_and_the_rest_is_unchanged() {
+    const LABELS: [(&str, &str); 4] = [
+        ("agent_kind", "agent_label"),
+        ("template_group_id", "prompt_prefix"),
+        ("skill_id", "skill_name"),
+        ("schedule_definition_id", "scheduler_label"),
+    ];
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("Rotate api_key: {}", "a1b2".repeat(3));
+    let policy = every_policy().last().expect("every switch on");
+    let sent = |mut item: SnapshotItem| {
+        item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+        crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            policy,
+            true,
+            false,
+        );
+        crate::session_attribution::validate_fact_limits(&item.attribution_facts).unwrap();
+        (wire(&item, policy), item.snapshot_fingerprint)
+    };
+    // Places 0 to 3 are the labels, 4 is the title, 5 is all of them.
+    for place in 0..=5 {
+        let mut item = seeded();
+        let fact = item.attribution_facts.remove(0);
+        item.attribution_facts = LABELS
+            .iter()
+            .map(|(field, source)| {
+                let mut fact = fact.clone();
+                fact.field = field.to_string();
+                fact.display_label_source = Some(source.to_string());
+                fact
+            })
+            .collect();
+        let mut without = item.clone();
+        for (at, fact) in item.attribution_facts.iter_mut().enumerate() {
+            if place == at || place == 5 {
+                fact.display_label = Some(shaped.clone());
+                without.attribution_facts[at].display_label = None;
+                without.attribution_facts[at].display_label_source = None;
+            }
+        }
+        if place >= 4 {
+            item.session_display_name = Some(shaped.clone());
+            without.session_display_name = None;
+            without.session_display_name_source = None;
+        }
+        let (body, fingerprint) = sent(item);
+        assert!(!body.contains("api_key"), "place {place}");
+        assert_eq!((body, fingerprint), sent(without), "place {place}");
+    }
+}
+
+/// [money] A tool whose name holds the shape of a key goes up under the shared
+/// hidden name of its kind, its calls added to what is there. Such a skill is
+/// left out, and the list then no longer says that it is whole. Under every
+/// policy the body equals the one of a session that had those names already.
+#[test]
+fn a_tool_or_skill_with_a_key_shape_is_hidden_and_no_call_is_lost() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let total = |rows: &[SnapshotActivityCount]| rows.iter().map(|row| row.count).sum::<u64>();
+    for policy in every_policy() {
+        for (version, after) in [
+            (None, None),
+            (
+                Some("agent_capability_usage:v2"),
+                Some("agent_capability_usage:v1"),
+            ),
+        ] {
+            let mut item = seeded();
+            let summary = item.activity_summary.as_mut().unwrap();
+            summary.capability_collection_version = version.map(str::to_string);
+            summary.tool_counts = vec![
+                count(&format!("{shaped}_one"), 7),
+                count("Read", 5),
+                count("other", 3),
+                count(&format!("run.{shaped}"), 1),
+            ];
+            summary.mcp_tool_counts = vec![
+                count(&format!("{shaped}.list"), 4),
+                count("server.list", 3),
+                count(&format!("server.{shaped}"), 2),
+            ];
+            summary.skills = vec!["review".to_string(), shaped.clone()];
+            item.tool_usage = Some(vec![
+                usage(&format!("mcp__{shaped}__list"), 9),
+                usage(&format!("{shaped}_one"), 7),
+                usage("Read", 5),
+                usage(&format!("mcp__server__{shaped}"), 4),
+                usage("other", 3),
+                usage("mcp__server__list", 2),
+                usage(&format!("run.{shaped}"), 1),
+            ]);
+
+            let mut hidden = item.clone();
+            let summary = hidden.activity_summary.as_mut().unwrap();
+            // Without skill labels the whole list is left out, whatever it holds.
+            if policy.private_labels() {
+                summary.capability_collection_version = after.map(str::to_string);
+            }
+            summary.tool_counts = vec![count("other", 11), count("Read", 5)];
+            summary.mcp_tool_counts = vec![count(HIDDEN_MCP_NAME, 6), count("server.list", 3)];
+            summary.skills = vec!["review".to_string()];
+            hidden.tool_usage = Some(vec![
+                usage(HIDDEN_MCP_NAME, 13),
+                usage("other", 11),
+                usage("Read", 5),
+                usage("mcp__server__list", 2),
+            ]);
+
+            let calls = total(item.tool_usage.as_ref().unwrap());
+            let sent = |mut item: SnapshotItem| {
+                item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+                let items = std::slice::from_mut(&mut item);
+                apply_upload_policy(SnapshotSource::ClaudeCode, items, policy);
+                item
+            };
+            let (item, hidden) = (sent(item), sent(hidden));
+            assert!(!wire(&item, policy).contains(&shaped), "{policy:?}");
+            assert_eq!(wire(&item, policy), wire(&hidden, policy), "{policy:?}");
+            assert_eq!(total(item.tool_usage.as_ref().unwrap()), calls);
+        }
+    }
+}
+
 #[test]
 fn names_on_body_is_byte_identical_to_the_released_filter() {
     for policy in every_policy().filter(|policy| policy.names()) {
@@ -594,4 +725,112 @@ fn names_off_sends_only_listed_tool_names_for_opening_files() {
             policy.names()
         );
     }
+}
+
+/// [privacy] Of the skills a command lists in braces, one with the shape of a
+/// key is left out and the others stay, also when it was invoked as well.
+#[test]
+fn a_skill_in_braces_with_a_key_shape_is_left_out() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let policy = every_policy().last().unwrap();
+    for invoked in [false, true] {
+        let mut read = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+        if invoked {
+            read.note_provider_skill(Some(shaped.clone()));
+        }
+        read.note_activity_skills(&format!("cat skills/{{first,{shaped}}}/SKILL.md"));
+        let mut item = seeded();
+        item.activity_summary = read.activity_summary();
+        assert_eq!(item.activity_summary.as_ref().unwrap().skills.len(), 2);
+        apply_upload_policy(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            policy,
+        );
+        let summary = item.activity_summary.unwrap();
+        assert_eq!(summary.skills, ["first"], "{invoked}");
+        assert_eq!(
+            summary.capability_collection_version.as_deref(),
+            Some("agent_capability_usage:v1")
+        );
+    }
+}
+
+/// [privacy] An agent's kind and role, the tool of an opening file and a link
+/// that hold the shape of a key: the first three go by their shared name, the
+/// link is left out, and so is the label of a folder. Under each policy the
+/// body equals the one of a session with the shared names, and a second pass
+/// changes nothing.
+#[test]
+fn a_kind_role_opening_tool_or_link_with_a_key_shape_is_hidden() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let link = |repository: &str| SessionArtifact {
+        kind: "pull_request".to_string(),
+        value: format!("https://github.com/example/{repository}/pull/7"),
+    };
+    let item = |name: &str, tools: [&str; 2], links: Vec<SessionArtifact>| {
+        let mut item = seeded();
+        // "custom" stands for a hidden name, which has no label.
+        let label = Some(name).filter(|name| *name != "custom");
+        item.workspace_display_label = label.map(str::to_string);
+        item.workspace_label_source = label.map(|_| "fixture".to_string());
+        item.repository_label = item.workspace_display_label.clone();
+        item.repository_label_source = item.workspace_label_source.clone();
+        item.attribution_facts[0].value = name.to_string();
+        item.origin.as_mut().unwrap().agent_role = Some(name.to_string());
+        item.session_artifacts.extend(links);
+        let start = item.session_start.as_mut().unwrap();
+        start.opening_request_count = Some(1);
+        start.file_candidates = (tools.iter())
+            .map(|tool| session_start::OpeningFileCandidate {
+                row: session_start::SnapshotOpeningFile {
+                    request: 2,
+                    tool: tool.to_string(),
+                    ..Default::default()
+                },
+                path_hash: Some("hash".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+        item
+    };
+    for policy in every_policy() {
+        let sent = |mut item: SnapshotItem| {
+            apply_upload_policy(
+                SnapshotSource::ClaudeCode,
+                std::slice::from_mut(&mut item),
+                policy,
+            );
+            let once = wire(&item, policy);
+            apply_upload_policy(
+                SnapshotSource::ClaudeCode,
+                std::slice::from_mut(&mut item),
+                policy,
+            );
+            assert_eq!(wire(&item, policy), once, "{policy:?}");
+            once
+        };
+        let connector = format!("mcp__{shaped}__open");
+        let hidden = sent(item(
+            &shaped,
+            [&shaped, &connector],
+            vec![link(&shaped), link("r")],
+        ));
+        assert!(!hidden.contains(&shaped), "{policy:?}");
+        assert_eq!(
+            hidden,
+            sent(item("custom", ["other", "mcp"], vec![link("r")])),
+            "{policy:?}"
+        );
+    }
+    // The tool of an opening file alone gives no new fingerprint, so no upload.
+    let mut opened = [item("custom", [&shaped, "mcp"], Vec::new())];
+    let fingerprint = opened[0].snapshot_fingerprint.clone();
+    let policy = every_policy().last().unwrap();
+    apply_upload_policy(SnapshotSource::ClaudeCode, &mut opened, policy);
+    assert!(!wire(&opened[0], policy).contains(&shaped));
+    assert_eq!(opened[0].snapshot_fingerprint, fingerprint);
 }

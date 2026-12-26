@@ -156,6 +156,12 @@ pub(crate) mod state_v2;
 pub(crate) use tests::claude_request_account_mixed_fixture;
 mod codex_compressed_input;
 mod codex_rollout_carry;
+pub(crate) fn compressed_rollout(file: File, end: u64) -> std::io::Result<(Box<dyn Read>, usize)> {
+    let credit = codex_compressed_input::compressed_input_credit()?;
+    let input = OpenedInput::compressed(file, end, credit)?;
+    Ok((Box::new(input), credit))
+}
+pub(crate) use codex_rollout_carry::compressed_content_length;
 pub(crate) use sources::codex::sqlite_read as codex_sqlite_read;
 #[cfg(test)]
 mod codex_zst_refusal_tests;
@@ -1202,6 +1208,7 @@ use scan::lines::apply::{
 use sources::claude::line::claude_cache_request_slot;
 #[cfg(test)]
 use usage::cache_observations::upload::cache_state_within_limits;
+#[cfg(test)]
 use usage::cache_observations::upload::cache_wire;
 pub(crate) use usage::cache_observations::upload::{
     cache_state_from_echo, cache_state_from_patch, prepare_cache_observations,

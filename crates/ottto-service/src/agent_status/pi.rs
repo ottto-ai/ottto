@@ -206,15 +206,6 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
     snapshot.plan_observations.extend(observations);
 }
 
-pub(crate) fn read_pi_smoke_routes() -> Vec<PiModelRoute> {
-    if let Some(settings) = read_pi_agent_settings() {
-        if let Some(route) = collect_default_pi_smoke_route_from_settings(&settings) {
-            return vec![route];
-        }
-    }
-    Vec::new()
-}
-
 pub(super) fn collect_pi_model_status(
     settings: Option<&Value>,
     list_models: Option<&CommandOutput>,
@@ -350,27 +341,6 @@ pub(super) fn collect_pi_routes_from_settings(settings: &Value) -> Vec<PiModelRo
         );
     }
     routes
-}
-
-pub(super) fn collect_default_pi_smoke_route_from_settings(
-    settings: &Value,
-) -> Option<PiModelRoute> {
-    let default_provider = first_json_string(
-        settings,
-        &["defaultProvider", "default_provider", "provider"],
-    );
-    let default_model = first_json_string(settings, &["defaultModel", "default_model", "model"]);
-    let default_thinking = first_json_string(
-        settings,
-        &[
-            "defaultThinkingLevel",
-            "default_thinking_level",
-            "thinkingLevel",
-        ],
-    );
-    let provider = default_provider.as_deref()?;
-    let model = default_model.as_deref()?;
-    PiModelRoute::new(provider, model, default_thinking.as_deref())
 }
 
 pub(super) fn collect_pi_enabled_model_routes(

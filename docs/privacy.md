@@ -465,45 +465,10 @@ even with readable labels on. With labels off, untagged results and call
 text use the shared Codex tool's untagged provider ID from the list.
 Call text arrives before any result tag.
 
-Other non-built-in tool names become `other` unless the line is dated
-at or after both the
-time the server says readable labels were last enabled and the time this
-Mac first confirmed that setting. To account for clock corrections, both
-products share one local file that remembers the latest time the Mac
-has seen at the start of a pass or when fetching settings. When neither
-product has a history of session-day counting or label confirmation and
-no clock file or temporary copy exists, the Mac immediately saves its
-first local reading. It saves each advance even if the pass ends without
-a server response. In other cases of a missing file, damage or an
-interrupted save, the Mac waits for server time and sets the clock file
-to at least 24 hours after it. This can hide up to a day of names.
-If the Mac cannot read the file, it leaves the file untouched.
-If any clock sample fails, including a failed save, ordinary composition
-continues. Both products defer new label confirmations and mask custom
-tool names in session-day counts and uploads, including retries, for the
-rest of that pass.
-
-When the Mac first confirms the setting, it limits the saved time for
-that decision to 24 hours after the server time in the same response.
-It uses the later of that capped time and the Mac's current time.
-The saved time itself never goes backwards. On a slow Mac, lines dated
-by that same clock before confirmation still fall before the local cutoff.
-A fast clock can raise the cutoff and hide more names. After a correction,
-the 24-hour limit bounds how far the saved reading can raise the cutoff.
-
-The Mac cannot detect a backward clock change before its first sample.
-If the clock moves backward after a line is written but before the first
-or next sample, a delayed first read can still send that line's readable
-tool name from before labels were on. A crash or storage failure between
-a clock sample and its durable save, followed by a backward clock step,
-can also expose that line's tool name on a deferred first read.
-If the clock was more than a day fast, a line dated beyond the 24-hour
-limit can also become readable after correction.
-
-Future dates according to the Mac at read time, missing or invalid times
-and disabled labels also mask those names. A result can use a name only
-if the call and any inner tool that supplied it also qualify. A change to
-either time masks pending counts.
+With readable labels on, these counts can include names, also for activity
+from before you turned labels on. With readable labels off, all other tools
+that are not built in are counted as `other`. **Readable Labels** below
+explains how the setting works.
 
 For each context window, daily counts also divide its start into parts. A
 part can be the app's own instructions, a tool definition, the tools an
@@ -643,7 +608,7 @@ Code's default sign-in for each of up to 12 workspaces used in the last 14 days.
 `/context` is a local command that sends no prompt (Claude Code may still
 contact Anthropic while starting). Every read passes `--no-session-persistence`
 (no session is saved), settings that ask Claude Code to turn its OpenTelemetry
-exporters off, and a reserved `--session-id` (the one Verify uses) that
+exporters off, and a reserved `--session-id` that
 Ottto's local telemetry relay drops, so the read never shows up as a session in
 Ottto. An exporter your organization enforces through managed settings
 outranks those settings and stays on, so its own collector can still receive
@@ -874,15 +839,7 @@ is within five minutes of expiring or has expired, the daemon runs
 `claude -p /usage --no-session-persistence --strict-mcp-config` once for that
 login, pinned to that login's Claude configuration folder; it sends no prompt
 and saves no session, Claude Code only refreshes the sign-in and reads plan
-usage, and turning the setting off stops it. Verify (in the Ottto app, during
-setup, or `ottto verify`) runs `claude -p "Reply with exactly: ottto smoke
-test"` on Claude Code's default sign-in, with every tool disallowed and no
-session saved, never from 15 minutes before that login's access expiry until
-it is refreshed, and not at all while that sign-in needs signing in again
-(signed out, without a refresh token, or past its absolute deadline) and no
-API key, Bedrock or Vertex route is configured; while a verification stays failed, the daemon repeats it after
-2, 4, 8 and 16 minutes and then every 30 minutes, and after a sign-in failure
-it waits until the Claude sign-in changes.
+usage, and turning the setting off stops it.
 
 ## Readable Labels
 
@@ -964,8 +921,7 @@ tool and file lists of the daily context, the memory folder inventory, the
 scheduled task lists, and the
 counts of a session day the server accepts as an update. The lists
 can get names back with later uploads made with labels on.
-Session days from before you turned labels back on can stay without them. To have
-stored names deleted, delete your account in Ottto's settings, under
+To have stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
@@ -1095,8 +1051,7 @@ endpoint, including older unfenced configurations. External exporters and other
 settings remain. Ambiguous markers or invalid TOML require review. The explicit
 `OTTTO_PATCH_CODEX_DISABLED` override also prevents startup cleanup.
 
-Codex verification reports local-import readiness without running a provider
-smoke or waiting for raw OTLP. It returns `verified: false` and zero observed
+Codex verification reports local-import readiness. It returns `verified: false` and zero observed
 records: readiness is not proof of an accepted usage upload. Existing Codex
 processes must be restarted after cleanup to discard cached exporter settings.
 Local session usage, quota, plan and check-in collection continue independently.

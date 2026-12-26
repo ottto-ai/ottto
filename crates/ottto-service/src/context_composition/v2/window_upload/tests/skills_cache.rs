@@ -1463,3 +1463,65 @@ fn previous_nested_shapes_load_named_rows_and_withhold_them() {
                 && withheld_window_tool(key.1.as_deref().unwrap()) == "other"
         }));
 }
+
+/// [privacy] Tools, skills and files whose name holds the shape of a key take
+/// the shared name of a hidden one. No amount changes.
+#[test]
+fn names_with_a_key_shape_are_hidden_and_every_amount_stays() {
+    use crate::composition_kinds::names::masked;
+    // Made here, so that the repository holds no such text.
+    let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
+    let shaped = format!("{front}{}", "kV7q".repeat(3));
+    let skill = format!("Skill/{shaped}");
+    let across = format!("{front}/{}", "kV7q".repeat(2));
+    let listed = format!("docs/{shaped}");
+    let day = |names: [&str; 5], files: Vec<crate::context_counter::FileRow>| {
+        let mut sums = rows(5, 1);
+        for ((key, _, _), name) in sums.windows[0].1.iter_mut().zip(names) {
+            if name.starts_with("Skill") {
+                key.0 = "skill_file".into();
+            }
+            key.1 = Some(name.into());
+        }
+        sums.tools = (names.iter().zip(1..))
+            .map(|(name, n)| (Box::from(*name), 10 * n, n))
+            .collect();
+        sums.files = Some(files);
+        sums
+    };
+    // As a request is made: what has no path is folded by type.
+    let sent = |sums: &DaySums| {
+        let mut sums = projected_sums(sums, true, false, true);
+        sums.fold_files(200, 300);
+        sums
+    };
+    let file = |path: Option<String>, reads, tokens| {
+        (path.map(Into::into), Some("rs".into()), reads, tokens)
+    };
+    let read = file(Some("src/lib.rs".to_string()), 1, 400);
+    let hidden = sent(&day(
+        ["docs/list", &shaped, &listed, &across, &skill],
+        vec![
+            read.clone(),
+            file(Some(format!("src/{shaped}.rs")), 2, 900),
+            file(Some(format!("{shaped}/main.rs")), 3, 700),
+            file(None, 4, 50),
+        ],
+    ));
+    let words = [&*shaped, &*listed, &*across].map(masked);
+    let expected = sent(&day(
+        ["docs/list", &words[0], &words[1], &words[2], "Skill"],
+        vec![read, file(None, 9, 1650)],
+    ));
+    assert_eq!(hidden.windows, expected.windows);
+    assert_eq!(hidden.files, expected.files);
+    let total = |sums: &DaySums| -> (u64, u64) {
+        (sums.tools.iter()).fold((0, 0), |sum, row| (sum.0 + row.1, sum.1 + row.2))
+    };
+    assert_eq!(total(&hidden), (150, 15));
+    for text in [&shaped, &front] {
+        assert!(
+            !format!("{:?}{:?}{:?}", hidden.windows, hidden.tools, hidden.files).contains(text)
+        );
+    }
+}

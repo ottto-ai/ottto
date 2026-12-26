@@ -748,6 +748,29 @@ fn claude_skill_evidence_separates_invocations_from_references() {
         Some("agent_capability_usage:v1")
     );
 
+    // An invoked name with the shape of a key is not collected, so the session
+    // cannot prove "no skill". A reference keeps its spelling, by which the
+    // upload step knows it. Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    for (id, tool, input) in [
+        ("k1", "Skill", json!({"skill":shaped})),
+        (
+            "k2",
+            "Read",
+            json!({"file_path":format!("/u/skills/{shaped}/SKILL.md")}),
+        ),
+    ] {
+        apply_claude_code_line(&tool_use(id, tool, input), &mut accumulator);
+    }
+    assert!(accumulator.provider_skills.is_empty());
+    let summary = accumulator.activity_summary().expect("activity summary");
+    assert_eq!(summary.skills, vec![shaped]);
+    assert_eq!(
+        summary.capability_collection_version.as_deref(),
+        Some("agent_capability_usage:v1")
+    );
+
     // Bounded: one name past the wire cap is kept, so truncation shows.
     let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     for index in 0..40 {
@@ -9421,6 +9444,9 @@ fn claude_subagent_first_prompt_never_becomes_title() {
 
 #[test]
 fn codex_agent_path_labels_replay_anonymous_production_subagents() {
+    // A task name is asked for the shape of a key as written, with its underscores.
+    let shaped = format!("/root/otel_{}", "a1b2".repeat(4));
+    assert_eq!(safe_codex_agent_display_label(shaped), None);
     for (agent_path, expected) in [
         ("/root/repair_baseline_test", "repair baseline test"),
         (

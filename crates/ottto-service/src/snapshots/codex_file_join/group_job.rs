@@ -350,19 +350,17 @@ impl GroupBoot {
         )
     }
 
-    /// How a session went on after its sum was sent: `None` when that is not
-    /// proven, else whether it is summed again. It is proven when every file
-    /// of the settled fold is still here and accepted, and one has another
-    /// listing stamp or the session has a file the fold never read. It is
-    /// summed again when the sum's counts are saved, every file is compressed,
-    /// none is smaller than the fold read it, and one is larger or new: a
-    /// touched file is no reason to read. A sum that waits for its answer with
-    /// its counts saved changes neither.
+    /// How a session went on after its sum was sent: `None` when a change is
+    /// not proven, `Some(false)` when it is proven and held, `Some(true)` when
+    /// the session is summed again. Proof needs every file of the settled fold,
+    /// still here and accepted. A new sum needs every file compressed, none
+    /// smaller than the fold read it, and one larger or new: a touched file is
+    /// no reason to read. A sum that waits for its answer with its counts saved
+    /// changes neither.
     fn changed_after_sent(&self, index: &ScanIndex) -> Option<bool> {
         let keys = self.group.members.iter().map(|m| local_index_key(&m.path));
         let fold = keys.clone().find_map(|key| settled_fold(index, &key))?;
-        let (mut known, mut changed, mut grown) = (0, false, false);
-        let (mut counted, mut sealed) = (false, true);
+        let (mut known, mut changed, mut grown, mut sealed) = (0, false, false, true);
         for key in keys {
             let stat = fs::symlink_metadata(&key).ok().filter(|s| s.is_file())?;
             sealed &= codex_archive_path(Path::new(&key));
@@ -378,7 +376,6 @@ impl GroupBoot {
                         && codex_index_file_body_accepted(index, &key, entry) =>
                 {
                     known += 1;
-                    counted |= entry.codex_sent_counts.is_some();
                     changed |= !entry.same_listing_stamp_as(&stat);
                     grown |= stat.len() > entry.size_bytes;
                     sealed &= stat.len() >= entry.size_bytes;
@@ -387,7 +384,7 @@ impl GroupBoot {
                 _ => (changed, grown) = (true, true),
             }
         }
-        (changed && known == fold.len()).then_some(counted && sealed && grown)
+        (changed && known == fold.len()).then_some(sealed && grown)
     }
 
     pub(in crate::snapshots) fn step_with_cache(
@@ -1477,13 +1474,15 @@ pub(in crate::snapshots) struct EndInputs<'a> {
 /// Reuse the existing refusal memo and attempt fence for sealed independent
 /// inputs. No refusal grants delivery or acceptance credit to a member.
 /// Every member is sealed, so the entry needs no live witness (a compressed
-/// member has none) and wakes on any change of the last member's stamp.
+/// member has none) and wakes on any change of the last member's stamp. The
+/// `sum_refused` count has every refused sum, a lower one included.
 pub(in crate::snapshots) fn refuse_independent(
     group: &GroupJob,
     sampling: Option<&sampled_scan::Context>,
     index: &mut ScanIndex,
     mut targets: DisclosureTargets<'_>,
 ) {
+    tail_source::counters::bump(SnapshotSource::Codex, "codex_joined_session", "sum_refused");
     let disclosure = refusal_disclosure();
     if let Some(context) = sampling {
         if let (Some(digest), Some(stamp), Some(last)) = (

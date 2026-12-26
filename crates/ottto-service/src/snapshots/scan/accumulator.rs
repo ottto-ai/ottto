@@ -707,8 +707,14 @@ impl SnapshotAccumulator {
         if !normalized.is_empty()
             && normalized.len() <= 128
             && self.provider_skills.len() <= crate::session_attribution::MAX_SKILL_FACTS
+            && !self.provider_skills.contains(&normalized)
         {
-            self.provider_skills.insert(normalized);
+            // Checked as written: small letters can end the shape of a key.
+            if crate::key_shapes::holds_key(&value) {
+                self.skill_detector_incomplete = true;
+            } else {
+                self.provider_skills.insert(normalized);
+            }
         }
     }
 

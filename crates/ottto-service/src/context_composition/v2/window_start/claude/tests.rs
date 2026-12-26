@@ -67,6 +67,7 @@ impl File {
             ctx: ctx(),
             images: ImageRule::claude(Some("claude-opus-5-5")),
             labels,
+            names: 0..=i128::MAX,
         };
         let bytes = &self.bytes;
         let read = |at: At| {
@@ -255,9 +256,12 @@ fn first_then_compacted() {
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
             .text(KEPT_MESSAGES, "Done before.")
             .add(SYSTEM, BLOCK_TOKENS)
-            .text(KEPT_MESSAGES, r#"Read{"file_path":"a.rs"}"#)
+            .text(
+                named(ConversationKept, Kind::KeptMessages, "Read"),
+                r#"Read{"file_path":"a.rs"}"#,
+            )
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
-            .text(KEPT_RESULTS, "ok")
+            .text(named(ConversationKept, Kind::KeptToolResults, "Read"), "ok")
             .add(SYSTEM, BLOCK_TOKENS)
             .text(
                 Key::Start(ConversationKept, Kind::KeptFiles, None),
@@ -289,6 +293,70 @@ fn first_then_compacted() {
         }
         let read = measured / 2;
         assert_eq!(sums, [3 * read, 0, 3 * (measured - 2 - read), 6, 0]);
+    });
+}
+
+/// [behaviour] A kept call goes by its tool when its line allows names, and
+/// a kept result by the tool of the call with its id when both lines do. The
+/// sizes are the same either way.
+#[test]
+fn kept_calls_and_results_go_by_their_tool() {
+    start_token_meter::with_test_lend(|| {
+        let connector = "mcp__0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f__search";
+        // Two calls share the last id.
+        let calls = [
+            ("t1", "Bash", "Bash"),
+            ("t2", connector, "other connector/search"),
+            ("t3", "Bash", "Bash"),
+            ("t3", "Read", "Read"),
+        ];
+        let results = [
+            ("t2", "one two", Some("other connector/search")),
+            ("t1", "three", Some("Bash")),
+            ("t1", "four five", None),
+            ("t3", "six", None),
+        ];
+        let uses = calls
+            .iter()
+            .map(|(id, name, _)| json!({"type":"tool_use","id":id,"name":name,"input":{}}));
+        let answers = results
+            .iter()
+            .map(|(id, text, _)| json!({"type":"tool_result","tool_use_id":id,"content":text}));
+        let lines = [
+            shape("s1", "Fixed.", json!([])),
+            body("b1", "assistant", uses.collect()),
+            body("b2", "user", answers.collect()),
+            request("r1", "s1", &["b1", "b2"]),
+        ];
+        for (call_labels, result_labels) in [(true, true), (false, true), (true, false)] {
+            let mut file = File::default();
+            file.starts.open(true);
+            for (line, labels) in lines.iter().zip([true, call_labels, result_labels, true]) {
+                file.feed_as(&line.to_string(), Some(labels));
+            }
+            let mut expected = Expected::default()
+                .text(SYSTEM, "Fixed.")
+                .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS);
+            for (_, name, tool) in calls {
+                let tool = call_labels.then(|| tool.into());
+                let key = Key::Start(ConversationKept, Kind::KeptMessages, tool);
+                expected = expected
+                    .text(key, &format!("{name}{{}}"))
+                    .add(SYSTEM, BLOCK_TOKENS);
+            }
+            expected = expected.add(SYSTEM, MESSAGE_TOKENS);
+            for (_, text, tool) in results {
+                let tool = tool.filter(|_| call_labels && result_labels);
+                let key = Key::Start(
+                    ConversationKept,
+                    Kind::KeptToolResults,
+                    tool.map(Into::into),
+                );
+                expected = expected.text(key, text).add(SYSTEM, BLOCK_TOKENS);
+            }
+            let places = file.reply("r1", expected.total(), true).unwrap();
+            assert_eq!(sizes(&places), expected.sizes());
+        }
     });
 }
 
@@ -450,18 +518,69 @@ fn undivided_without_the_whole_request() {
         (continued, "r1", false),
     ];
     start_token_meter::with_test_lend(|| {
-        for (line, reference, divided) in cases {
+        let cases = cases.iter().flat_map(|case| [(false, case), (true, case)]);
+        for (compacted, (line, reference, divided)) in cases {
             let mut file = File::default();
-            file.starts.open(false);
+            file.starts.open(compacted);
             file.feed(&[
                 shape("s1", "Base.", json!([])),
                 user("Hi"),
                 body("b1", "user", json!("Hi")),
-                line,
+                line.clone(),
             ]);
             let whole = count("Base.") + count("Hi") + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
-            assert_eq!(file.reply(reference, whole, true).is_some(), divided);
+            assert_eq!(file.reply(reference, whole, true).is_some(), *divided);
         }
+    });
+}
+
+/// [behaviour] After a compaction, a request that keeps the first messages of
+/// another one divides like the request that holds them all. It stays whole
+/// when that one is not whole itself, has another shape or fewer messages, or
+/// when the messages miss the measured size.
+#[test]
+fn a_restart_divides_with_the_messages_it_keeps() {
+    let [first, second, last] = [40, 30, 20].map(|n| "Fix the bug in the parser. ".repeat(n));
+    let keeps = |keep: u64| {
+        json!({"type":"api-request","id":"r2","shapeHash":"s1","base":"r1",
+            "keep":keep,"tail":["b4"]})
+    };
+    let chain = json!({"type":"api-request","id":"r1","shapeHash":"s1","base":"r0",
+        "keep":1,"tail":["b2","b1"]});
+    let base = request("r1", "s1", &["b1", "b2", "b3"]);
+    let whole = request("r2", "s1", &["b1", "b2", "b4"]);
+    start_token_meter::with_test_lend(|| {
+        let texts = ["Base.", &first, &second, &last].map(count);
+        let measured = texts.iter().sum::<u64>() + 3 * MESSAGE_TOKENS + 4 * BLOCK_TOKENS + 5;
+        let divide = |compacted, earlier: &Value, answered: Value| {
+            let mut file = File::default();
+            file.starts.open(compacted);
+            file.feed(&[
+                shape("s1", "Base.", json!([])),
+                shape("s2", "Other.", json!([])),
+                body("b0", "user", json!("Sent before.")),
+                request("r0", "s1", &["b0"]),
+                body("b1", "user", json!(first)),
+                body("b2", "user", json!(second)),
+                body("b3", "user", json!("Not sent again.")),
+                earlier.clone(),
+                body("b4", "user", json!(last)),
+                answered,
+            ]);
+            file.reply("r2", measured, true).as_ref().map(sizes)
+        };
+        let expected = divide(true, &base, whole.clone()).unwrap();
+        let joined = divide(true, &base, keeps(2)).unwrap();
+        assert_eq!(joined, expected);
+        assert_eq!(joined.iter().map(|(_, size)| size).sum::<u64>(), measured);
+        // Too few messages miss the measured size.
+        assert!(divide(true, &base, keeps(1)).is_none());
+        assert!(divide(true, &base, keeps(4)).is_none());
+        assert!(divide(true, &chain, keeps(2)).is_none());
+        let other = request("r1", "s2", &["b1", "b2"]);
+        assert!(divide(true, &other, keeps(2)).is_none());
+        assert!(divide(false, &base, whole).is_some());
+        assert!(divide(false, &base, keeps(2)).is_none());
     });
 }
 

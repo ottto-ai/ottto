@@ -20,9 +20,9 @@ pub(crate) mod family;
 pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
-pub(crate) use v2::{claude_behind_reminders, message_texts, split_reminders};
+pub(crate) use v2::{claude_behind_reminders, message_texts, split_reminders, CLAUDE_FROM_SESSION};
 
-use crate::context_footprint::{plain_text, safe_text};
+use crate::context_footprint::plain_text;
 pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
 use std::borrow::Cow;

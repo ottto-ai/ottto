@@ -67,18 +67,6 @@ pub(super) fn require_cli_token(
     }
 }
 
-pub(super) fn require_non_empty_field(
-    value: Option<&str>,
-    field: &str,
-) -> Result<(), LocalApiError> {
-    if value.is_some_and(|candidate| !candidate.trim().is_empty()) {
-        return Ok(());
-    }
-    Err(LocalApiError::InvalidRequest(format!(
-        "{field} is required for telemetry control"
-    )))
-}
-
 pub(super) fn validate_control_token_with_backend(
     api_base_url: &str,
     token: &str,
@@ -570,7 +558,6 @@ fn decode_control_token_payload(token: &str) -> Result<serde_json::Value, LocalA
 
 pub(super) fn action_slug(action: &TelemetryControlAction) -> &'static str {
     match action {
-        TelemetryControlAction::EnableTelemetry => "enable_telemetry",
         TelemetryControlAction::DisableTelemetry => "disable_telemetry",
         TelemetryControlAction::Status => "status",
     }

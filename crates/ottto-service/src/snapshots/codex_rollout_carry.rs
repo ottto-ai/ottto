@@ -14,7 +14,7 @@ fn absent(path: &Path) -> bool {
 /// (`Frame_Content_Size`), from its first bytes only. Codex compresses an
 /// unchanged cold rollout and records its length; `None` when the header
 /// records none or cannot be read.
-fn compressed_content_length(file: &File) -> Option<u64> {
+pub(crate) fn compressed_content_length(file: &File) -> Option<u64> {
     use std::os::unix::fs::FileExt;
     // ZSTD_FRAMEHEADERSIZE_MAX: the longest frame header.
     let mut header = [0u8; 18];

@@ -66,13 +66,9 @@ fn ottto_direct(env: &Map<String, Value>) -> bool {
         })
 }
 
-/// `clear_opt_out` is the explicit source Enable: it replaces opt-out values
-/// (including the one Disable writes) but still preserves external exporters.
-fn merge(
-    settings: &mut Value,
-    approved: &[(&str, String)],
-    clear_opt_out: bool,
-) -> io::Result<Option<Outcome>> {
+/// An opt-out (including the one Disable writes) and an external exporter are
+/// kept.
+fn merge(settings: &mut Value, approved: &[(&str, String)]) -> io::Result<Option<Outcome>> {
     let object = settings
         .as_object_mut()
         .ok_or_else(|| invalid("settings is not an object"))?;
@@ -82,9 +78,6 @@ fn merge(
     let env = env
         .as_object_mut()
         .ok_or_else(|| invalid("env is not an object"))?;
-    if clear_opt_out {
-        env.retain(|key, value| !opt_out(key, value));
-    }
     if env.iter().any(|(key, value)| opt_out(key, value)) {
         return Ok(Some(Outcome::OptedOut));
     }
@@ -434,7 +427,6 @@ mod unix {
     pub(super) fn reconcile_default(
         root: &Path,
         approved: &[(&str, String)],
-        clear_opt_out: bool,
         edit: impl FnOnce(&mut Value) -> io::Result<()>,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<(Outcome, Option<Outcome>)> {
@@ -451,7 +443,7 @@ mod unix {
             |settings| {
                 // A kept env stays as it was; the root's own edit still runs.
                 let mut merged = settings.clone();
-                kept = merge(&mut merged, approved, clear_opt_out)?;
+                kept = merge(&mut merged, approved)?;
                 if kept.is_none() {
                     *settings = merged;
                 }
@@ -481,7 +473,7 @@ mod unix {
             root,
             true,
             false,
-            |settings| merge(settings, approved, false),
+            |settings| merge(settings, approved),
             before_commit,
         )
     }
@@ -977,17 +969,16 @@ pub(crate) fn reconcile(root: &Path, approved: &[(&str, String)]) -> io::Result<
 pub(crate) fn reconcile_default(
     root: &Path,
     approved: &[(&str, String)],
-    clear_opt_out: bool,
     edit: impl FnOnce(&mut Value) -> io::Result<()>,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(Outcome, Option<Outcome>)> {
     #[cfg(unix)]
     {
-        unix::reconcile_default(root, approved, clear_opt_out, edit, before_commit)
+        unix::reconcile_default(root, approved, edit, before_commit)
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, approved, clear_opt_out, edit, before_commit);
+        let _ = (root, approved, edit, before_commit);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "managed settings require no-follow filesystem support",

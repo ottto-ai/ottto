@@ -163,7 +163,16 @@ impl ScanIndex {
                 || entry
                     .modified_unix_nanos
                     .is_some_and(|value| value != candidate.modified_unix_nanos));
-        if transcript_changed {
+        // A queued verifying re-read stays one when the file has grown since:
+        // only a Full verifies it. Once that read has started, whatever became
+        // of it, growth is read as usual.
+        let verifies = || {
+            candidate.size_bytes > entry.size_bytes
+                && entry.source_file_fingerprint.is_empty()
+                && claude_request_census::holds_for_verifying_read(self, &key)
+                && claude_request_census::verifying_attempt_open(&key)
+        };
+        if transcript_changed && !verifies() {
             return (
                 CandidateDecision::Parse,
                 Some(CandidateParseReason::TranscriptChanged),

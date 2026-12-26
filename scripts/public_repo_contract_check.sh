@@ -2192,10 +2192,6 @@ def check_diagnostics_docs_contracts() -> None:
                 "troubleshooting docs must keep verify repair daemon-owned and narrow",
             ),
             (
-                "runs telemetry smoke only after\nthe config is clean",
-                "troubleshooting docs must keep telemetry smoke after clean config",
-            ),
-            (
                 "If repair JSON requires browser approval, or if verify\n"
                 "returns `patch_disabled`, do not edit config files directly.",
                 "troubleshooting docs must prohibit direct config edits on browser approval or patch_disabled",

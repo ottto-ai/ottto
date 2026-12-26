@@ -1079,6 +1079,28 @@ fn a_message_behind_a_reminder_keeps_its_own_part() {
     );
 }
 
+/// [behaviour] A message another session sent arrives marked as an
+/// addition and is written by an agent. A summary stays a summary.
+#[test]
+fn a_message_from_another_session_is_by_an_agent() {
+    let mut line = sent(Some("peer"), json!("status?"));
+    line["isMeta"] = json!(true);
+    assert_eq!(
+        ids(claude_user_text(&claude(), &line)),
+        "your_prompts/by_agent"
+    );
+    // The summary after a compaction keeps its part, whatever turn was running.
+    line["isCompactSummary"] = json!(true);
+    for meta in [true, false] {
+        line["isMeta"] = json!(meta);
+        assert_eq!(
+            ids(claude_user_text(&claude(), &line)),
+            "automatic_additions/compaction_summary",
+            "{meta}"
+        );
+    }
+}
+
 /// [behaviour] Without a reminder, only the app's own two marks move a
 /// message out of what the person typed.
 #[test]

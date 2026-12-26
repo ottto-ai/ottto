@@ -212,12 +212,14 @@ file-system hint / periodic listing → select file → read new bytes from save
   smaller than the sum read it, and one is larger or new. The counts of each sum are
   saved with its pending mark before the upload; a later sum that is lower in requests,
   input, cached input, uncached input or output is not sent and the group stays held.
-  A group without saved counts, a touched file, and any other change stay held and are
-  shown as not fully counted. Reading a group takes the durable six-hour growth claim,
+  A group summed before counts were saved follows the same file rule. Its first new sum
+  has none to compare with and may be lower; one without any usage is held. A touched file
+  and any other change stay held and are shown as not fully counted. Reading a group takes the durable six-hour growth claim,
   first sums included; a sum of the same file revisions that waits for its answer follows
   the retry of its upload instead. A file left of a summed session is never counted alone.
   `durable_tail_alarm` counts these as `codex_joined_session` rows: `first_sum`,
-  `summed_again`, `lower_sum_held`, `read_waits` and `changed_after_sent`.
+  `summed_again`, `lower_sum_held`, `sum_refused` (every refused sum, lower ones included),
+  `read_waits` and `changed_after_sent`.
   Missing accepted members remain owed when the saved state cannot prove
   a complete replacement. Member activity/tool and
   provider-skill facts merge before their existing projection; changed files stay distinct and artifacts
@@ -364,7 +366,10 @@ before the first write or when it wrote both buckets), pause since the previous 
 (first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
 the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
 previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
-Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+The list follows the admission of the file's context numbers: a family file outside the batch,
+read on from its saved place, does not withhold it. A request the money fold sets aside is left
+out, also when its owner is outside the batch. Nothing is stored. The list sits outside the
+session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
 
@@ -703,7 +708,7 @@ model listings remain uncached because their output depends on Pi config/auth.
 The allowlisted zsh login-shell provider environment is shared in process memory
 for 30 minutes per effective HOME, including failed imports. Concurrent callers
 share one bounded import; current process values are merged afresh and win.
-Pi verification and explicit status refresh re-import and repopulate it.
+Explicit status refresh re-imports and repopulates it.
 Environment values are never logged or persisted.
 
 The status read of each source's active-session reconciliation uses the same
@@ -937,7 +942,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   loss-free Tail bound to the verified predecessor entry and head. This does not supply missing
   request identities, complete-negative evidence, Full credit or upload acceptance. An
   unverified one, which holds its root, gets one queued Full re-read (`census_verify`) per
-  file state before save (RAM only; a changed file waits six hours after its last attempt); a
+  file state before save (RAM only; a changed file waits six hours after its last attempt),
+  which growth after the queueing does not replace and which takes no growth claim; a
   loss-free Full releases the root, and one that stays unverified is not retried. Each attempt
   is counted by outcome in the `census_hold_release_full` process totals on the local census line.
 - The Tail is one more kind in the same state database, committed in the same save as the index.
@@ -978,6 +984,17 @@ saved run, the context reader checks hourly for a run in
 the current 8-hour UTC slot. Unless a first-install follow-up is pending,
 a different or missing build on the last run in that slot allows one more
 run with the day's remaining full-read budget.
+
+For Codex, the plain rollout wins over its compressed copy. On the first
+pass, the reader pins archives written in the last 30 days at their decoded
+length. Import steps read those files after the opening answer arrives.
+A later archive without a pin needs a first line dated within 30 days and
+after installation or reset, plus the opening answer. A longer archive
+resumes only when its decoded prefix matches the checkpoint. Both encodings
+share the plain name, the last complete line offset and its samples.
+A compressed read must reach the end of the frame on the same unchanged
+file before any counts commit. An interrupted read retries from the start
+of the frame without a repair grant.
 
 Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
@@ -1094,10 +1111,17 @@ session that then stays idle, is counted as a request. It is marked as
 unmeasured only if a later pass saves its shard after the file has been idle
 for more than two days.
 A compaction size can add ordinary unplaced growth without a type charge.
-When a prompt gets smaller and nothing says what left, the part the request
-read from the cache keeps its keys and the rest goes to the key `not_placed`,
-as does growth no item explains. Output is credited once to its own request:
-thinking takes the provider's count and the reply's items share the rest.
+When a prompt gets smaller and nothing says what left, two parts keep their
+keys: what the request read from the cache, and the window's start, up to the
+size of the request. The rest goes to the key `not_placed`, as does growth no
+item explains. Claude Code's requests after a change of model still hold the
+start, though nothing of it is cached and earlier thinking is gone. For other
+smaller requests this is concluded from their sizes. The start keeps the size
+it was counted at, so thinking that left the conversation kept in it, or a
+tool taken away, stays counted until the next compaction. A request smaller
+than the start cuts it to that request, and it does not grow back.
+Output is credited once to its own request: thinking takes the provider's
+count and the reply's items share the rest.
 A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
@@ -1205,6 +1229,13 @@ earlier build goes without the table. The daily list of files read
 (`top_files`) uses the same check, and there a file outside the repository goes
 by its file name.
 
+When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
+22-column day carry two more columns, the last: how many of the row's tool
+results were above 5,000 tokens, and their tokens. A result divided over
+several commands is tested per command. A size is the reader's estimate when
+the result arrives, and it is credited to the request that carries the result.
+A day partly counted by an earlier build goes without the two columns.
+
 For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
 version never goes into a name. There is no name when that folder is not known,
@@ -1305,7 +1336,10 @@ group (`start_*` for a file's first window, `restart_*` after a compaction)
 and `by_you` for a first typed message, and the parts of a group add up to
 its row for each token type. A start whose request is not in the file, that
 holds a block with no known weight, or whose parts miss the measured size by
-10% or more keeps its one `opening` row and sends no parts.
+10% or more keeps its one `opening` row and sends no parts. After a
+compaction, a request can keep the first messages of another one logged
+since. The reader takes them from there when that one is whole and has the
+same system text and tools; it follows one such step and no more.
 
 A Claude Code part takes a name only from a line whose own time allows it. A
 body has no time in the log and goes by the last line with one. A line that
@@ -1316,6 +1350,10 @@ plain: real folders from the checkout root down, no link at any step, no
 is counted without a name. A checked path is kept for the scan, up to 4,096
 of them before the cache starts again, and nothing is saved. A checkout that
 appears while a scan runs can be seen only by the next one.
+
+A tool call kept after a compaction goes by its tool's name. Its result takes
+the name of the call with its id in the same request, when both lines allow
+names. The walk holds the ids only until it ends.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
@@ -1381,7 +1419,9 @@ change proceeds and a previously admitted upload can still send afterwards.
 
 A reset preserves the gate under the state directory lock. Recovery after
 loss of the install record creates a random era and rejects all counts from
-other eras. A changed era or epoch at commit restores only the previous
+other eras. When only the record is lost, the next answer that allows
+counting makes a new one (`record_remade`). Each open file goes on from its
+end at its next read, and no history is imported. A changed era or epoch at commit restores only the previous
 counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. The install gate and each
 record keep the server's `window_labels_on_since` and the Mac's first
@@ -1664,7 +1704,7 @@ placement and the three flat lists; it does not measure visibility or imports.
   `collection_health`, `source_health`, `tracking_confirmation`, `snapshot_audit`.
 - **Local session views**: `active_sessions`, `detected_uses`, `claude_desktop`,
   `claude_session_registrations`, `internal_session`.
-- **Small shared code**: `hex`, `canonical_json`.
+- **Small shared code**: `hex`, `canonical_json`, `key_shapes`.
 - **Test support** (compiled only for tests): `test_effects`, `test_isolation`, `test_scratch`,
   `retry_allocation_probe`, `retry_integrated_driver`, and the `*_tests.rs` files.
 
@@ -1813,7 +1853,8 @@ text, paths or raw identifiers; types holding local-only text don't derive `Debu
 never inferred across sessions, folders, machines, parent and child sessions, profiles or copies.
 What a privacy setting removes from an upload is decided in `upload_policy.rs`, or by the builders
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
-sent.
+sent. The same step leaves out a session title, label or skill with the shape of a key (`key_shapes`)
+and gives such a tool the shared hidden name, its calls added up.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
@@ -1857,7 +1898,7 @@ plugin's MCP server), turns hooks off with `--settings`, and sets
 (`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
 `started_at_root: false`. Both reads ask for the OpenTelemetry
 exporters off with `--settings` (managed settings can still enforce one), pass
-`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+`--no-session-persistence`, and use a reserved `--session-id` (`internal_session`,
 dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
 routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
 metrics line.
@@ -2082,7 +2123,9 @@ never sees a key.
 
 ## Local health diagnostics
 
-Verification authorizes before source reads or result writes; setup authorizes
+Verify checks local configuration and registration. Readiness reports no usage
+and leaves Repair waiting for parsed activity. Verify authorizes before source
+reads or result writes. Setup authorizes
 before acquiring the process-wide scan lock. Telemetry controls require the
 validated user and organization to match the connected local account, under the
 identity lifecycle lock, and refuse work while an identity change is reserved.

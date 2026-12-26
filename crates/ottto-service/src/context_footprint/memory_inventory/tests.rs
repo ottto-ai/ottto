@@ -2208,6 +2208,10 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
         "AKIAABCDEFGHIJKLMNOP",
         "xoxb-1234567890-abcdefghijkl",
         "id 3f1e2d4c5b6a79880716253443526170819a8b7c",
+        // Known by the start and twenty signs in all, without a digit.
+        "github_pat_abcdefghi",
+        "sk-abcdefghijklmnopq",
+        "hf_abcdefghijklmnopq",
     ] {
         assert!(sensitive_text(sensitive), "{sensitive}");
         assert_eq!(checked(sensitive, 200), None, "{sensitive}");
@@ -2980,3 +2984,5 @@ fn an_unavailable_registration_is_skipped_beside_the_default_inventory() {
         );
     }
 }
+
+mod key_shapes;
