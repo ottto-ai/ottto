@@ -41,7 +41,7 @@ use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshot_roots::registered_scan_roots;
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules};
+use crate::upload_policy::{filter_footprint, harvest_allowed, leave_out_ids, FootprintRules};
 use anyhow::{anyhow, Result};
 use ottto_core::{
     compiled_release_version, read_codex_config_file_secure, CodexHomeTrust, LocalDeviceBinding,
@@ -1481,7 +1481,7 @@ pub(crate) fn harvest_source(
         &folders,
         &account,
     );
-    let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+    let (mut uploaded, mut skipped, mut failed, mut rows_left_out) = (0usize, 0, 0, 0);
     // Once the account check has failed nothing more goes.
     let candidates = account.until_stopped(deadline, candidates);
     for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
@@ -1505,6 +1505,7 @@ pub(crate) fn harvest_source(
             skipped += 1;
             continue;
         };
+        rows_left_out += leave_out_ids(request, rules.policy);
         match upload_checked(
             &|| roster.current() && account.may_send(support_dir, SnapshotSource::Codex),
             client,
@@ -1528,7 +1529,7 @@ pub(crate) fn harvest_source(
         }
     }
     eprintln!(
-        "codex_session_start_harvest_metrics discovered={} uploaded={uploaded} skipped={skipped} failed={failed} {} {}",
+        "codex_session_start_harvest_metrics discovered={} uploaded={uploaded} skipped={skipped} failed={failed} rows_left_out={rows_left_out} {} {}",
         uploaded + skipped + failed,
         account.log_fields("codex_prelude", uploaded, left),
         feed.metrics()

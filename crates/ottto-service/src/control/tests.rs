@@ -17335,6 +17335,7 @@ mod account_reads;
 mod admission_matrix;
 mod claude_live_check_login;
 mod connect_after_disconnect;
+pub(crate) mod connect_again;
 
 /// Doctor names a second install variant: a formula next to an app-owned
 /// daemon (each keg version once), a Homebrew-owned daemon with an app bundle

@@ -2778,6 +2778,10 @@ fn install_created_thread(home: &OracleHome, fork: bool, session: &str, priority
         .unwrap();
 }
 
+mod codex_archived_created_thread {
+    include!("tests/codex_archived_created_thread.rs");
+}
+
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]

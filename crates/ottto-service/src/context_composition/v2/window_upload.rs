@@ -360,29 +360,21 @@ fn credential_failure() {
 
 const MAX_HINT_AGE_SECS: i64 = 6 * 60 * 60;
 
-pub(crate) fn window_credential_change(erase: bool) -> Option<File> {
+pub(crate) fn window_credential_change() -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, erase, false, destination, ADMISSION_LIMIT)
+    credential_change(&dir, false, ADMISSION_LIMIT)
 }
 
 pub(crate) fn finish_window_switch() -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, false, true, destination, ADMISSION_LIMIT)
+    credential_change(&dir, true, ADMISSION_LIMIT)
 }
 
-// Keep the guard through the local binding replacement. A missing destination on
-// logout is ambiguous, so cover all accounts in that case. If both writes
-// fail, logout still proceeds without a durable erase boundary. Signing back
-// into the same account can then send its pending units. If the admission
-// lock fails or exceeds ADMISSION_LIMIT, logout or switch proceeds and an
-// already admitted upload can still send afterwards.
-fn credential_change(
-    dir: &Path,
-    erase: bool,
-    resumed_only: bool,
-    destination: impl FnOnce() -> Result<Option<String>>,
-    limit: Duration,
-) -> Option<File> {
+// Keep the guard through the local binding replacement. Pending units stay on
+// the Mac and go only to their own destination. If the admission lock fails or
+// exceeds ADMISSION_LIMIT, logout or switch proceeds and an already admitted
+// upload can still send afterwards.
+fn credential_change(dir: &Path, resumed_only: bool, limit: Duration) -> Option<File> {
     let Ok(guard) = super::checkpoint::create_dir_durable(dir)
         .map_err(anyhow::Error::from)
         .and_then(|()| lock(dir))
@@ -393,14 +385,9 @@ fn credential_change(
         }
         return None;
     };
-    let dest = if erase {
-        destination().ok().flatten()
-    } else {
-        None
-    };
     for source in [Source::Claude, Source::Codex] {
         let path = install_path(dir, source.label());
-        update_install(&path, erase, resumed_only, dest.as_deref(), write_json);
+        update_install(&path, resumed_only, write_json);
     }
     // No new fence can pass while the local credentials are being replaced.
     // An already admitted sender needs no directory lock to finish its POST.
@@ -412,9 +399,7 @@ fn credential_change(
 
 fn update_install(
     path: &Path,
-    erase: bool,
     resumed_only: bool,
-    destination: Option<&str>,
     mut save: impl FnMut(&Path, &InstallRecord) -> std::io::Result<u64>,
 ) {
     match read_json::<InstallRecord>(path) {
@@ -423,13 +408,6 @@ fn update_install(
             let gate = &mut saved.gate;
             if resumed_only && !gate.counting() {
                 return;
-            }
-            if erase {
-                if let Some(id) = destination {
-                    gate.erased_through.insert(id.to_owned(), gate.epoch);
-                } else {
-                    gate.erased_all_through = gate.epoch;
-                }
             }
             gate.credential_change();
             if gate.ensure_era().is_ok() && save(path, &saved).is_ok() {

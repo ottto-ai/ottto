@@ -546,6 +546,8 @@ impl std::error::Error for ProviderDailyReferenceUploadRejected {}
 pub enum ProviderDailyReferenceContractRejection {
     AccountExcluded,
     GrantEpochConflict,
+    /// The owner withdrew the approval, possibly in another browser.
+    GrantRevoked,
     Other,
 }
 
@@ -2319,29 +2321,30 @@ impl SnapshotApiClient {
             )?
             .into_json()
             .map_err(|error| anyhow!("parse provider daily reference response failed: {error}")),
-            Err(ureq::Error::Status(code @ (401 | 403), _response)) => {
-                Err(anyhow::Error::new(ProviderDailyReferenceUploadRejected {
-                    status: code,
-                }))
-            }
-            Err(ureq::Error::Status(code @ (400 | 404 | 409 | 422), response)) => {
-                let reason = if code == 409 {
-                    let body = response.into_json::<serde_json::Value>().ok();
-                    match body
-                        .as_ref()
-                        .and_then(|value| value.pointer("/detail/code"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        Some("provider_daily_reference_account_excluded") => {
-                            ProviderDailyReferenceContractRejection::AccountExcluded
-                        }
-                        Some("provider_daily_reference_grant_epoch_mismatch") => {
-                            ProviderDailyReferenceContractRejection::GrantEpochConflict
-                        }
-                        _ => ProviderDailyReferenceContractRejection::Other,
+            Err(ureq::Error::Status(code @ (400 | 401 | 403 | 404 | 409 | 422), response)) => {
+                let body = matches!(code, 403 | 409)
+                    .then(|| response.into_json::<Value>().ok())
+                    .flatten();
+                let named = body
+                    .as_ref()
+                    .and_then(|value| value.pointer("/detail/code"))
+                    .and_then(Value::as_str);
+                let reason = match (code, named) {
+                    (403, Some("provider_daily_reference_grant_revoked")) => {
+                        ProviderDailyReferenceContractRejection::GrantRevoked
                     }
-                } else {
-                    ProviderDailyReferenceContractRejection::Other
+                    (401 | 403, _) => {
+                        return Err(anyhow::Error::new(ProviderDailyReferenceUploadRejected {
+                            status: code,
+                        }))
+                    }
+                    (409, Some("provider_daily_reference_account_excluded")) => {
+                        ProviderDailyReferenceContractRejection::AccountExcluded
+                    }
+                    (409, Some("provider_daily_reference_grant_epoch_mismatch")) => {
+                        ProviderDailyReferenceContractRejection::GrantEpochConflict
+                    }
+                    _ => ProviderDailyReferenceContractRejection::Other,
                 };
                 Err(anyhow::Error::new(ProviderDailyReferenceContractRejected {
                     status: code,

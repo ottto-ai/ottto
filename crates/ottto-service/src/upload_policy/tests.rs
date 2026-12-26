@@ -496,3 +496,49 @@ fn codex_sleep_and_async_user_tools_are_built_in_window_tools() {
         assert_eq!(withheld_window_tool(name), name);
     }
 }
+
+/// [behaviour] One skill or agent named by an id is left out and counted, and
+/// nothing else changes. With names off the counts are of the whole lists.
+#[test]
+fn a_row_an_id_names_is_left_out_and_counted() {
+    let id = "12345678-abcd-4234-8234-123456789abc";
+    let on = SnapshotUploadPolicy::default();
+    let off = SnapshotUploadPolicy::MOST_PRIVATE;
+    for (ordinary, kind) in [
+        (claude_request(), "skill"),
+        (claude_request(), "custom_agent"),
+        (codex_request(), "skill"),
+    ] {
+        let mut read = ordinary.clone();
+        let mut named = item(kind);
+        named.name = format!("{id}:report");
+        named.source = Some(format!("Plugin ({id})"));
+        let rows = match kind {
+            "skill" => &mut read.skills,
+            _ => &mut read.custom_agents,
+        };
+        rows.insert(0, named);
+
+        let mut sent = read.clone();
+        assert_eq!(leave_out_ids(&mut sent, on), 1, "{kind}");
+        assert_eq!(sent, ordinary, "{kind}");
+        assert_eq!(leave_out_ids(&mut sent, on), 0, "{kind}");
+        assert_eq!(sent, ordinary, "{kind}");
+
+        let mut hidden = read.clone();
+        assert_eq!(leave_out_ids(&mut hidden, off), 0, "{kind}");
+        assert_eq!(hidden, read, "{kind}");
+        filter_footprint(&mut hidden, rules(off, true));
+        let counted = hidden.names_withheld.unwrap();
+        let counted = (counted.skills.count, counted.custom_agents.count);
+        let whole = (read.skills.len() as u64, read.custom_agents.len() as u64);
+        assert_eq!(counted, whole, "{kind}");
+    }
+
+    let mut read = claude_request();
+    read.skills[0].source = Some(format!("Plugin ({id})"));
+    assert_eq!(leave_out_ids(&mut read, on), 0);
+    let mut unsourced = claude_request();
+    unsourced.skills[0].source = None;
+    assert_eq!(read, unsourced);
+}

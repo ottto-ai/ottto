@@ -1,6 +1,7 @@
 //! A pass whose settings request fails: names wait for the next pass, and a
 //! saved "names off" still sends the sizes. Each case runs a whole pass of
-//! Claude Code and of Codex against a local server.
+//! Claude Code and of Codex against a local server. The last case is a pass
+//! whose lists name rows by an id.
 use super::*;
 use crate::codex_prelude_footprint::{self, CodexPreludeFeed};
 use crate::snapshot_client::{decode_activity_hint, read_http_bytes};
@@ -177,7 +178,7 @@ impl Case {
         project_transcripts(&cwds, &[(transcript, now)]);
         let starts = Arc::new(CodexPreludeFeed::default());
         let codex_home = home.join(".codex");
-        codex_prelude_footprint::tests::deliver_start_in(&starts, &codex_home, &workspace);
+        codex_prelude_footprint::tests::deliver_start_in(&starts, &codex_home, &workspace, None);
         Self {
             app,
             fake,
@@ -276,6 +277,83 @@ fn a_failed_settings_request_still_sends_sizes_when_names_were_off() {
             assert_eq!(sent.len(), 1, "{app:?}");
             assert!(!sent[0].contains(WORKSPACE), "{app:?}");
             assert!(sent[0].contains("\"categories\""), "{app:?}");
+        }
+    }
+}
+
+/// [behaviour] A whole pass sends no id that a skill, an agent or their source
+/// has. The other rows and the kinds' totals go up as read.
+#[test]
+#[serial_test::serial]
+fn a_pass_leaves_out_the_rows_an_id_names() {
+    const ID: &str = "12345678-abcd-4234-8234-123456789abc";
+    let claude = format!(
+        "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n\
+         ### Estimated usage by category\n| Category | Tokens | Percentage |\n|---|---:|---:|\n\
+         | Skills | 300 | 0.2% |\n| Custom agents | 200 | 0.1% |\n\n\
+         ### Skills\n| Skill | Source | Tokens |\n|---|---|---:|\n\
+         | {ID}:report | Plugin ({ID}) | 100 |\n| pdf | Plugin ({ID}) | 120 |\n\
+         | deploy | User | 80 |\n\n\
+         ### Custom Agents\n| Agent Type | Source | Tokens |\n|---|---|---:|\n\
+         | {ID}:reviewer | Plugin ({ID}) | 50 |\n| planner | User | 150 |\n"
+    );
+    let codex = format!(
+        "### Available skills\n- {ID}:report: Reports. (file: r0/SKILL.md)\n\
+         - deploy: Ship it. (file: r1/SKILL.md)\n"
+    );
+    for app in APPS {
+        let mut case = Case::new(app, true, true);
+        case.backend.down.store(false, Ordering::SeqCst);
+        let answer = json!({"result": claude, "is_error": false}).to_string();
+        fixed_folder_fake(&case.fake, &answer);
+        let workspace = case.home.parent().unwrap().join(WORKSPACE);
+        case.starts = Arc::new(CodexPreludeFeed::default());
+        codex_prelude_footprint::tests::deliver_start_in(
+            &case.starts,
+            &case.home.join(".codex"),
+            &workspace,
+            Some(&codex),
+        );
+        case.pass();
+
+        let sent = case.backend.sent();
+        assert_eq!(sent.len(), 1, "{app:?}");
+        assert!(!sent[0].contains(ID), "{app:?}");
+        let body = sent[0].split_once("\r\n\r\n").unwrap().1;
+        let body: Value = serde_json::from_str(body).unwrap();
+        let rows = |kind: &str| -> Vec<(String, Option<String>, u64)> {
+            let rows = body[kind].as_array().unwrap().iter();
+            rows.map(|row| {
+                (
+                    row["name"].as_str().unwrap().to_owned(),
+                    row["source"].as_str().map(str::to_owned),
+                    row["tokens"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+        };
+        let total = |kind: &str| {
+            let mut categories = body["categories"].as_array().unwrap().iter();
+            categories.find(|row| row["name"] == kind).unwrap()["tokens"].clone()
+        };
+        let user = || Some("User".to_owned());
+        if app == SnapshotSource::Codex {
+            let line = "- deploy: Ship it. (file: r1/SKILL.md)";
+            let other = Some("Other".to_owned());
+            let deploy = ("deploy".to_owned(), other, line.len() as u64);
+            assert_eq!(rows("skills"), [deploy]);
+            assert_eq!(total("Skills"), codex.len());
+        } else {
+            let skills = [
+                ("pdf".to_owned(), None, 120),
+                ("deploy".to_owned(), user(), 80),
+            ];
+            assert_eq!(rows("skills"), skills);
+            assert_eq!(rows("custom_agents"), [("planner".to_owned(), user(), 150)]);
+            assert_eq!(
+                (total("Skills"), total("Custom agents")),
+                (json!(300), json!(200))
+            );
         }
     }
 }
