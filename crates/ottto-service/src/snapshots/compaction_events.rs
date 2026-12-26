@@ -551,6 +551,36 @@ impl CodexCompactionSizes {
         }
         Ok(())
     }
+
+    /// A saved state can hold more entries than this version keeps: drop the
+    /// oldest. Call it after `restore_request_indices`, which needs them all.
+    pub(in crate::snapshots) fn keep_newest(&mut self) {
+        let excess = self.entries.len().saturating_sub(MAX_COMPACTION_TIMESTAMPS);
+        if excess > 0 {
+            self.entries = self.entries.split_off(excess);
+        }
+    }
+
+    /// A state with one full entry per timestamp, of any length.
+    #[cfg(test)]
+    pub(in crate::snapshots) fn of_any_length_for_test(at: &[String]) -> Self {
+        let size = |index: usize| NonZeroU64::new(index as u64 + 1);
+        Self {
+            entries: at
+                .iter()
+                .enumerate()
+                .map(|(index, at)| {
+                    let size = CodexCompactionSize {
+                        before: size(1_000 + index),
+                        after: size(index),
+                        request_index: size(index),
+                    };
+                    (at.clone(), size)
+                })
+                .collect(),
+            pending_after: false,
+        }
+    }
 }
 
 impl crate::heap_layout_bound::HeapLayoutBound for CodexCompactionSizes {
