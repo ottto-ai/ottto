@@ -1305,10 +1305,11 @@ bounded-lifetime release remains a SOURCE follow-up.
 
 After each source's `native_collection_page` line on macOS, a `native_page_heap`
 line carries `counts.malloc_in_use_bytes`: the heap in use at `page_start`,
-`sidecars_read` (title and state files), `files_listed`, `work_list_built` and
-`files_read`. The page line's own `malloc_in_use_bytes` is the value at the end.
-A page that resumes an earlier one can miss points. Sizes only, local
-diagnostics only; nothing reads them.
+`sidecars_read` (title and state files), `files_listed`, `work_list_built`,
+`codex_files_planned` (Codex only: its files' headers read and grouped by
+session) and `files_read`. The page line's own `malloc_in_use_bytes` is the
+value at the end. A page that resumes an earlier one can miss points. Sizes
+only, local diagnostics only; nothing in the service reads them.
 
 ## Change Reason Counters
 

@@ -1275,13 +1275,15 @@ pub(crate) enum HeapPoint {
     SidecarsRead,
     FilesListed,
     WorkListBuilt,
+    CodexFilesPlanned,
     FilesRead,
 }
-const HEAP_POINT_NAMES: [&str; 5] = [
+const HEAP_POINT_NAMES: [&str; 6] = [
     "page_start",
     "sidecars_read",
     "files_listed",
     "work_list_built",
+    "codex_files_planned",
     "files_read",
 ];
 
