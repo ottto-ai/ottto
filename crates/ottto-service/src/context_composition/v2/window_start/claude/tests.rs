@@ -518,18 +518,69 @@ fn undivided_without_the_whole_request() {
         (continued, "r1", false),
     ];
     start_token_meter::with_test_lend(|| {
-        for (line, reference, divided) in cases {
+        let cases = cases.iter().flat_map(|case| [(false, case), (true, case)]);
+        for (compacted, (line, reference, divided)) in cases {
             let mut file = File::default();
-            file.starts.open(false);
+            file.starts.open(compacted);
             file.feed(&[
                 shape("s1", "Base.", json!([])),
                 user("Hi"),
                 body("b1", "user", json!("Hi")),
-                line,
+                line.clone(),
             ]);
             let whole = count("Base.") + count("Hi") + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
-            assert_eq!(file.reply(reference, whole, true).is_some(), divided);
+            assert_eq!(file.reply(reference, whole, true).is_some(), *divided);
         }
+    });
+}
+
+/// [behaviour] After a compaction, a request that keeps the first messages of
+/// another one divides like the request that holds them all. It stays whole
+/// when that one is not whole itself, has another shape or fewer messages, or
+/// when the messages miss the measured size.
+#[test]
+fn a_restart_divides_with_the_messages_it_keeps() {
+    let [first, second, last] = [40, 30, 20].map(|n| "Fix the bug in the parser. ".repeat(n));
+    let keeps = |keep: u64| {
+        json!({"type":"api-request","id":"r2","shapeHash":"s1","base":"r1",
+            "keep":keep,"tail":["b4"]})
+    };
+    let chain = json!({"type":"api-request","id":"r1","shapeHash":"s1","base":"r0",
+        "keep":1,"tail":["b2","b1"]});
+    let base = request("r1", "s1", &["b1", "b2", "b3"]);
+    let whole = request("r2", "s1", &["b1", "b2", "b4"]);
+    start_token_meter::with_test_lend(|| {
+        let texts = ["Base.", &first, &second, &last].map(count);
+        let measured = texts.iter().sum::<u64>() + 3 * MESSAGE_TOKENS + 4 * BLOCK_TOKENS + 5;
+        let divide = |compacted, earlier: &Value, answered: Value| {
+            let mut file = File::default();
+            file.starts.open(compacted);
+            file.feed(&[
+                shape("s1", "Base.", json!([])),
+                shape("s2", "Other.", json!([])),
+                body("b0", "user", json!("Sent before.")),
+                request("r0", "s1", &["b0"]),
+                body("b1", "user", json!(first)),
+                body("b2", "user", json!(second)),
+                body("b3", "user", json!("Not sent again.")),
+                earlier.clone(),
+                body("b4", "user", json!(last)),
+                answered,
+            ]);
+            file.reply("r2", measured, true).as_ref().map(sizes)
+        };
+        let expected = divide(true, &base, whole.clone()).unwrap();
+        let joined = divide(true, &base, keeps(2)).unwrap();
+        assert_eq!(joined, expected);
+        assert_eq!(joined.iter().map(|(_, size)| size).sum::<u64>(), measured);
+        // Too few messages miss the measured size.
+        assert!(divide(true, &base, keeps(1)).is_none());
+        assert!(divide(true, &base, keeps(4)).is_none());
+        assert!(divide(true, &chain, keeps(2)).is_none());
+        let other = request("r1", "s2", &["b1", "b2"]);
+        assert!(divide(true, &other, keeps(2)).is_none());
+        assert!(divide(false, &base, whole).is_some());
+        assert!(divide(false, &base, keeps(2)).is_none());
     });
 }
 
