@@ -366,7 +366,10 @@ before the first write or when it wrote both buckets), pause since the previous 
 (first, under 5 minutes, 5 to 60 minutes, over 60 minutes), outcome (warm, rebuilt, or other by
 the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
 previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
-Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+The list follows the admission of the file's context numbers: a family file outside the batch,
+read on from its saved place, does not withhold it. A request the money fold sets aside is left
+out, also when its owner is outside the batch. Nothing is stored. The list sits outside the
+session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
 
@@ -939,7 +942,8 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   loss-free Tail bound to the verified predecessor entry and head. This does not supply missing
   request identities, complete-negative evidence, Full credit or upload acceptance. An
   unverified one, which holds its root, gets one queued Full re-read (`census_verify`) per
-  file state before save (RAM only; a changed file waits six hours after its last attempt); a
+  file state before save (RAM only; a changed file waits six hours after its last attempt),
+  which growth after the queueing does not replace and which takes no growth claim; a
   loss-free Full releases the root, and one that stays unverified is not retried. Each attempt
   is counted by outcome in the `census_hold_release_full` process totals on the local census line.
 - The Tail is one more kind in the same state database, committed in the same save as the index.

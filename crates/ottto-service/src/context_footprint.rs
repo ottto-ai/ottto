@@ -1566,7 +1566,7 @@ fn parse_context_markdown(markdown: &str) -> Result<ParsedContextFootprint> {
     for line in markdown.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("**Model:**") {
-            model = clean_inline_markup(rest).unwrap_or_default();
+            model = saved_text(&rest.replace("**", ""), 256).unwrap_or_default();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("**Tokens:**") {
@@ -1782,9 +1782,14 @@ fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> 
     if cells.len() < 3 {
         return None;
     }
+    let (name, server) = (safe_mcp_identity(&cells[0])?, safe_mcp_identity(&cells[1])?);
+    // A key can start in the server's name and end in the tool's.
+    if crate::key_shapes::holds_key(&format!("mcp__{server}__{name}")) {
+        return None;
+    }
     Some(ContextFootprintMcpToolInput {
-        name: safe_mcp_identity(&cells[0])?,
-        server: safe_mcp_identity(&cells[1])?,
+        name,
+        server,
         tokens: parse_token_count(&cells[2])?,
     })
 }
@@ -1912,7 +1917,20 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     safe_text(&candidate, 512)
 }
 
+/// A name, label or path as it may be sent, whitespace normalized and cut to
+/// `max_len` characters. The whole text is checked, and again what the cut
+/// leaves: its new end can read like a key.
 pub(crate) fn safe_text(raw: &str, max_len: usize) -> Option<String> {
+    let whole = saved_text(raw, usize::MAX)?;
+    let sent: String = whole.chars().take(max_len).collect();
+    let refused =
+        |text: &str| crate::key_shapes::holds_key(text) || saved_text(text, usize::MAX).is_none();
+    (!refused(&whole) && (sent.len() == whole.len() || !refused(&sent))).then_some(sent)
+}
+
+/// `safe_text` for a name that is only counted and saved here, and checked for
+/// the shape of a key when it is sent.
+pub(crate) fn saved_text(raw: &str, max_len: usize) -> Option<String> {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return None;

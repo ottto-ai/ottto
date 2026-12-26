@@ -1292,6 +1292,12 @@ fn growth_claim_recent(state: &GrowthRetention, now: u64) -> bool {
         .is_some_and(|last| now < last.saturating_add(GROWTH_FULL_INTERVAL))
 }
 
+/// When `key`'s last growth Full was claimed.
+#[cfg(test)]
+pub(super) fn growth_claimed_at_for_test(index: &ScanIndex, key: &str) -> Option<u64> {
+    index.v2().growth_retention.get(key)?.last_growth_full_unix
+}
+
 /// Owed growth whose Full `claim_growth_full` would refuse now: selecting it
 /// only defers it again (`defer_growth_read`), so it must not pull a family.
 pub(super) fn growth_full_paced(index: &ScanIndex, key: &str, now: u64) -> bool {
@@ -1424,10 +1430,22 @@ pub(super) fn group_read_admitted(index: &mut ScanIndex, members: &[CandidateFil
     })
 }
 
+/// A queued verifying Full is paced by its own attempt, so it neither consults
+/// nor takes the growth claim: no Full the same file needs for growth is late
+/// because of it. Without an attempt left it is admitted like any other Full.
+pub(super) fn verifying_read_admitted(
+    index: &mut ScanIndex,
+    candidate: &CandidateFile,
+    mode: crate::transcript_acquisition::ReadMode,
+) -> bool {
+    claude_request_census::start_verifying_attempt(&local_index_key(&candidate.path))
+        || growth_read_admitted(index, candidate, mode)
+}
+
 /// Identity has already been checked by open_and_identify and ReadPlan.
 /// Rewrites/shrinks keep their own counted cause; a missing reusable checkpoint
-/// (or a census-verify read, which declines one) takes the existing Full only
-/// after a durable six-hour claim.
+/// (or a census-verify read without a queued attempt, which declines one) takes
+/// the existing Full only after a durable six-hour claim.
 pub(super) fn growth_read_admitted(
     index: &mut ScanIndex,
     candidate: &CandidateFile,

@@ -2109,3 +2109,27 @@ fn appended_roots_cannot_displace_default_or_slot_preludes() {
     assert_eq!(starts.len(), 3);
     assert_eq!(starts.iter().filter(|s| s.6.is_some()).count(), 1);
 }
+
+/// [privacy] A path the receiver refuses is left out. The row and its size stay.
+#[test]
+fn a_file_with_a_key_shape_goes_without_its_path() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let item = |path: &str| {
+        sized_item(
+            "AGENTS.md",
+            "Project",
+            Some(path),
+            b"some rules",
+            Some(10),
+            false,
+            None,
+        )
+    };
+    let mut expected = item("docs/AGENTS.md");
+    assert_eq!(expected.relative_path.as_deref(), Some("docs/AGENTS.md"));
+    expected.relative_path = None;
+    for folder in [shaped.as_str(), "otel_feed"] {
+        assert_eq!(item(&format!("{folder}/AGENTS.md")), expected, "{folder}");
+    }
+}

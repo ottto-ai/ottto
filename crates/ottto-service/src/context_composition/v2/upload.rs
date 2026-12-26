@@ -30,7 +30,7 @@ use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
-use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
+use crate::composition_kinds::names::{tool_holds_key, without_ids, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
 use crate::snapshots::SnapshotUploadPolicy;
@@ -850,9 +850,11 @@ fn safe_repository_label(raw: &str) -> Option<String> {
     (!remote && !text.contains('/') && !text.contains('\\')).then_some(text)
 }
 
-/// A file name the server accepts: display-safe, relative, no `..` part.
+/// A file name the server accepts: display-safe, relative, no `..` part. It is
+/// saved as it is and checked for the shape of a key when it is sent.
 pub(super) fn safe_file_name(raw: &str) -> Option<String> {
-    let text = safe_text(raw, MAX_FILE_NAME_CHARS)?;
+    let text = crate::context_footprint::saved_text(raw, MAX_FILE_NAME_CHARS)?;
+    let text = text.trim_end().to_string();
     let absolute =
         text.starts_with(['/', '\\', '~']) || text.contains(":/") || text.contains(":\\");
     let parent = text.replace('\\', "/").split('/').any(|part| part == "..");
@@ -1243,7 +1245,9 @@ fn tool_row(
         dropped.non_v2 += 1;
         return None;
     }
-    let Some(label) = safe_text(tool, MAX_TOOL_LABEL_CHARS) else {
+    let label = safe_text(tool, MAX_TOOL_LABEL_CHARS)
+        .filter(|label| ![tool, label.as_str()].into_iter().any(tool_holds_key));
+    let Some(label) = label else {
         dropped.unsafe_text += 1;
         return None;
     };
@@ -1370,7 +1374,7 @@ fn all_file_rows(
             non_v2 += 1;
             return None;
         }
-        let name = safe_file_name(path);
+        let name = safe_file_name(path).filter(|_| !crate::key_shapes::holds_key(path));
         unsafe_names += u64::from(name.is_none());
         name
     };

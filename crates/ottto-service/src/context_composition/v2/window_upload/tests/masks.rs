@@ -187,3 +187,103 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
         json!([["other", 7, 1]])
     );
 }
+
+/// [privacy] A day with a name of the shape of a key goes once, without it. An
+/// accepted day is not sent again.
+#[test]
+fn a_day_with_a_key_shape_is_sent_once_and_an_accepted_one_stays() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    for accepted_before in [false, true] {
+        let mut e = Example::new(|record| {
+            let tools = &mut record.units.get_mut(&10).unwrap().1.tools;
+            tools.extend([(Box::from(&*shaped), 7, 1), ("docs/list".into(), 5, 1)]);
+        });
+        if accepted_before {
+            crate::key_shapes::without_the_rule(|| e.pass(true));
+        } else {
+            e.pass(true);
+        }
+        assert_eq!(e.relay.bodies.len(), 1);
+        assert_eq!(
+            e.relay.bodies[0].to_string().contains(&shaped),
+            accepted_before
+        );
+        assert!(e.relay.bodies[0].to_string().contains("docs/list"));
+        for _ in 0..2 {
+            // As after a restart: what was sent is read from disk.
+            e.handed = Handed::default();
+            e.pass(true);
+            assert_eq!(e.relay.bodies.len(), 1);
+        }
+    }
+}
+
+/// [privacy] The daily totals of a folder are not sent because a name in them is
+/// hidden now. Their next upload carries the other names without it.
+#[test]
+fn daily_totals_leave_a_key_shape_out_at_their_next_upload() {
+    use crate::composition_kinds::{Kind, Part};
+    use aggregate::{FileKey, FileTotals, ToolTotals};
+    // Made here, so that the repository holds no such text.
+    let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
+    let shaped = format!("{front}{}", "kV7q".repeat(3));
+    let across = format!("{front}/{}", "kV7q".repeat(2));
+    let mut scope = Scope::new(SCOPE, info());
+    let tools = [&*shaped, &*across, "docs/list"];
+    for (tool, day) in tools.into_iter().zip(8..) {
+        let totals = ToolTotals {
+            calls: 3,
+            tokens: 40,
+            sessions: 1,
+            kind: Some(Kind::OtherTools),
+        };
+        scope.agg.all_tools.insert(tool.into(), totals);
+        scope.agg.day_tools.insert((day, tool.into()), totals);
+    }
+    for path in [format!("src/{shaped}.rs"), "src/lib.rs".to_string()] {
+        let key = FileKey {
+            path: path.into(),
+            kind: Kind::FilesRead,
+            part: Part::FileTool,
+        };
+        let totals = FileTotals {
+            events: 1,
+            tokens: 50,
+            last: Some(10 * 86400),
+        };
+        scope.agg.all_files.insert(key, totals);
+    }
+    let mut e = Example::new(|_| {});
+    let window = aggregate::Window::ending(12);
+    let mut upload = |now: OffsetDateTime| {
+        let mut target = UploadTarget {
+            uploader: &mut e.relay,
+            machine_id: "test-machine",
+            destination: "test-device",
+            policy: crate::upload_policy::SnapshotUploadPolicy {
+                workspace_labels_enabled: true,
+                session_attribution_enabled: true,
+                session_attribution_labels_enabled: true,
+                ..Default::default()
+            },
+            details_enabled: true,
+            names_withheld: false,
+            start: None,
+        };
+        upload_scope(&e.dir, SOURCE, &scope, &mut target, now, window);
+        e.relay.compositions.clone()
+    };
+    let first = crate::key_shapes::without_the_rule(|| upload(e.now));
+    assert_eq!(first.len(), 1);
+    assert!(first[0].to_string().contains(&shaped));
+    let hour = time::Duration::hours(1);
+    assert_eq!(upload(e.now + hour).len(), 1, "nothing changed");
+    let sent = upload(e.now + hour * 24 * 8);
+    assert_eq!(sent.len(), 2);
+    let text = sent[1].to_string();
+    assert!(!text.contains(&front));
+    for kept in ["docs/list", "src/lib.rs"] {
+        assert!(text.contains(kept), "{kept}");
+    }
+}

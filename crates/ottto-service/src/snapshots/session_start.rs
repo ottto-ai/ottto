@@ -2772,8 +2772,9 @@ crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_tur
 
 impl SnapshotSessionStart {
     /// Picks each entry's identity under the current consent: a plain path
-    /// needs workspace labels, a hash needs attribution. Entries with neither
-    /// are counted in `opening_file_overflow`, with those over the 64 guard.
+    /// needs workspace labels and must not hold the shape of a key, a hash
+    /// needs attribution. Entries with neither are counted in
+    /// `opening_file_overflow`, with those over the 64 guard.
     /// The local candidates are released here, so a later application (the
     /// same cycle's policy again) can only narrow what is sent.
     pub(crate) fn apply_upload_policy(&mut self, labels_enabled: bool, attribution_enabled: bool) {
@@ -2785,8 +2786,9 @@ impl SnapshotSessionStart {
         } else {
             self.files_over_guard
         };
+        let shown = |path: &String| labels_enabled && !crate::key_shapes::holds_key(path);
         let allowed = |row: &SnapshotOpeningFile| {
-            (labels_enabled && row.repo_path.is_some())
+            row.repo_path.as_ref().is_some_and(shown)
                 || (attribution_enabled && row.path_hash.is_some())
         };
         let before = self.opening_files.len();
@@ -2803,7 +2805,7 @@ impl SnapshotSessionStart {
                     path_hash,
                     ext,
                 } = candidate;
-                if labels_enabled && repo_path.is_some() {
+                if repo_path.as_ref().is_some_and(shown) {
                     row.repo_path = repo_path;
                 } else if attribution_enabled && path_hash.is_some() {
                     row.path_hash = path_hash;

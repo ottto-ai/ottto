@@ -488,9 +488,10 @@ fn catalog_server_named(label: &str) -> bool {
 }
 
 /// The receiver's full-name rule: at most 512 characters, with a readable
-/// tool segment.
+/// tool segment and without the shape of a key.
 fn catalog_name_named(name: &str) -> bool {
     name.chars().count() <= MAX_CATALOG_NAME_CHARS
+        && !crate::key_shapes::holds_key(name)
         && split_mcp_name(name).is_some_and(|(_, tool)| is_named(tool))
 }
 
@@ -2283,6 +2284,23 @@ mod tests {
             ]),
             (Some(35), None)
         );
+    }
+
+    /// [privacy] A connector or a tool that holds the shape of a key has no
+    /// readable name, so its list of tools is not sent.
+    #[test]
+    fn a_catalog_name_with_a_key_shape_is_not_named() {
+        // Made here, so that the repository holds no such text.
+        let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
+        let shaped = format!("{front}{}", "kV7q".repeat(3));
+        assert!(catalog_server_named("docs") && catalog_name_named("mcp__docs__list"));
+        assert!(!catalog_server_named(&shaped));
+        assert!(!catalog_name_named(&format!("mcp__docs__{shaped}")));
+        // Neither half holds it alone.
+        assert!(!catalog_name_named(&format!(
+            "mcp__{front}__{}",
+            "kV7q".repeat(2)
+        )));
     }
 
     /// [format] An oversized label is stored only as a local marker: a hash

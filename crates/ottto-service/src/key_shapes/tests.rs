@@ -70,17 +70,23 @@ fn other_texts_that_are_found_and_ordinary_names_that_are_kept() {
     assert!(!holds_key(""));
 }
 
-/// [resource] Ten thousand titles are checked in well under two seconds.
+/// [resource] Ten thousand titles, names and paths are checked in well under
+/// two seconds.
 #[test]
-fn ten_thousand_titles_are_checked_quickly() {
+fn ten_thousand_titles_names_and_paths_are_checked_quickly() {
     let cases = cases();
     let mut titles = texts(&cases, "kept");
     titles.extend(texts(&cases, "found"));
+    titles.extend((0..60).map(|n| match n % 3 {
+        0 => format!("docs/list_pages_{n}"),
+        1 => format!("frontend/src/components/table/ColumnHeader{n}.test.tsx"),
+        _ => format!("review-notes-{n}"),
+    }));
     let started = std::time::Instant::now();
     let found = (0..10_000)
         .filter(|turn| holds_key(&titles[turn % titles.len()]))
         .count();
     let elapsed = started.elapsed();
-    println!("key shapes: 10000 titles in {elapsed:?}, {found} found");
+    println!("key shapes: 10000 texts in {elapsed:?}, {found} found");
     assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
 }

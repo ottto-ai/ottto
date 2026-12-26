@@ -372,7 +372,7 @@ pub(crate) fn apply_upload_policy_with_capabilities(
             entrypoint_inherited_supported,
         );
         fingerprint_needs_refresh |= leave_out_key_shapes(item);
-        fingerprint_needs_refresh |= hide_tools(item, |name| !policy.names() || holds_key(name));
+        fingerprint_needs_refresh |= hide_shared(item, |name| !policy.names() || holds_key(name));
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -383,8 +383,9 @@ pub(crate) fn apply_upload_policy_with_capabilities(
         // A saved Tail can carry a link an older scraper kept; the receiver
         // refuses the whole item for one that fails its URL or SHA checks.
         let links = item.session_artifacts.len();
-        item.session_artifacts
-            .retain(crate::snapshots::session_artifact_accepted);
+        item.session_artifacts.retain(|link| {
+            crate::snapshots::session_artifact_accepted(link) && !holds_key(&link.value)
+        });
         fingerprint_needs_refresh |= item.session_artifacts.len() != links;
         if item
             .session_start
@@ -509,10 +510,24 @@ fn apply_released_rules(
 fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
     let holds = |text: &Option<String>| text.as_deref().is_some_and(holds_key);
     let mut changed = false;
-    if holds(&item.session_display_name) {
-        item.session_display_name = None;
-        item.session_display_name_source = None;
-        changed = true;
+    for (label, source) in [
+        (
+            &mut item.session_display_name,
+            &mut item.session_display_name_source,
+        ),
+        (
+            &mut item.workspace_display_label,
+            &mut item.workspace_label_source,
+        ),
+        (
+            &mut item.repository_label,
+            &mut item.repository_label_source,
+        ),
+    ] {
+        if holds(label) {
+            (*label, *source) = (None, None);
+            changed = true;
+        }
     }
     for fact in &mut item.attribution_facts {
         if holds(&fact.display_label) {
@@ -535,9 +550,9 @@ fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
     changed
 }
 
-/// Gives each tool that `hides` picks the shared name of a hidden one and adds
-/// up the calls. The other tools keep their names.
-fn hide_tools(item: &mut SnapshotItem, hides: impl Fn(&str) -> bool) -> bool {
+/// Gives each tool, agent kind and role that `hides` picks the shared name of
+/// a hidden one and adds up the calls. The others keep their names.
+fn hide_shared(item: &mut SnapshotItem, hides: impl Fn(&str) -> bool) -> bool {
     let hide = |rows: &mut Vec<SnapshotActivityCount>, shared: fn(&str) -> &'static str| {
         rows.iter().any(|row| hides(&row.name))
             && merge_tool_rows(rows, |name| {
@@ -553,19 +568,11 @@ fn hide_tools(item: &mut SnapshotItem, hides: impl Fn(&str) -> bool) -> bool {
     if let Some(rows) = item.tool_usage.as_mut() {
         changed |= hide(rows, withheld_tool);
     }
-    changed
-}
-
-fn hide_names(item: &mut SnapshotItem) -> bool {
-    let mut changed = false;
-    // One opaque id per skill. Prompt and template group ids are a grouping class,
-    // not a name list, so they stay.
-    let facts = item.attribution_facts.len();
-    item.attribution_facts
-        .retain(|fact| fact.field != "skill_id");
-    changed |= item.attribution_facts.len() != facts;
     for fact in &mut item.attribution_facts {
-        if fact.field == "agent_kind" && !PROVIDER_AGENT_KINDS.contains(&fact.value.as_str()) {
+        if fact.field == "agent_kind"
+            && !PROVIDER_AGENT_KINDS.contains(&fact.value.as_str())
+            && hides(&fact.value)
+        {
             changed |= fact.value != CUSTOM;
             fact.value = CUSTOM.to_string();
         }
@@ -575,22 +582,39 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
         .as_mut()
         .and_then(|origin| origin.agent_role.as_mut())
     {
-        if !PROVIDER_AGENT_ROLES.contains(&role.as_str()) {
+        if !PROVIDER_AGENT_ROLES.contains(&role.as_str()) && hides(role) {
             changed |= role.as_str() != CUSTOM;
             *role = CUSTOM.to_string();
         }
     }
     if let Some(start) = item.session_start.as_mut() {
-        // Both outside the fingerprint. The first is a digest of the raw skill
-        // and MCP configuration.
-        start.start_config_fingerprint = None;
+        // Outside the fingerprint.
         for file in &mut start.opening_files {
-            if !OPENING_FILE_SOURCES.contains(&file.tool.as_str()) {
-                file.tool = withheld_tool(&file.tool).to_string();
+            if !OPENING_FILE_SOURCES.contains(&file.tool.as_str()) && hides(&file.tool) {
+                // The receiver takes no full connector tool name here.
+                file.tool = match withheld_tool(&file.tool) {
+                    HIDDEN_MCP_NAME => "mcp",
+                    name => name,
+                }
+                .to_string();
             }
         }
     }
     changed
+}
+
+fn hide_names(item: &mut SnapshotItem) -> bool {
+    // One opaque id per skill. Prompt and template group ids are a grouping class,
+    // not a name list, so they stay.
+    let facts = item.attribution_facts.len();
+    item.attribution_facts
+        .retain(|fact| fact.field != "skill_id");
+    if let Some(start) = item.session_start.as_mut() {
+        // Outside the fingerprint: a digest of the raw skill and MCP
+        // configuration.
+        start.start_config_fingerprint = None;
+    }
+    item.attribution_facts.len() != facts
 }
 
 /// `item` with one shared server name for the connectors that its tool list

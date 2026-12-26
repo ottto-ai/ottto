@@ -127,6 +127,41 @@ fn long_session_uploads_every_break_across_patches_with_exact_omitted_count() {
     }
 }
 
+/// [money] A tool name with the shape of a key is left out of an upload. The
+/// cache rows that go with it and the rows the server keeps stay the same, also
+/// when the server holds a row of a request this Mac did not read.
+#[test]
+fn a_hidden_tool_name_changes_no_cache_row() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let requests = session("", 2);
+    let prior = settle(&session("", 3), None);
+    let [plain, hidden] = ["Read", shaped.as_str()].map(|name| {
+        let mut item = crate::snapshots::tests::sample_session_artifact_item();
+        item.tool_usage = Some(vec![SnapshotActivityCount {
+            name: name.to_string(),
+            count: 3,
+        }]);
+        item.cache_observations = Some(cache_wire("s", &requests, true));
+        item.cache_requests = requests.clone();
+        apply_upload_policy(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            SnapshotUploadPolicy::default(),
+        );
+        prepare_cache_observations(&mut item, Some(&prior));
+        item
+    });
+    assert_eq!(plain.tool_usage.as_ref().unwrap()[0].name, "Read");
+    let rows = hidden.tool_usage.as_ref().unwrap();
+    assert!(rows[0].name != shaped && rows[0].count == 3);
+    assert_eq!(hidden.cache_observations, plain.cache_observations);
+    assert_eq!(hidden.cache_observations_state.as_ref(), Some(&prior));
+    assert_eq!(plain.cache_observations_state.as_ref(), Some(&prior));
+    let wire = hidden.cache_observations.as_ref().unwrap();
+    assert_eq!((upserted(wire), retracted(wire)), (colds(0..2), 0));
+}
+
 #[test]
 fn over_cap_duplicates_and_out_of_order_times_keep_session_order() {
     let requests = session("", 65);

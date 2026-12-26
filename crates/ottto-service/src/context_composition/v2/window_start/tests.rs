@@ -203,3 +203,28 @@ fn neighbours_of_one_key_are_one_place() {
         [(Some(15), [10, 0, 0, 5, 0]), (Some(5), [2, 0, 0, 3, 0])]
     );
 }
+
+/// [privacy] A name with the shape of a key is cleared and its size stays.
+#[test]
+fn a_name_with_a_key_shape_is_cleared() {
+    // Made here, so that the repository holds no such text.
+    let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
+    let shaped = format!("{front}{}", "kV7q".repeat(3));
+    // The last one holds it only as the tool was written, `<server>__<tool>`.
+    for (name, kept) in [
+        ("docs/list".to_string(), true),
+        (shaped.clone(), false),
+        (format!("docs/{shaped}"), false),
+        (format!("{front}/{}", "kV7q".repeat(2)), false),
+    ] {
+        let mut parts = Parts::default();
+        let key = Key::Start(Group::YourSetup, Kind::Instructions, Some(name.into()));
+        parts.push(key.clone(), 7);
+        parts.hide_names(NameRules {
+            labels: true,
+            paths: true,
+        });
+        let cleared = Key::Start(Group::YourSetup, Kind::Instructions, None);
+        assert!(parts.0 == [(if kept { key } else { cleared }, 7)]);
+    }
+}
