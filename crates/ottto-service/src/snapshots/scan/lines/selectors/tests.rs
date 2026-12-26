@@ -36,6 +36,7 @@ fn braces_that_are_no_plain_list_name_nothing() {
         "cat s/{one}/SKILL.md",
         "cat s/{one,}/SKILL.md",
         "cat s/{one,..}/SKILL.md",
+        "cat s/{a..c}/SKILL.md",
         "cat s/{one, two}/SKILL.md",
         "cat s/{one,$NAME}/SKILL.md",
         "cat s/{one,'two'}/SKILL.md",
@@ -66,6 +67,11 @@ fn names_from_braces_stop_at_the_limit_and_an_earlier_unnamed_reference_stays() 
     acc.note_activity_skills(&format!("cat s/{{{}}}/SKILL.md", list.join(",")));
     assert_eq!(acc.activity_skills.len(), MAX_ACTIVITY_SKILLS + 1);
     assert!(!acc.skill_detector_incomplete);
+
+    // One bad name at the end of a long list: nothing of it is kept.
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+    acc.note_activity_skills(&format!("cat s/{{{}..}}/SKILL.md", "one,".repeat(9_999)));
+    assert!(acc.activity_skills.is_empty() && acc.skill_detector_incomplete);
 
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
     acc.skill_detector_incomplete = true; // saved before these lines

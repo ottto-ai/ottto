@@ -394,15 +394,15 @@ pub(in crate::snapshots) fn pi_selector_from_usage_message(value: &Value) -> Sel
 
 pub(in crate::snapshots) fn bounded_activity_label(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.is_empty()
-        || value.len() > 96
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
-    {
-        return None;
-    }
-    Some(value.to_string())
+    is_activity_label(value).then(|| value.to_string())
+}
+
+fn is_activity_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 96 && value.chars().all(is_label_char)
+}
+
+fn is_label_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':')
 }
 
 pub(in crate::snapshots) fn nested_unified_exec_tools(material: &str) -> Vec<String> {
@@ -456,6 +456,10 @@ pub(in crate::snapshots) fn for_each_skill_md_reference(
             }
             continue; // MY_SKILL.md and similar are other files
         };
+        if let Some(names) = listed_skills(directory) {
+            names.split(',').for_each(|name| on_name(name.to_string()));
+            continue;
+        }
         // Walk back only over the parent segment: segments of different
         // matches are disjoint, so the whole scan stays linear.
         let parent_start = directory
@@ -464,9 +468,10 @@ pub(in crate::snapshots) fn for_each_skill_md_reference(
             .find(|&(_, ch)| ch == '/' || is_path_delimiter(ch))
             .map_or(0, |(at, ch)| at + ch.len_utf8());
         let parent = &directory[parent_start..];
-        match listed_skills(directory).or_else(|| Some(vec![skill_folder(parent)?])) {
-            Some(names) => names.into_iter().for_each(&mut on_name),
-            None => named_all = false,
+        if is_skill_folder(parent) {
+            on_name(parent.to_string());
+        } else {
+            named_all = false;
         }
     }
     named_all
@@ -480,29 +485,23 @@ fn is_path_delimiter(ch: char) -> bool {
         )
 }
 
-fn skill_folder(name: &str) -> Option<String> {
-    bounded_activity_label(name).filter(|name| name != "." && name != "..")
+fn is_skill_folder(name: &str) -> bool {
+    is_activity_label(name) && name != "." && name != ".."
 }
 
-/// The folders of a `{one,two}` list that is a whole path segment at the end
-/// of `directory`. `None` unless every one is a plain name: a shell expands no
-/// list without a comma, and a prefix, a variable or a nested list is not read.
-fn listed_skills(directory: &str) -> Option<Vec<String>> {
+/// The names in a `{one,two}` list that is a whole path segment at the end of
+/// `directory`. `None` unless every one is a plain name: other forms a shell
+/// expands (a prefix, a range, a nested list) are not read.
+fn listed_skills(directory: &str) -> Option<&str> {
     let list = directory.strip_suffix('}')?;
-    let in_name = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':');
-    let (open, _) = list
-        .char_indices()
-        .rev()
-        .find(|&(_, ch)| ch != ',' && !in_name(ch))?;
+    // Stops at the slash before the list at the latest, as the walk below does.
+    let open = list.rfind(|ch: char| ch != ',' && !is_label_char(ch))?;
     let names = list[open..].strip_prefix('{')?;
     let whole_segment = list[..open]
         .chars()
         .next_back()
-        .map_or(true, |ch| ch == '/' || (ch != ',' && is_path_delimiter(ch)));
-    if !whole_segment || !names.contains(',') {
-        return None;
-    }
-    names.split(',').map(skill_folder).collect()
+        .map_or(true, |ch| ch == '/' || is_path_delimiter(ch));
+    (whole_segment && names.contains(',') && names.split(',').all(is_skill_folder)).then_some(names)
 }
 
 pub(in crate::snapshots) fn bounded_activity_counts(
