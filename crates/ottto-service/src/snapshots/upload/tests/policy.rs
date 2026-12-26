@@ -826,4 +826,11 @@ fn a_kind_role_opening_tool_or_link_with_a_key_shape_is_hidden() {
             "{policy:?}"
         );
     }
+    // The tool of an opening file alone gives no new fingerprint, so no upload.
+    let mut opened = [item("custom", [&shaped, "mcp"], Vec::new())];
+    let fingerprint = opened[0].snapshot_fingerprint.clone();
+    let policy = every_policy().last().unwrap();
+    apply_upload_policy(SnapshotSource::ClaudeCode, &mut opened, policy);
+    assert!(!wire(&opened[0], policy).contains(&shaped));
+    assert_eq!(opened[0].snapshot_fingerprint, fingerprint);
 }
