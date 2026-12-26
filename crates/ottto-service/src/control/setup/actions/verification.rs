@@ -89,6 +89,12 @@ pub(in crate::control) fn verify_source(
     if result.message.code != "source_paused" {
         daemon.record_verification_result(&result)?;
     }
+    if result.message.code == "setup_ready" {
+        result.last_received_at = crate::upload_receipts::last_accepted_upload(
+            &ottto_core::default_support_dir(),
+            result.source.clone(),
+        );
+    }
     let scope = match result.message.code.as_str() {
         "codex_local_import" | "setup_ready" => SourceVerificationScope::Configuration,
         _ => SourceVerificationScope::NotEstablished,

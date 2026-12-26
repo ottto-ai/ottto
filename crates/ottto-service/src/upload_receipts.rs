@@ -811,6 +811,19 @@ pub fn read_page(
     })
 }
 
+/// When Ottto last accepted sessions from `source` on this Mac, looking back
+/// over its newest attempts. `None` when it is not known.
+pub(crate) fn last_accepted_upload(state_dir: &Path, source: SourceKind) -> Option<String> {
+    let page = read_page(state_dir, 50, None, Some(source), None).ok()?;
+    let accepted = |receipt: &UploadReceiptV1| {
+        receipt.outcome != UploadReceiptOutcomeV1::Rejected && receipt.accepted_count > 0
+    };
+    page.receipts
+        .into_iter()
+        .find(accepted)
+        .map(|receipt| receipt.uploaded_at)
+}
+
 fn empty_receipt(
     source: SourceKind,
     batch_item_count: usize,
@@ -1189,8 +1202,16 @@ mod tests {
         empty.accepted_entities.clear();
         append_success(&dir, SourceKind::Pi, 1, 200, None, &empty).unwrap();
         assert!(!accepted_upload_after(&SourceKind::Pi, before));
+        assert_eq!(last_accepted_upload(&dir, SourceKind::Pi), None);
 
         append_success(&dir, SourceKind::Pi, 1, 200, None, &response("session-new")).unwrap();
+        let accepted = read(&dir, 1, None, None).unwrap().receipts.remove(0);
+        append_transport_error(&dir, SourceKind::Pi, 1).unwrap();
+        assert_eq!(
+            last_accepted_upload(&dir, SourceKind::Pi),
+            Some(accepted.uploaded_at)
+        );
+        assert_eq!(last_accepted_upload(&dir, SourceKind::Codex), None);
         assert!(accepted_upload_after(&SourceKind::Pi, before));
         assert!(!accepted_upload_after(&SourceKind::Codex, before));
         assert!(!accepted_upload_after(&SourceKind::Pi, "not a time"));
