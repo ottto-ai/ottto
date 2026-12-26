@@ -293,6 +293,7 @@ impl DaySums {
         } else if let Some(other) = &more.file_costs {
             if other.by_type && !costs.by_type {
                 costs.mask();
+                costs.by_type = true;
             }
             for (name, rows) in &other.entries {
                 for (p, counts) in rows {

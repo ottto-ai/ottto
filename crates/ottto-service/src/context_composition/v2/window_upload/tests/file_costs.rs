@@ -164,6 +164,31 @@ fn a_previous_list_is_taken_once_without_payment() {
 }
 
 #[test]
+fn a_day_by_type_stays_so_when_it_is_merged_and_sent() {
+    let mut day = rows(1, 1);
+    let costs = day.file_costs.as_mut().unwrap();
+    costs.add(named("a.rs"), parent(), [1, 350, 0, 0, 0, 1]);
+    day.mask_files();
+    let mut merged = DaySums::default();
+    merged.merge(&day);
+    for sums in [&day, &merged] {
+        assert!(sums.file_costs.as_ref().unwrap().by_type);
+    }
+    let (_, state) = counted();
+    let sent = send(&state.counts[0], &day, true, true, false);
+    assert_eq!(sent[0]["file_reads"], json!([[null, "rs", 1, 350]]));
+}
+
+#[test]
+fn an_empty_table_still_takes_names_after_labels_were_off() {
+    let mut day = rows(1, 1);
+    day.mask_files();
+    let costs = day.file_costs.as_mut().unwrap();
+    costs.add(named("a.rs"), parent(), [1, 350, 0, 0, 0, 1]);
+    assert_eq!(costs.entries[&named("a.rs")][0].0, parent());
+}
+
+#[test]
 fn cut_is_per_send_and_group_weight_can_fill_it() {
     let mut costs = Costs::default();
     for (name, n) in [
