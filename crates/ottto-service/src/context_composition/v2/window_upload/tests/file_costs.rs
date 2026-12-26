@@ -189,6 +189,65 @@ fn an_empty_table_still_takes_names_after_labels_were_off() {
 }
 
 #[test]
+fn both_forms_hold_every_read_and_its_size_by_type() {
+    let md = |place, path: Option<&str>| Name(place, path.map(Into::into), Some("md".into()));
+    let mut day = rows(1, 1);
+    let costs = day.file_costs.as_mut().unwrap();
+    for (name, size, paid) in [
+        (named("told.rs"), 400, 9),
+        (named("smaller.rs"), 500, 1),
+        (Name(Some(Place::Agent), None, Some("rs".into())), 600, 1),
+        (named("refused:name.rs"), 700, 0),
+        (md(None, Some("refused:too.md")), 800, 5),
+        (md(None, None), 900, 5),
+        (Name(None, None, None), 1000, 0),
+    ] {
+        costs.add(name, parent(), [1, size, 0, 0, 0, paid]);
+    }
+    let costs = costs.clone();
+    let (_, state) = counted();
+    let sent =
+        |wide, hidden| send(&state.counts[0], &day, wide, true, hidden)[0]["file_reads"].take();
+    let by_type = |table: &Value, [kind, reads, size]: [usize; 3]| {
+        let mut sums = std::collections::BTreeMap::<String, [u64; 2]>::new();
+        for row in table.as_array().unwrap() {
+            let sum = sums.entry(row[kind].to_string()).or_default();
+            sum[0] += row[reads].as_u64().unwrap();
+            sum[1] += row[size].as_u64().unwrap();
+        }
+        sums
+    };
+    let wide = sent(true, false);
+    // The present list, and the same day sent again without names.
+    for list in [sent(false, false), sent(true, true)] {
+        assert_eq!(by_type(&wide, [5, 10, 11]), by_type(&list, [1, 2, 3]));
+    }
+    let unknown = |kind: Value, reads: u64, size: u64| {
+        let empty = Value::Null;
+        json!([
+            "file", "unknown", empty, empty, empty, kind, empty, empty, empty, empty, reads, size,
+            0, 0, 0, 0
+        ])
+    };
+    let rows = wide.as_array().unwrap();
+    for row in [
+        unknown(json!("rs"), 1, 700),
+        unknown(json!("md"), 2, 1700),
+        unknown(Value::Null, 1, 1000),
+    ] {
+        assert!(rows.contains(&row), "{row}");
+    }
+    assert_eq!(rows.iter().filter(|row| row[1] == "smaller").count(), 1);
+    assert!(!wide.to_string().contains("refused"));
+
+    // Without a repository no path can go out: its reads go by type too.
+    let bare =
+        super::super::file_costs::cut(&costs, false, PIECE_BYTES, EXPANDED_BYTES, 80).unwrap();
+    assert!(!bare.to_string().contains("told.rs"));
+    assert_eq!(bare[0], 4);
+}
+
+#[test]
 fn cut_is_per_send_and_group_weight_can_fill_it() {
     let mut costs = Costs::default();
     for (name, n) in [

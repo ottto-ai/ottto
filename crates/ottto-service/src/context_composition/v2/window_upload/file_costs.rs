@@ -179,14 +179,21 @@ pub(super) fn cut(
     let mut names = Vec::new();
     let mut rows = BTreeMap::<Key, Counts>::new();
     for (name, parents) in &costs.entries {
-        if !name.listed() || !name.1.as_deref().is_none_or(sendable) {
+        let named = |path: &str| repository && sendable(path);
+        if !name.listed() || !name.1.as_deref().is_none_or(named) {
+            // Reads and size stay, by type. What they cost has no file.
+            let unknown = Name(Some(Place::Unknown), None, name.2.clone());
+            for (_, [reads, size, ..]) in parents {
+                if *reads > 0 || *size > 0 {
+                    let row = rows.entry((unknown.clone(), None)).or_default();
+                    row[0] = row[0].saturating_add(*reads);
+                    row[1] = row[1].saturating_add(*size);
+                }
+            }
             continue;
         }
         let amount = weight(parents);
         if name.1.is_some() {
-            if !repository {
-                continue;
-            }
             names.push((Reverse(amount), name));
         } else if name.0 == Some(Place::Smaller) {
             smaller += amount;

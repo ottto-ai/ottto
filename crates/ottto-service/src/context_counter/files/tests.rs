@@ -225,7 +225,7 @@ fn a_result_beside_a_settled_one_has_its_exact_weight_wherever_runs_end() {
     for days in [days, run(true)] {
         let costs = days[0].file_costs.as_ref().unwrap();
         for path in ["a.rs", "b.rs"] {
-            let sent: u64 = costs.entries[&named(path)].values().map(|n| n[5]).sum();
+            let sent: u64 = costs.entries[&named(path)].iter().map(|(_, n)| n[5]).sum();
             assert_eq!(sent, 4, "{path}");
         }
     }

@@ -59,6 +59,8 @@ pub(crate) enum Place {
     Agent,
     Outside,
     Smaller,
+    /// Only as sent: reads without a name or group that may go out.
+    Unknown,
     Temporary,
 }
 

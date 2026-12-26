@@ -1242,6 +1242,10 @@ Paths follow in descending weight up to 80 percent of known weight or
 200 names. Cache reads weigh one and the other input types ten. Remaining
 names join `smaller` by type and parent. The sender folds further to fit
 1,000 rows and the space left in piece zero after starts and items.
+Every other read, without a name or a group or with a path that may not go
+out, is in one `unknown` row per file type: reads and size, no parent, no
+payment. So reads and size by type equal those of the shorter form. These
+rows take no part in the 80 percent and always stay in the table.
 If needed it sends the shorter form when permitted, then omits the table.
 This selection changes no saved counts.
 
