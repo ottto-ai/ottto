@@ -1193,8 +1193,8 @@ the root stays held and the file is not read again until it changes.
 the existing `local snapshot census claude parse reasons` stderr line, after
 `identity_incomplete_holds_cleared_process_total`, one
 ` census_hold_release_full{outcome="<name>"}=<count>` field per nonzero
-outcome: `attempted` (a re-read was queued), `verified` (its read finished with
-the record verified, also after the file grew), `unverifiable` (it finished on
+outcome: `attempted` (a re-read was queued), `verified` (the record is verified
+at the next look, also after the file grew), `unverifiable` (it finished on
 the same file state with the record still unverified; counted once per file
 state) and `waiting` (owed, but the attempt memory was full of files it must
 remember, so it waits for a later page). A read's outcome is counted at the

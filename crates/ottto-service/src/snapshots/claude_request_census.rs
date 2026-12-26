@@ -1528,8 +1528,8 @@ pub(super) fn start_verifying_attempt(key: &str) -> bool {
 pub(super) struct HoldReleaseFull {
     /// Re-reads queued, one per held file state.
     pub(super) attempted: u64,
-    /// Attempts whose read finished with the record verified, also when the
-    /// file grew before it: the root is no longer held.
+    /// Attempts whose record is verified at the next look, on the same file
+    /// state or a grown one: this file no longer holds the root.
     pub(super) verified: u64,
     /// Attempts whose read finished on the same file state and left the
     /// record unverified: counted once, kept held, and not retried until the
