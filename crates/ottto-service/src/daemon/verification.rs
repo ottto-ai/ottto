@@ -428,10 +428,11 @@ fn source_health_from_verification(
     let ready = result.message.code == "setup_ready";
     // The check found the app, so an older "not installed" status is out of date.
     if ready
-        && let Some(snapshot) =
-            agent_status.filter(|status| status.status != AgentStatusState::NotInstalled)
+        && let Some(snapshot) = agent_status
+            .as_ref()
+            .filter(|status| status.status != AgentStatusState::NotInstalled)
     {
-        let mut health = source_health_from_agent_status(state, snapshot);
+        let mut health = source_health_from_agent_status(state, snapshot.clone());
         health.config = result.config.clone();
         return health;
     }
