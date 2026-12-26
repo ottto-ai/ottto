@@ -49,6 +49,8 @@ pub(crate) enum WatermarkPrune {
     Skip,
 }
 const MAX_ACTIVE_SESSIONS: usize = 100;
+/// The compactions a row of the local list shows; `compaction_count` counts all.
+const LISTED_COMPACTIONS: usize = 64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveSessionCache {
@@ -541,8 +543,9 @@ fn active_session_from_snapshot(
     agent_status: Option<&AgentStatusSnapshot>,
 ) -> ActiveSession {
     let attribution = agent_status.and_then(|status| account_attribution(snapshot, status));
-    let compaction_timestamps =
+    let mut compaction_timestamps =
         bounded_compaction_timestamps(snapshot.compaction_timestamps.clone());
+    keep_listed(&mut compaction_timestamps);
     let latest_row = latest_model_row(snapshot);
     let (latest_model, latest_reasoning_effort) = latest_model_identity(latest_row);
     // Pi has no account to label, so its card names the provider route of the
@@ -658,10 +661,16 @@ fn session_accounts(
     }
 }
 
-/// The uploaded compaction list, bounded the same way as the timestamps the
-/// row carries, with the app's key names.
+fn keep_listed<T>(oldest_first: &mut Vec<T>) {
+    oldest_first.drain(..oldest_first.len().saturating_sub(LISTED_COMPACTIONS));
+}
+
+/// The uploaded compaction list, cut like the timestamps the row carries, with
+/// the app's key names.
 fn active_session_compactions(events: &[SnapshotCompactionEvent]) -> Vec<ActiveSessionCompaction> {
-    bounded_compaction_events(events.to_vec())
+    let mut events = bounded_compaction_events(events.to_vec());
+    keep_listed(&mut events);
+    events
         .into_iter()
         .map(|event| ActiveSessionCompaction {
             at: event.at,
@@ -1240,7 +1249,17 @@ fn read_cache(path: &Path) -> ActiveSessionCache {
     let Ok(bytes) = std::fs::read(path) else {
         return ActiveSessionCache::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut cache: ActiveSessionCache = serde_json::from_slice(&bytes).unwrap_or_default();
+    // A row can hold more compactions than the list shows: keep the newest.
+    for session in cache
+        .reconciliation
+        .iter_mut()
+        .flat_map(|r| &mut r.sessions)
+    {
+        keep_listed(&mut session.compaction_timestamps);
+        keep_listed(&mut session.compaction_events);
+    }
+    cache
 }
 
 fn write_cache(path: &Path, cache: &ActiveSessionCache) -> Result<()> {

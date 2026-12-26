@@ -1,115 +1,281 @@
-//! The Claude live check on the default login: a login the daemon already
-//! knows is unusable starts no prompt, every Claude Code "sign in again"
-//! wording maps to the reauth code, the user text never carries CLI output,
-//! and each result names the default login's account.
-
+//! Local setup and sign-in checks.
 use super::*;
-use crate::provider_calls::CallKind;
+use crate::claude_spawn_gate::test_support::FakeClaudeEnv;
 
-/// Claude Code's wordings for a login it can no longer use, old and new.
-const REAUTH_WORDINGS: &[&str] = &[
-    "Failed to authenticate: OAuth session expired and could not be refreshed",
-    "Token is expired. Run /login to sign in again.",
-    "OAuth token expired",
-    "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs.",
-    "Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"Invalid bearer token\"}}",
-    "This login cannot be renewed.",
-];
-
-#[test]
-fn every_claude_sign_in_again_wording_is_reauth() {
-    for wording in REAUTH_WORDINGS {
-        assert!(
-            command_diagnostic_requires_claude_reauth(Some(wording)),
-            "{wording}"
-        );
-        let diagnostic = redact_command_diagnostic(wording);
-        let mut smoke = SmokeResult {
-            command_found: true,
-            succeeded: false,
-            exit_status: Some(1),
-            duration_ms: 12,
-            message: CLAUDE_SMOKE_FAILED_MESSAGE.to_string(),
-            diagnostic: diagnostic.clone(),
-            error_code: Some("smoke_command_failed".to_string()),
-            local_session_observed: None,
-        };
-        classify_source_smoke_failure(&SourceKind::ClaudeCode, &mut smoke);
-        assert_eq!(
-            smoke.error_code.as_deref(),
-            Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE),
-            "{wording}"
-        );
-        let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-        assert_eq!(result.status, SourceVerificationStatus::ReconnectRequired);
-        assert_eq!(result.message.text, CLAUDE_SIGN_IN_AGAIN_MESSAGE);
-        let [route] = result.route_results.as_slice() else {
-            panic!("one default-login route result: {wording}");
-        };
-        assert_eq!(
-            route.error_code.as_deref(),
-            Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE)
-        );
-        assert_eq!(route.message, result.message);
-        // The redacted CLI output stays in the diagnostic field only.
-        assert_eq!(route.diagnostic, diagnostic);
-    }
-    for unrelated in [
-        "Unable to fetch usage credits due to network error",
-        "API Error: 529 Overloaded",
-        "MCP server \"github\": failed to authenticate (HTTP 403)",
-        "warning: the cache lease cannot be renewed",
-    ] {
-        assert!(!command_diagnostic_requires_claude_reauth(Some(unrelated)));
-    }
+fn verify_env(label: &str) -> FakeClaudeEnv {
+    // Managed settings require a HOME without symlinked ancestors.
+    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let _tmp = EnvVarGuard::set_path("TMPDIR", &tmp);
+    FakeClaudeEnv::new(label)
 }
 
-/// Any other failure keeps CLI output out of the user text.
+fn registered_daemon(fake: &FakeClaudeEnv) -> (LocalDaemon, EnvVarGuard) {
+    let secrets = fake.root.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let guard = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets);
+    FileDeviceStore::default()
+        .save(&relogin_device("device_test", &["claude_code", "pi"]))
+        .unwrap();
+    KeychainSecretStore::new(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT)
+        .save("device_secret_test")
+        .unwrap();
+    KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
+        .save("setup_test")
+        .unwrap();
+    let mut connection = refresh_binding("verify", "2030-01-01T00:00:00Z");
+    connection.api_base_url = "http://127.0.0.1:1".into();
+    FileConnectionStore::default().save(&connection).unwrap();
+    (
+        daemon()
+            .with_account(connected_account())
+            .with_connection(Some(connection)),
+        guard,
+    )
+}
+
+fn check(daemon: &LocalDaemon, source: SourceKind, repair: bool) -> SourceVerificationResult {
+    let response = handle_request(
+        daemon,
+        cli_request("verify", LocalControlCommand::Verify { source, repair }),
+    );
+    assert!(response.ok, "{response:?}");
+    serde_json::from_value(response.payload.unwrap()).unwrap()
+}
+
+fn assert_ready(result: SourceVerificationResult) {
+    assert_eq!(result.message.code, "setup_ready", "{result:?}");
+    assert_eq!(result.status, SourceVerificationStatus::Warning);
+    assert_eq!(result.records_seen, 0);
+    assert!(!result.verified);
+    assert!(result.route_results.is_empty());
+    assert_eq!(
+        result.check,
+        Some(SourceVerificationCheck {
+            method: Some(SourceVerificationMethod::ConfigurationCheck),
+            scope: SourceVerificationScope::Configuration
+        })
+    );
+}
+
 #[test]
 #[serial]
-fn claude_smoke_failure_text_never_carries_cli_output() {
-    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("smoke-raw");
-    let account = fake.default_account("smoke-raw-account-uuid");
-    fake.default_login_expires_in(time::Duration::hours(2));
+fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify");
+    let (daemon, _secrets) = registered_daemon(&fake);
+    let home = fake.root.join("home");
+    let bin = fake.root.join("bin");
+    let pi_log = fake.root.join("pi-spawns.log");
     crate::test_scratch::write_executable(
-        &fake.root.join("bin").join("claude"),
-        b"#!/bin/sh\necho 'API Error: 529 Overloaded request_id=req_fixture' >&2\nexit 1\n",
+        &bin.join("pi"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] || echo started >> '{}'\n",
+            pi_log.display()
+        )
+        .as_bytes(),
         0o755,
     );
-    let smoke = run_claude_smoke_prompt();
-    assert!(!smoke.succeeded);
-    assert_eq!(smoke.error_code.as_deref(), Some("smoke_command_failed"));
-    assert_eq!(smoke.message, CLAUDE_SMOKE_FAILED_MESSAGE);
-    let diagnostic = smoke.diagnostic.clone().expect("redacted diagnostic");
-    assert!(diagnostic.contains("529 Overloaded"));
-
-    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-    assert_eq!(result.status, SourceVerificationStatus::Failed);
-    assert_eq!(result.message.text, CLAUDE_SMOKE_FAILED_MESSAGE);
-    let [route] = result.route_results.as_slice() else {
-        panic!("one default-login route result");
-    };
-    assert_eq!(
-        route.account_identifier_hash.as_deref(),
-        Some(account.as_str())
+    let _path = EnvVarGuard::set_os(
+        "PATH",
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
     );
-    assert_eq!(route.status, SourceVerificationStatus::Failed);
-    assert_eq!(route.diagnostic.as_deref(), Some(diagnostic.as_str()));
-    assert!(route.command_found && !route.command_succeeded);
+    for name in ["claude", "pi"] {
+        assert_eq!(
+            crate::command_env::executable_path(name),
+            Some(bin.join(name))
+        );
+    }
+    fake.default_login_expires_in(time::Duration::hours(2));
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+    )
+    .unwrap();
+    let pi = home.join(".pi/agent");
+    let _pi = EnvVarGuard::set_path("PI_CODING_AGENT_DIR", &pi);
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(
+        pi.join("settings.json"),
+        r#"{"defaultProvider":"google","defaultModel":"gemini-2.5-pro"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pi.join("auth.json"),
+        r#"{"google":{"type":"api_key","key":"fixture"}}"#,
+    )
+    .unwrap();
+    for source in [SourceKind::ClaudeCode, SourceKind::Pi] {
+        assert_ready(check(&daemon, source.clone(), true));
+        assert_ready(check(&daemon, source, false));
+    }
+    let (base, requests) = held_setup_run_backend();
+    let server = thread::spawn(move || {
+        let next = |path: &str| {
+            let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(request.path.ends_with(path), "{}", request.path);
+            request
+        };
+        for (action, path) in [
+            (
+                r#"{"action":{"id":"a","source":"claude_code","action_type":"verify_source"}}"#,
+                "/actions/a/complete",
+            ),
+            (
+                r#"{"action":{"id":"b","source":"pi","action_type":"verify_source"}}"#,
+                "/actions/b/complete",
+            ),
+        ] {
+            next("/heartbeat").answer(200, "{}");
+            next("/next-action").answer(200, action);
+            let completion = next(path);
+            let body: serde_json::Value =
+                serde_json::from_str(http_request_body(&completion.request)).unwrap();
+            assert_eq!(
+                body,
+                json!({"status":"cancelled","message":"setup_test_removed","result":{"reason":"setup_test_removed"}})
+            );
+            completion.answer(
+                200,
+                r#"{"run":{"id":"verify","status":"complete","machine_id":"machine_test"}}"#,
+            );
+        }
+        next("/heartbeat").answer(200, "{}");
+        next("/next-action").answer(200, r#"{"action":null}"#);
+    });
+    let mut credentials = SetupRunCredentials {
+        connection: daemon.connection_for_authorized_client().unwrap().unwrap(),
+        setup_run_token: "setup_test".into(),
+    };
+    credentials.connection.api_base_url = base.clone();
+    let jobs = process_setup_actions(&daemon, &base, &mut credentials, &test_machine()).unwrap();
+    server.join().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs
+        .iter()
+        .all(|job| job.status == "cancelled" && job.verification.is_none()));
+    fs::write(
+        pi.join("settings.json"),
+        r#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#,
+    )
+    .unwrap();
+    assert_ready(check(&daemon, SourceKind::Pi, false));
+    assert!(fake.spawns().is_empty());
+    assert!(!pi_log.exists());
+    assert!(!pi.join("sessions").exists());
 }
 
-/// A default login signed out by Claude Code, without a refresh token, or
-/// past its absolute deadline gets the reauth result with no spawn and no
-/// provider call, attributed to that login.
 #[test]
 #[serial]
-fn claude_smoke_skips_a_default_login_that_needs_sign_in() {
+fn paused_repair_leaves_config_and_health_untouched() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify-paused");
+    let (daemon, _secrets) = registered_daemon(&fake);
+    crate::snapshot_sync::disable_snapshot_source(
+        &fake.root.join("support"),
+        crate::snapshots::SnapshotSource::ClaudeCode,
+    )
+    .unwrap();
+    let events = daemon.state().unwrap().local_health_events.clone();
+    let result = check(&daemon, SourceKind::ClaudeCode, true);
+    assert_eq!(daemon.state().unwrap().local_health_events, events);
+    assert_eq!(result.message.code, "source_paused");
+    assert_eq!(result.status, SourceVerificationStatus::Warning);
+    assert!(!fake.root.join("home/.claude/settings.json").exists());
+    assert!(daemon.state().unwrap().command_ledger.is_empty());
+    assert!(daemon.state().unwrap().sources.is_empty());
+}
+
+#[test]
+#[serial]
+fn connected_offline_check_requires_the_app_grant() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify-offline");
+    let (daemon, _secrets) = registered_daemon(&fake);
+    fs::create_dir_all(fake.root.join("home/.claude")).unwrap();
+    KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
+        .delete()
+        .unwrap();
+    crate::test_scratch::write_executable(&fake.root.join("bin/pi"), b"#!/bin/sh\nexit 1\n", 0o755);
+    assert_ready(check(&daemon, SourceKind::ClaudeCode, true));
+    assert_ready(check(&daemon, SourceKind::Pi, false));
+    daemon.state().unwrap().account.state = LocalAccountState::ClaimPending;
+    let pending = check(&daemon, SourceKind::Pi, false);
+    assert_eq!(pending.message.code, "claim_pending");
+    assert_eq!(
+        pending.status,
+        SourceVerificationStatus::AccountNotConnected
+    );
+    daemon.state().unwrap().account.state = LocalAccountState::Connected;
+    FileDeviceStore::default()
+        .save(&relogin_device("device_test", &["codex"]))
+        .unwrap();
+    for source in [SourceKind::ClaudeCode, SourceKind::Pi] {
+        let result = check(&daemon, source, false);
+        assert_eq!(result.message.code, "relay_device_not_provisioned");
+        assert_eq!(
+            result.check.unwrap().scope,
+            SourceVerificationScope::NotEstablished
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn an_unreadable_refresh_reply_is_not_a_failed_check_and_a_pause_during_it_wins() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify-held-refresh");
+    let (mut daemon, _secrets) = registered_daemon(&fake);
+    KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
+        .delete()
+        .unwrap();
+    crate::test_scratch::write_executable(&fake.root.join("bin/pi"), b"#!/bin/sh\nexit 1\n", 0o755);
+    let support = fake.root.join("support");
+    for (source, pause, code) in [
+        (SourceKind::ClaudeCode, true, "source_paused"),
+        (SourceKind::Pi, false, "setup_ready"),
+    ] {
+        let (base, requests) = held_setup_run_backend();
+        let mut connection = refresh_binding("verify", "2030-01-01T00:00:00Z");
+        connection.api_base_url = base;
+        daemon = daemon.with_connection(Some(connection));
+        let support = support.clone();
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(request.path.ends_with("/refresh"), "{}", request.path);
+            if pause {
+                crate::snapshot_sync::disable_snapshot_source(
+                    &support,
+                    crate::snapshots::SnapshotSource::ClaudeCode,
+                )
+                .unwrap();
+            }
+            request.answer(200, "<html>Network sign-in</html>");
+        });
+        let result = verify_source(
+            &daemon,
+            &RequestAuthorization::DaemonInternal,
+            source,
+            false,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(result.message.code, code);
+        assert_eq!(daemon.state().unwrap().sources.is_empty(), pause);
+    }
+}
+
+#[test]
+#[serial]
+fn claude_sign_in_takes_priority_over_drift_unless_another_login_works() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify-login");
+    let (daemon, _secrets) = registered_daemon(&fake);
+    let account = fake.default_account("fixture");
     let now = time::OffsetDateTime::now_utc();
     let ms = |at: time::OffsetDateTime| at.unix_timestamp() * 1_000;
     let cases = [
         (
             "past_absolute_deadline",
-            "needs_login",
             serde_json::json!({
                 "accessToken": "fixture-access",
                 "refreshToken": "fixture-refresh",
@@ -120,7 +286,6 @@ fn claude_smoke_skips_a_default_login_that_needs_sign_in() {
         ),
         (
             "no_refresh_token",
-            "needs_login",
             serde_json::json!({
                 "accessToken": "fixture-access",
                 "expiresAt": ms(now + time::Duration::hours(2)),
@@ -129,142 +294,62 @@ fn claude_smoke_skips_a_default_login_that_needs_sign_in() {
         ),
         (
             "signed_out_by_cli",
-            "signed_out_by_cli",
             serde_json::json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),
         ),
     ];
-    for (name, state, oauth) in cases {
-        let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("smoke-reauth");
-        let account = fake.default_account("smoke-reauth-account-uuid");
+    for (name, oauth) in cases {
         fake.write_default_login(oauth);
-
-        let smoke = run_claude_smoke_prompt();
-        assert!(!smoke.succeeded, "{name}");
-        assert_eq!(
-            smoke.error_code.as_deref(),
-            Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE),
-            "{name}"
-        );
-        assert_eq!(smoke.message, CLAUDE_SIGN_IN_AGAIN_MESSAGE, "{name}");
-        let expected_diagnostic = format!("login_state:{state}");
-        assert_eq!(
-            smoke.diagnostic.as_deref(),
-            Some(expected_diagnostic.as_str())
-        );
-        assert!(
-            fake.spawns().is_empty(),
-            "{name}: Claude Code was not started"
-        );
-        assert!(
-            crate::provider_calls::test_lines(CallKind::ClaudeSmokePrompt, &account).is_empty(),
-            "{name}: no provider call"
-        );
-
-        let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
+        let result = check(&daemon, SourceKind::ClaudeCode, false);
         assert_eq!(
             result.status,
             SourceVerificationStatus::ReconnectRequired,
             "{name}"
         );
         assert_eq!(result.message.code, CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-        let [route] = result.route_results.as_slice() else {
-            panic!("{name}: one default-login route result");
-        };
-        assert_eq!(
-            route.account_identifier_hash.as_deref(),
-            Some(account.as_str()),
-            "{name}"
-        );
-        assert_eq!(route.status, SourceVerificationStatus::ReconnectRequired);
-        assert!(!route.verified);
+        assert!(result.route_results.is_empty());
     }
-}
-
-/// A configured API key (or Bedrock or Vertex route) is what `claude -p`
-/// uses, so an expired stored login neither skips the run nor takes the
-/// blame for its outcome.
-#[test]
-#[serial]
-fn claude_smoke_with_alternative_auth_runs_and_names_no_login() {
-    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("smoke-alt-auth");
-    fake.default_account("smoke-alt-auth-account-uuid");
-    let now = time::OffsetDateTime::now_utc();
-    fake.write_default_login(serde_json::json!({
-        "accessToken": "fixture-access",
-        "refreshToken": "fixture-refresh",
-        "expiresAt": (now - time::Duration::hours(3)).unix_timestamp() * 1_000,
-        "refreshTokenExpiresAt": (now - time::Duration::hours(1)).unix_timestamp() * 1_000,
-        "scopes": ["user:inference"],
-    }));
-    let settings = fake.root.join("home").join(".claude").join("settings.json");
-    std::fs::write(&settings, r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#).unwrap();
-
-    let smoke = run_claude_smoke_prompt();
-    assert!(smoke.succeeded, "{}", smoke.message);
-    assert_eq!(fake.spawns().len(), 1, "the configured route was checked");
-
-    crate::test_scratch::write_executable(
-        &fake.root.join("bin").join("claude"),
-        b"#!/bin/sh\necho 'API Error: 403 bedrock access denied' >&2\nexit 1\n",
-        0o755,
+    fake.default_login_expires_in(-time::Duration::hours(1));
+    assert_ready(check(&daemon, SourceKind::ClaudeCode, true));
+    let login = crate::agent_status::read_claude_live_login_for_slot(
+        &ottto_core::ClaudeConfigDirSlot::Default,
     );
-    let smoke = run_claude_smoke_prompt();
-    assert!(!smoke.succeeded);
-    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-    assert!(result.route_results.is_empty(), "no login takes the blame");
-}
-
-/// The skip for an account added in Ottto names no default login, and a
-/// missing `claude` binary stays the source-wide CLI notice.
-#[test]
-fn claude_results_without_a_default_login_carry_no_route() {
-    let skipped = SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: None,
-        duration_ms: 0,
-        message: "skipped".to_string(),
-        diagnostic: None,
-        error_code: Some(crate::agent_status::CLAUDE_OTTTO_SIGNED_IN.to_string()),
-        local_session_observed: None,
-    };
-    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &skipped, None);
-    assert!(result.route_results.is_empty());
-
-    let missing = SmokeResult {
-        command_found: false,
-        error_code: Some("command_not_found".to_string()),
-        ..skipped
-    };
-    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &missing, None);
-    assert_eq!(result.message.code, AGENT_CLI_UNAVAILABLE_CODE);
-    assert!(result.route_results.is_empty());
-}
-
-/// The route repeats the source result: an older app that lists it shows the
-/// same plain text.
-#[test]
-fn claude_default_login_route_repeats_the_source_result() {
-    let smoke = SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: None,
-        duration_ms: 0,
-        message: CLAUDE_SIGN_IN_AGAIN_MESSAGE.to_string(),
-        diagnostic: Some("login_state:needs_login".to_string()),
-        error_code: Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE.to_string()),
-        local_session_observed: None,
-    };
-    let result = smoke_failure_verification_result(
-        SourceKind::ClaudeCode,
-        &smoke,
-        Some("2026-12-01T00:00:00Z".to_string()),
+    let expiry = login.metadata.unwrap().access_expires_at.unwrap();
+    fs::write(fake.root.join("support/claude-login-refresh-state.json"), json!({"failed":{"default":{
+        "access_expires_at":expiry,"failed_at":"2026-05-05T10:00:00Z","outcome":"expiry_unchanged","retry_allowed":false
+    }}}).to_string()).unwrap();
+    assert_eq!(
+        check(&daemon, SourceKind::ClaudeCode, false).message.code,
+        CLAUDE_OAUTH_REAUTH_REQUIRED_CODE
     );
-    let route = claude_default_login_route_result(&result, &smoke, Some("hash".to_string()));
-    assert_eq!(route.provider.as_deref(), Some("anthropic"));
-    assert_eq!(route.account_identifier_hash.as_deref(), Some("hash"));
-    assert_eq!(route.smoke_after, result.smoke_after);
-    assert_eq!(route.message, result.message);
-    let json = serde_json::to_value(&route).unwrap();
-    assert_eq!(json["account_identifier_hash"], "hash");
+    fake.write_default_login(json!({"accessToken":"","refreshToken":"","expiresAt":0}));
+    {
+        let _bedrock = EnvVarGuard::set_str("CLAUDE_CODE_USE_BEDROCK", "1");
+        assert_ready(check(&daemon, SourceKind::ClaudeCode, false));
+    }
+    let accounts = FileClaudeConfigSlotSettingsStore::default()
+        .register_path(1, fake.root.join("work").display().to_string())
+        .unwrap();
+    let slot = &accounts.external_slots[0].slot_id;
+    for (access_expires_at, code) in [
+        ("2020-01-01T00:00:00Z", CLAUDE_OAUTH_REAUTH_REQUIRED_CODE),
+        ("2099-01-01T00:00:00Z", "setup_ready"),
+    ] {
+        fs::write(
+            fake.root.join("support").join("claude-config-slot-collection-state.json"),
+            json!({"schema_version":1,"slots":{slot:{"state":"fresh","access_expires_at":access_expires_at}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            check(&daemon, SourceKind::ClaudeCode, false).message.code,
+            code,
+            "{access_expires_at}"
+        );
+    }
+    assert!(fake.spawns().is_empty());
+    assert!(crate::provider_calls::test_lines(
+        crate::provider_calls::CallKind::ClaudeSmokePrompt,
+        &account
+    )
+    .is_empty());
 }

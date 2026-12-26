@@ -206,6 +206,8 @@ struct LogLine<'a> {
     #[serde(borrow)]
     id: Raw<'a>,
     #[serde(borrow)]
+    base: Raw<'a>,
+    #[serde(borrow)]
     keep: Raw<'a>,
     #[serde(borrow)]
     tail: Raw<'a>,
@@ -223,6 +225,14 @@ struct LogLine<'a> {
     version: Raw<'a>,
     #[serde(borrow)]
     timestamp: Raw<'a>,
+}
+
+/// A logged request: its first `keep` messages are those of `base`.
+struct Request {
+    shape_hash: String,
+    base: Option<String>,
+    keep: usize,
+    tail: Vec<String>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -433,8 +443,8 @@ impl Starts {
 
     /// `read` gives a line again by its place, `path` an instruction file's
     /// path inside the repository. `None` leaves the start
-    /// undivided: a request that continues an earlier one, a request, shape
-    /// or body not in the file, a block with no measured weight, or parts
+    /// undivided: a request that continues one it may not follow, a request,
+    /// shape or body not in the file, a block with no measured weight, or parts
     /// that miss the measured start by 10% or more.
     pub(in super::super) fn reply(
         &mut self,
@@ -540,8 +550,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         (self.read)(at).filter(|text| key(text.trim()) == at.digest)
     }
 
-    fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
-        let id = self.reply.request;
+    /// A request logged since this start opened.
+    fn logged(&mut self, id: &str) -> Option<Request> {
         // A reply without a request's id is no reply to one logged without.
         if id.is_empty() {
             return None;
@@ -552,11 +562,35 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         if line.kind.str()? != "api-request" || line.id.str()? != id {
             return None;
         }
-        // Slots kept from an earlier request belong to that request's start.
-        if line.keep.is_present() && !line.keep.is_null() && line.keep.u64()? > 0 {
-            return None;
+        let keep = if line.keep.is_present() && !line.keep.is_null() {
+            line.keep.u64()?.try_into().ok()?
+        } else {
+            0
+        };
+        Some(Request {
+            shape_hash: line.shape_hash.str()?.into_owned(),
+            base: line.base.str().map(|id| id.into_owned()),
+            keep,
+            tail: serde_json::from_str(line.tail.text()?).ok()?,
+        })
+    }
+
+    fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
+        let mut request = self.logged(self.reply.request)?;
+        // After a compaction a request can keep the first messages of another
+        // one. Only one that is whole and has the same shape is followed.
+        if request.keep > 0 {
+            if !self.waiting.compacted {
+                return None;
+            }
+            let base = self.logged(request.base.as_deref()?)?;
+            if base.keep > 0 || base.shape_hash != request.shape_hash {
+                return None;
+            }
+            let kept = base.tail.get(..request.keep)?;
+            request.tail.splice(..0, kept.iter().cloned());
         }
-        let shape_hash = line.shape_hash.str()?;
+        let shape_hash = request.shape_hash;
         let &(at, named) = shapes.get(&key(&shape_hash))?;
         self.labels = self.reply.labels && named && !self.waiting.unnamed;
         let text = self.line(at)?;
@@ -566,8 +600,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             return None;
         }
         self.shape(shape.shape)?;
-        for hash in line.tail.elements()? {
-            let hash = hash.str()?;
+        for hash in request.tail {
             let &(at, named) = self.waiting.bodies.get(&key(&hash))?;
             let text = self.line(at)?;
             let owned: Option<String>;

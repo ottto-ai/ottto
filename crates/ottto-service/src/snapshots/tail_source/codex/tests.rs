@@ -1016,6 +1016,107 @@ fn codex_counted_alignment_round_trips_a_restart() {
     assert!(sizes.restore_request_indices(vec![None; 3]).is_ok());
 }
 
+/// [behaviour] A saved state may hold more compaction sizes than this version
+/// keeps. It loads with the newest 256, sends those, and goes on: the next
+/// compaction takes the place of the oldest, and the next state saves 256.
+#[test]
+fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
+    const SAVED: usize = 320;
+    let item = |acc: SnapshotAccumulator| {
+        let item = acc
+            .into_items(owned_rollout(), &at(700), "fp".into(), None)
+            .remove(0);
+        validate_snapshot_item(0, &item).expect("the upload check takes the item");
+        assert_eq!(item.compaction_events.len(), MAX_COMPACTION_TIMESTAMPS);
+        let events: Vec<_> = item.compaction_events.iter().map(|e| &e.at).collect();
+        assert_eq!(
+            events,
+            item.compaction_timestamps.iter().collect::<Vec<_>>()
+        );
+        item
+    };
+    let (mut reduction, certificate) = parse(&lines(1));
+    let saved: Vec<String> = (0..SAVED).map(|n| at(100 + n)).collect();
+    let acc = reduction.accumulator_for_test();
+    acc.compaction_count = SAVED as u64;
+    acc.compaction_timestamps = saved.clone().into();
+    acc.codex_compaction_sizes = CodexCompactionSizes::of_any_length_for_test(&saved);
+    let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
+
+    let mut restored = loaded(&staged);
+    assert_eq!(indices(&restored), (65..=320).map(Some).collect::<Vec<_>>());
+    let first = item(restored.clone());
+    assert_eq!(first.compaction_count, Some(320));
+    assert_eq!(first.compaction_events[0].at, saved[64]);
+    assert_eq!(first.compaction_events[0].before, Some(1_065));
+    assert_eq!(first.compaction_events[0].after, Some(65));
+
+    apply_codex_line(&marker_line(500), &mut restored);
+    let next = item(restored.clone());
+    assert_eq!(next.compaction_count, Some(321));
+    assert_eq!(next.compaction_events[..255], first.compaction_events[1..]);
+    assert_eq!(next.compaction_events[255].at, at(500));
+    assert_eq!(next.compaction_events[255].after, None);
+
+    let (_, report, scalars) = reduction.finish_view();
+    let view = PreFinalization::new(&restored, report, scalars);
+    let staged = stage_full::<Codex>(&view, &certificate, &identity());
+    let (_, (), (_, counted), _) = super::super::decode_envelope::<Codex, _, _>(
+        staged.revision,
+        &staged.head,
+        |_| Ok(()),
+        |d| Ok((Trailer::take(d)?, CountedTrailer::take(d)?)),
+    )
+    .expect("the staged head decodes");
+    assert_eq!(counted.request_indices.len(), MAX_COMPACTION_TIMESTAMPS);
+    let again = loaded(&staged);
+    assert_eq!(indices(&again), indices(&restored));
+    assert_eq!(item(again).compaction_events, next.compaction_events);
+}
+
+/// [behaviour] A saved state with 100 compaction times and only the newest 64
+/// sizes goes on: a new compaction adds to both, and the 36 times without a
+/// size stay without one.
+#[test]
+fn a_saved_state_with_fewer_sizes_than_times_goes_on() {
+    let item = |acc: SnapshotAccumulator| {
+        let item = acc
+            .into_items(owned_rollout(), &at(700), "fp".into(), None)
+            .remove(0);
+        validate_snapshot_item(0, &item).expect("the upload check takes the item");
+        item
+    };
+    let (mut reduction, certificate) = parse(&lines(1));
+    let saved: Vec<String> = (0..100).map(|n| at(100 + n)).collect();
+    let acc = reduction.accumulator_for_test();
+    acc.compaction_count = 100;
+    acc.compaction_timestamps = saved.clone().into();
+    acc.codex_compaction_sizes = CodexCompactionSizes::of_any_length_for_test(&saved[36..]);
+    let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
+
+    let mut restored = loaded(&staged);
+    let first = item(restored.clone());
+    assert_eq!(first.compaction_timestamps, saved);
+    assert_eq!(first.compaction_events.len(), 64);
+    assert_eq!(first.compaction_events[0].at, saved[36]);
+
+    apply_codex_line(&marker_line(500), &mut restored);
+    let next = item(restored.clone());
+    assert_eq!(next.compaction_count, Some(101));
+    assert_eq!(next.compaction_timestamps[..100], saved);
+    assert_eq!(next.compaction_timestamps[100], at(500));
+    assert_eq!(next.compaction_events[..64], first.compaction_events);
+    assert_eq!(next.compaction_events.len(), 65);
+    assert_eq!(next.compaction_events[64].at, at(500));
+
+    let (_, report, scalars) = reduction.finish_view();
+    let view = PreFinalization::new(&restored, report, scalars);
+    let staged = stage_full::<Codex>(&view, &certificate, &identity());
+    let again = item(loaded(&staged));
+    assert_eq!(again.compaction_timestamps, next.compaction_timestamps);
+    assert_eq!(again.compaction_events, next.compaction_events);
+}
+
 /// [format] A known zero count is not unknown: `Some` with count 0 comes back
 /// from the revision-2 head as `Some`, never as `None`.
 #[test]

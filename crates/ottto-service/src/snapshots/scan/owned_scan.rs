@@ -756,6 +756,7 @@ impl OwnedSourceScan {
             .with_withheld_memo(owned_index.withheld_memo.clone());
         resource_probe.refusal_exposure = (owned_index.refusal_exposure != Default::default())
             .then_some(owned_index.refusal_exposure);
+        resource_probe.heap_at(crate::local_resource_diagnostics::HeapPoint::PageStart);
         let index = &mut owned_index;
         if source == SnapshotSource::ClaudeCode {
             // Restore population disclosure even before a restarted/evicted
@@ -774,6 +775,7 @@ impl OwnedSourceScan {
         } = sources::with_codec!(source, S =>
             S::selection_metadata(roots, index, collected_at, carry_cache)
         );
+        resource_probe.heap_at(crate::local_resource_diagnostics::HeapPoint::SidecarsRead);
         let state_census_complete = !codex_title_metadata.state_census_incomplete;
         let sidecar_census_complete = !codex_title_metadata.sidecar_census_incomplete
             && !claude_title_metadata.sidecar_census_incomplete;
@@ -867,6 +869,7 @@ impl OwnedSourceScan {
                 }
             },
         );
+        resource_probe.heap_at(crate::local_resource_diagnostics::HeapPoint::FilesListed);
         // A listing tick with budget consumes at least one queued directory;
         // one that leaves census directories queued is first-read progress.
         let first_read_progress = walk_was_pending
@@ -1400,6 +1403,7 @@ impl OwnedSourceScan {
                 inventory
             });
         resource_probe.page_events.merge(diagnostics.finish());
+        resource_probe.heap_at(crate::local_resource_diagnostics::HeapPoint::WorkListBuilt);
         // Fixed before the scan runs; the freshness estimate above read the
         // same flag, so the estimate and the reads use one page total.
         let codex_first_import =

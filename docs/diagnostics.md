@@ -1301,6 +1301,16 @@ keeps the file discoverable, not an age-based drop. A never-binding account
 keeps usage off the server; token/age disclosure is implemented, and
 bounded-lifetime release remains a SOURCE follow-up.
 
+## Heap Points Of A Collection Page
+
+After each source's `native_collection_page` line on macOS, a `native_page_heap`
+line carries `counts.malloc_in_use_bytes`: the heap in use at `page_start`,
+`sidecars_read` (title and state files), `files_listed`, `work_list_built`,
+`codex_files_planned` (Codex only: its files' headers read and grouped by
+session) and `files_read`. The page line's own `malloc_in_use_bytes` is the
+value at the end. A page that resumes an earlier one can miss points. Sizes
+only, local diagnostics only; nothing in the service reads them.
+
 ## Change Reason Counters
 
 After each source's `native_collection_page` line, a `native_change_reasons`
@@ -1637,8 +1647,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex daily
-usage totals, and Verify smoke prompts. Use it to count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, and Codex daily
+usage totals. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests
@@ -1653,9 +1663,10 @@ the Ottto support directory, readable only by the user:
 ```
 
 - `provider` is `openai`, `anthropic`, or `unknown` for a model request whose
-  provider the daemon cannot tell (the Pi smoke prompt on Pi's default route).
+  provider the daemon cannot tell. Retained logs can include
+  `pi_smoke_prompt` and `claude_smoke_prompt`.
 - `trigger` is `schedule`, `explicit_refresh`, `setup`, `startup` or `other`.
-  A person's Verify is `setup`; the first status pass after the daemon starts
+  The first status pass after the daemon starts
   is `startup`, and the first pass after the Mac wakes is `schedule`. Older
   retained lines may still show `older_app_compat`.
 - `account` is the first 8 hex characters of the account identifier hash, or

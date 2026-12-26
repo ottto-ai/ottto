@@ -898,8 +898,19 @@ impl Gate {
     ) -> Option<Self> {
         let _guard = lock(dir).ok()?;
         let path = install_path(dir, source.label());
-        let Some(mut saved) = read_json::<InstallRecord>(&path).ok()? else {
-            return pass.is_none().then(Self::default);
+        let counting = matches!(&hint.settings, Some(h) if !h.destination.is_empty());
+        let found = read_json::<InstallRecord>(&path).ok()?;
+        let remade = found.is_none();
+        let mut saved = match found {
+            Some(saved) => saved,
+            // The record was lost and its index was not. Counting starts again
+            // from now. Only a first epoch may import history, so skip it.
+            None if counting && pass.is_none() => {
+                let mut saved = new_install().ok()?;
+                saved.gate.epoch = 1;
+                saved
+            }
+            None => return pass.is_none().then(Self::default),
         };
         let gate = &mut saved.gate;
         gate.claude = source == Source::Claude;
@@ -928,6 +939,9 @@ impl Gate {
         dirty |= gate.update(hint, sample, now);
         if dirty {
             stats.record_install(write_json(&path, &saved).ok()?);
+        }
+        if remade {
+            stats.count("record_remade", 1);
         }
         Some(saved.gate)
     }
