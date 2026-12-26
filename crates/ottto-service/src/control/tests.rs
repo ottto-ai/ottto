@@ -8713,8 +8713,6 @@ fn claim_completion_reservation_blocks_identity_writers_until_install() {
                 None,
                 Some("key_local".into()),
                 None,
-                None,
-                None,
             )
         });
         assert!(matches!(
@@ -11822,10 +11820,11 @@ fn managed_claude_relay_disable_survives_automatic_repair_and_preserves_root_opt
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     settings["env"]["USER_FLAG"] = json!("keep");
     fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let default = root.join(".claude/settings.json");
+    let approved_default = fs::read(&default).unwrap();
     assert!(disable_managed_claude_relay_settings().unwrap());
     let disabled: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(disabled["env"], json!({"USER_FLAG":"keep"}));
-    let default = root.join(".claude/settings.json");
     let default_body = fs::read(&default).unwrap();
     assert!(!claude_statusline_refresh_repair_needed(
         &default,
@@ -11835,7 +11834,7 @@ fn managed_claude_relay_disable_survives_automatic_repair_and_preserves_root_opt
     assert!(!repair_registered_managed_claude_relay_settings().unwrap());
     assert_eq!(fs::read(&default).unwrap(), default_body);
     assert!(!disable_managed_claude_relay_settings().unwrap());
-    // Setup and repair keep the off Disable wrote; root-specific off remains.
+    // Setup and repair keep the off Disable wrote.
     let kept =
         patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123")
             .unwrap()
@@ -11852,6 +11851,9 @@ fn managed_claude_relay_disable_survives_automatic_repair_and_preserves_root_opt
     settings["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"] = json!("0");
     fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
     disable_managed_claude_relay_settings().unwrap();
+    // A root's own off remains while the default settings are approved.
+    fs::write(&default, approved_default).unwrap();
+    assert!(approved_managed_claude_relay_endpoint().unwrap().is_some());
     patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123").unwrap();
     assert!(!repair_registered_managed_claude_relay_settings().unwrap());
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
