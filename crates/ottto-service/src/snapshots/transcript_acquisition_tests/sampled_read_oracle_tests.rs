@@ -431,8 +431,8 @@ fn a_held_file_that_keeps_growing_reads_full_once_per_six_hours() {
 }
 
 /// [money] The queued verifying Full of a grown file leaves the file's growth
-/// claim unused. Once started it is spent: the same state offered again, as a
-/// refused save leaves it, reads the growth by Tail with all usage.
+/// claim unused. Once started it is spent: the same index offered again, as a
+/// refused save leaves it, reads the next growth by Tail with all usage.
 #[test]
 fn a_verifying_read_leaves_the_growth_claim_and_starts_once() {
     if !crate::heap_layout_bound::layout_supported() {
@@ -454,10 +454,12 @@ fn a_verifying_read_leaves_the_growth_claim_and_starts_once() {
     seed_identity_incomplete_hold(&mut queued, &fixture.file.0);
     first.queue_identity_hold_rereads(&mut queued, &roots, BACKFILL_WINDOW_DAYS);
     assert!(queued.files[&key].source_file_fingerprint.is_empty());
-    fixture.file.append(&usage(source, 130, 1, "fixture-model"));
-    let (_, cold, _) = production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
-    let cold = production_body(source, cold);
-    for expected in [(1, 0, 0), (0, 1, 0)] {
+    for (id, expected) in [(1, (1, 0, 0)), (2, (0, 1, 0))] {
+        let n = 100 + id as u64 * 30;
+        fixture.file.append(&usage(source, n, id, "fixture-model"));
+        let (_, cold, _) =
+            production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
+        let cold = production_body(source, cold);
         let (next, scan, modes) = production_scan_hinted(
             &fixture,
             source,
