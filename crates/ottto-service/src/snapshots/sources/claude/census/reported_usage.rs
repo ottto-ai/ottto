@@ -231,8 +231,8 @@ fn apply_claude_reported_usage_with_index_and_rows(
         // those not more than the copy slack before its content birth. No
         // content birth (no timed own response) ships nothing. A repeated id
         // with a different request leaves no list, before the money fold's
-        // decision is read. What that fold does not bill in this file is left
-        // out of both, also when the billing file is outside this batch.
+        // decision is read. A copy that fold has set aside is left out of
+        // both, also when the billing file is outside this batch.
         let owned = (item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted))
             .then(|| sources::claude::context_file_birth::cache_content_birth(item))
             .flatten()
@@ -252,7 +252,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .unwrap_or_default();
         item.cache_observations = owned.map(|owned| {
             let billed = owned.map(|mut owned| {
-                owned.retain(|request| !unbilled(item, &request.slot.request_ref));
+                owned.retain(|request| !money_set_aside(item, &request.slot.request_ref));
                 owned
             });
             cache_wire_from_unique(&item.source_session_id, billed.as_deref())
@@ -278,19 +278,21 @@ fn apply_claude_reported_usage_with_index_and_rows(
     disposition
 }
 
-/// The money fold does not bill this response in this file: it set it aside as
-/// a copy, or the response has no usage.
-fn unbilled(item: &SnapshotItem, request: &str) -> bool {
+/// The money fold set this request aside as a copy: another file bills it. An
+/// id with several responses here can have one set aside and one billed, so it
+/// stays.
+fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
     item.claude_money
         .as_deref()
         .zip(item.claude_usage_occurrences.get(request))
         .is_some_and(|(fold, occurrence)| {
-            fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero()
+            fold.is_skipped(occurrence.sequence) && !fold.is_ambiguous(request)
         })
 }
 
 /// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
-/// requests its cache rows read, keyed by each one's money hour, model and
+/// requests its cache rows read, less those the money fold does not count (a
+/// set-aside copy, zero usage), keyed by each one's money hour, model and
 /// context bucket. A request whose money key the cells cannot take is left
 /// out and makes the list partial. None without a money fold.
 fn claude_request_counts(
@@ -319,7 +321,7 @@ fn claude_request_counts(
             complete = false;
             continue;
         };
-        if unbilled(item, &request.slot.request_ref) {
+        if fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero() {
             continue;
         }
         // An attached telemetry row may supply the money row's model; the

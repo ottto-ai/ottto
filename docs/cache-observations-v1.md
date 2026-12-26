@@ -74,12 +74,11 @@ A Claude session's files need not be in one scan page. A family file outside
 the page is known by its request census record. An unverified record must be
 complete and match its own index entry, otherwise the family sends no cache
 patch; a path twin or a sealed prefix withholds it too. The detector reads the
-file's own requests that the money fold bills in this file: a copy it has set
-aside and a response without usage are left out before detection. The result
-does not depend on which family files are read together. A main file's
-responses from before the file was created are not its own here, also when the
-money fold bills them. A request ID with two different responses sends an
-empty partial patch.
+file's own requests, less those that the money fold has set aside in this file
+as copies. No order between the family files and no other file's requests enter
+here. A main file's responses from before the file was created are not its own
+here, also when the money fold bills them. A request ID with two different
+responses sends an empty partial patch.
 
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first
@@ -97,7 +96,8 @@ When the hint also advertises `cache_full_replacement:v1` through
 accepted local cache state marks its patch `full_replacement: true` when the
 patch says `coverage: "complete"`. A partial patch stays unmarked and goes
 without rows: the receiver keeps its own and returns them when it holds any
-(`cache_state_ack:v1`), and the next upload adds the missing rows to them. A
+(`cache_state_ack:v1`), and a later upload of the file adds the missing rows to them. An
+unchanged file has no such upload, and its list stays partial. A
 marked patch already completes from empty, so the receiver replaces the
 session's cache state rather than merging onto a predecessor this collector
 never acknowledged. The marker is transport-only (outside the body witness and semantic revision),

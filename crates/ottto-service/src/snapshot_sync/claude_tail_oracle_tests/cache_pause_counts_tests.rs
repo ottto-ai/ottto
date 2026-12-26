@@ -695,6 +695,16 @@ fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
             );
             let full = page(&c, ScanIndex::default(), 100, false);
             assert_eq!(sizes(&full, ROOT)["bust_requests"], 1);
+            // The response without usage carries the compaction mark, so it
+            // stays between the two and the rebuild is no unexpected loss.
+            let list = body(&full, ROOT).unwrap().cache_observations.as_ref();
+            let rebuilt = serde_json::to_value(&list.unwrap().operations[0]).unwrap();
+            assert_eq!(rebuilt["observation"]["affected_request_ref"], "b");
+            assert!(rebuilt["observation"]["baseline_request_ref"].is_null());
+            assert_ne!(
+                rebuilt["observation"]["observation_kind"],
+                "unexpected_loss"
+            );
             let mut grown = if mode == Mode::Ram {
                 c.raw(&scanner, prior, 100, true, &[path])
             } else {
@@ -1137,5 +1147,30 @@ fn a_request_id_with_two_different_responses_sends_no_rows() {
         let (list, rows) = cache_list(&cold, &format!("{ROOT}_agent-000"));
         assert_eq!((list.coverage.as_str(), rows.len()), ("partial", 0));
         assert_eq!(cache_list(&cold, ROOT).1, ["fork"]);
+    });
+}
+
+/// [money] A subagent file holds the root's request id twice, with the same
+/// cache counters and different billed writes. The money fold sets one of the
+/// two aside and bills the other here, so the file lists the request's row.
+#[test]
+fn a_request_id_billed_once_and_set_aside_once_keeps_its_row() {
+    with_e2(|| {
+        let mut c = corpus("cache-rows-repeated-id");
+        let fork = cached_line("fork", AT, 0);
+        c.root(ROOT, &fork);
+        let copy = |line: String| line.replacen('{', "{\"isSidechain\":true,", 1);
+        let again = usage_line(ROOT, "fork", AT, HAIKU_5_5, [1, 0, 0, 100_000, 3])
+            .replace("msg-fork", "msg-fork-again");
+        c.agent(
+            0,
+            &(copy(fork)
+                + &copy(again)
+                + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
+        );
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        let child = format!("{ROOT}_agent-000");
+        assert_eq!(body(&cold, &child).unwrap().request_count, 2);
+        assert_eq!(cache_list(&cold, &child).1, ["fork"]);
     });
 }
