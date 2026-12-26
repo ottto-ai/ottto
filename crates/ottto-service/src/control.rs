@@ -454,8 +454,6 @@ use setup::actions::telemetry_control;
 #[cfg(test)]
 use setup::actions::telemetry_control_with_detector;
 use setup::actions::verification::run_verify_source_action;
-#[cfg(test)]
-use setup::actions::verification::verification_result_with_config;
 use setup::actions::verification::verify_source;
 use setup::claims::auth_claim_is_expired;
 use setup::claims::auth_complete;

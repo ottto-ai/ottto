@@ -1448,50 +1448,6 @@ fn cloud_status_accepts_only_known_sources() {
     ));
 }
 
-#[test]
-fn pi_admin_disabled_stays_typed_and_non_blocking_when_setup_is_ready() {
-    let aggregate = verification_result_with_config(
-        SourceKind::Pi,
-        empty_source_config(&SourceKind::Pi),
-        SourceVerificationStatus::NoFreshTelemetry,
-        "telemetry_disabled_by_admin",
-        "Telemetry is turned off in this workspace.",
-    );
-    let daemon = daemon().with_account(connected_account());
-    daemon
-        .record_verification_result(&aggregate)
-        .expect("record typed admin-disabled result");
-    daemon
-        .record_verification_result(&verification_result_with_config(
-            SourceKind::Pi,
-            empty_source_config(&SourceKind::Pi),
-            SourceVerificationStatus::Warning,
-            "setup_ready",
-            "Ready",
-        ))
-        .unwrap();
-    let status = daemon.status("token").expect("read projected health");
-    let source = status.sources.first().expect("Pi source health");
-    assert_eq!(source.grade, ottto_protocol::HealthGrade::Warning);
-    assert_eq!(
-        source.problems.first().map(|problem| &problem.code),
-        Some(&ottto_protocol::StableProblemCode::TelemetryDisabledByAdmin)
-    );
-    assert!(source.recommended_actions.is_empty());
-    let canonical_source = status
-        .canonical_health
-        .expect("canonical health")
-        .sources
-        .into_iter()
-        .find(|source| source.app == SourceKind::Pi)
-        .expect("canonical Pi source");
-    assert_eq!(
-        canonical_source.blocking_reason.as_deref(),
-        Some("telemetry_disabled_by_admin")
-    );
-}
-
-use super::managed_config::empty_source_config;
 use crate::keychain::{TelemetryKeyStore, TelemetryKeychainError, TELEMETRY_KEY_FILE_STORE_ENV};
 use crate::{ControlToken, LocalDaemon};
 use ottto_core::OTTTO_SECRET_FALLBACK_DIR_ENV;

@@ -325,7 +325,7 @@ fn config_drift_verification_result(
     )
 }
 
-pub(in crate::control) fn verification_result_with_config(
+fn verification_result_with_config(
     source: SourceKind,
     config: SourceConfigState,
     status: SourceVerificationStatus,
