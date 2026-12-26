@@ -110,7 +110,6 @@ pub(super) fn cut(
     share: u128,
     fits: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
-    const COUNT_GROUPS: bool = true;
     let mut groups = 0;
     let mut smaller = 0;
     let mut names = Vec::new();
@@ -135,7 +134,7 @@ pub(super) fn cut(
         }
         if name.0 == Some(Place::Smaller) {
             smaller += amount;
-        } else if COUNT_GROUPS {
+        } else {
             groups += amount;
         }
         for (parent, counts) in parents {
