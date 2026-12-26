@@ -632,7 +632,17 @@ impl OwnedSourceScan {
                         (Some(reason), Some(plan)) => plan.name_proven_full(reason),
                         _ => mode,
                     };
-                    if !sampled_audit::growth_read_admitted(&mut self.index, &candidate, mode) {
+                    planned_census_verify = census_verify
+                        && mode
+                            == crate::transcript_acquisition::ReadMode::Full(
+                                crate::transcript_acquisition::FullReason::StateMissing,
+                            );
+                    let admitted = if planned_census_verify {
+                        sampled_audit::verifying_read_admitted(&mut self.index, &candidate, mode)
+                    } else {
+                        sampled_audit::growth_read_admitted(&mut self.index, &candidate, mode)
+                    };
+                    if !admitted {
                         #[cfg(test)]
                         twin_diagnostics::event(&candidate.path, || {
                             format!(
@@ -652,11 +662,6 @@ impl OwnedSourceScan {
                         sampled_scan::configure_tier_replay(&mut parser, &candidate, &self.index);
                     }
                     planned_mode = Some(mode);
-                    planned_census_verify = census_verify
-                        && mode
-                            == crate::transcript_acquisition::ReadMode::Full(
-                                crate::transcript_acquisition::FullReason::StateMissing,
-                            );
                     file_sampling = Some(sampled_scan::Active {
                         key: key.clone(),
                         scope,
