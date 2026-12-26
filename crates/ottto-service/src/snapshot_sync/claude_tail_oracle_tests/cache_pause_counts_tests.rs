@@ -1108,6 +1108,9 @@ fn a_family_lists_the_rows_of_the_requests_each_file_bills() {
                 let alone = enriched(&c, &read, &root, case);
                 assert_eq!(body(&alone, &child).unwrap().request_count, 3);
                 assert_eq!(cache_list(&alone, &child), cache_list(&together, &child));
+                let read = (counts(&alone, &child), sizes(&alone, &child));
+                assert_eq!(cell_sums(&read.0), money_sums(&alone, &child));
+                assert_eq!(read, (counts(&together, &child), sizes(&together, &child)));
             }
         });
     }
