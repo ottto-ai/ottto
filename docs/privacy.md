@@ -929,7 +929,7 @@ from the server, normally at the start of the next pass, so:
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
 
-- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks, the
+- **Refused as a whole, nothing stored:** session uploads, the
   MCP inventory and lists of MCP tool names at session start. The server also
   refuses an MCP inventory when it cannot read the setting. It checks the setting
   before it sends any tool to the token-count APIs and again before storing. If
@@ -1022,8 +1022,7 @@ running can finish.
 After Resume, Ottto can fetch totals for paused days within the last 120
 complete UTC days. Codex keeps
 that information. Ottto does not collect it from this Mac during the pause.
-Earlier totals may be sent again. Rolling back to a version before
-this fix lets collectors run while Codex is paused.
+Earlier totals may be sent again.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data
