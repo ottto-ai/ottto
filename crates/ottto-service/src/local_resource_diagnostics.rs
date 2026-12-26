@@ -3216,7 +3216,7 @@ mod tests {
                 aggregate_offpass(Record {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
-                    stage: "offpass_cloud_sessions",
+                    stage: "offpass_account_check",
                     source: Source::CODEX,
                     observation: Observation::between(
                         7,
@@ -3292,7 +3292,7 @@ mod tests {
                 aggregate_offpass(Record {
                     schema_version: SCHEMA_VERSION,
                     process_id: std::process::id(),
-                    stage: "offpass_cloud_sessions",
+                    stage: "offpass_account_check",
                     source: Source::CODEX,
                     observation: Observation::between(7, Some(sample(1)), Some(sample(1 + d))),
                     counts: OffpassCounts {
@@ -3328,12 +3328,12 @@ mod tests {
                 )
             })
             .collect();
-        let (cloud, quota) = ("offpass_cloud_sessions", "offpass_codex_quota");
+        let (check, quota) = ("offpass_account_check", "offpass_codex_quota");
         assert_eq!(
             flags,
             [
-                (cloud, None),
-                (cloud, Some(true)),
+                (check, None),
+                (check, Some(true)),
                 (quota, None),
                 (quota, Some(true)),
                 (quota, Some(true)),
