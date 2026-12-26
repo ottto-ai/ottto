@@ -756,3 +756,81 @@ fn a_skill_in_braces_with_a_key_shape_is_left_out() {
         );
     }
 }
+
+/// [privacy] An agent's kind and role, the tool of an opening file and a link
+/// that hold the shape of a key: the first three go by their shared name, the
+/// link is left out, and so is the label of a folder. Under each policy the
+/// body equals the one of a session with the shared names, and a second pass
+/// changes nothing.
+#[test]
+fn a_kind_role_opening_tool_or_link_with_a_key_shape_is_hidden() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let link = |repository: &str| SessionArtifact {
+        kind: "pull_request".to_string(),
+        value: format!("https://github.com/example/{repository}/pull/7"),
+    };
+    let item = |name: &str, tools: [&str; 2], links: Vec<SessionArtifact>| {
+        let mut item = seeded();
+        // "custom" stands for a hidden name, which has no label.
+        let label = Some(name).filter(|name| *name != "custom");
+        item.workspace_display_label = label.map(str::to_string);
+        item.workspace_label_source = label.map(|_| "fixture".to_string());
+        item.repository_label = item.workspace_display_label.clone();
+        item.repository_label_source = item.workspace_label_source.clone();
+        item.attribution_facts[0].value = name.to_string();
+        item.origin.as_mut().unwrap().agent_role = Some(name.to_string());
+        item.session_artifacts.extend(links);
+        let start = item.session_start.as_mut().unwrap();
+        start.opening_request_count = Some(1);
+        start.file_candidates = (tools.iter())
+            .map(|tool| session_start::OpeningFileCandidate {
+                row: session_start::SnapshotOpeningFile {
+                    request: 2,
+                    tool: tool.to_string(),
+                    ..Default::default()
+                },
+                path_hash: Some("hash".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+        item
+    };
+    for policy in every_policy() {
+        let sent = |mut item: SnapshotItem| {
+            apply_upload_policy(
+                SnapshotSource::ClaudeCode,
+                std::slice::from_mut(&mut item),
+                policy,
+            );
+            let once = wire(&item, policy);
+            apply_upload_policy(
+                SnapshotSource::ClaudeCode,
+                std::slice::from_mut(&mut item),
+                policy,
+            );
+            assert_eq!(wire(&item, policy), once, "{policy:?}");
+            once
+        };
+        let connector = format!("mcp__{shaped}__open");
+        let hidden = sent(item(
+            &shaped,
+            [&shaped, &connector],
+            vec![link(&shaped), link("r")],
+        ));
+        assert!(!hidden.contains(&shaped), "{policy:?}");
+        assert_eq!(
+            hidden,
+            sent(item("custom", ["other", "mcp"], vec![link("r")])),
+            "{policy:?}"
+        );
+    }
+    // The tool of an opening file alone gives no new fingerprint, so no upload.
+    let mut opened = [item("custom", [&shaped, "mcp"], Vec::new())];
+    let fingerprint = opened[0].snapshot_fingerprint.clone();
+    let policy = every_policy().last().unwrap();
+    apply_upload_policy(SnapshotSource::ClaudeCode, &mut opened, policy);
+    assert!(!wire(&opened[0], policy).contains(&shaped));
+    assert_eq!(opened[0].snapshot_fingerprint, fingerprint);
+}

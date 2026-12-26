@@ -284,6 +284,7 @@ fn agent_source_for(source: SnapshotSource) -> &'static str {
 }
 
 mod discovery;
+mod hidden_names;
 use discovery::{discover_capabilities, discover_servers_in, get_disabled_servers};
 #[cfg(test)]
 use discovery::{
@@ -1076,7 +1077,10 @@ fn harvest_source(
             )
         })
         .flatten();
-    let BuildResult { inventory, metrics } = build_inventory(
+    let BuildResult {
+        mut inventory,
+        metrics,
+    } = build_inventory(
         home,
         source,
         Some(machine_id),
@@ -1091,6 +1095,7 @@ fn harvest_source(
         return Ok(());
     }
 
+    hidden_names::hide_key_shapes(&mut inventory.servers);
     let hash = inventory_hash(&inventory)?;
     let now = OffsetDateTime::now_utc();
 
@@ -2538,6 +2543,40 @@ done
         assert!(post.contains("\"name\":\"echo\""));
         assert!(cache_path(&support_dir, SnapshotSource::ClaudeCode).exists());
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// [privacy] A list with a name of the shape of a key goes up once without
+    /// it, then stays quiet. Each harvest reads the last upload from disk, as
+    /// after a restart.
+    #[test]
+    fn a_connector_name_with_a_key_shape_is_hidden_and_sent_once() {
+        let (home, support_dir) = mock_cc_home("harvest-name-shape");
+        // Made here, so that the repository holds no such text.
+        let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+        let config = home.join(".claude.json");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("echo-srv", &shaped)).unwrap();
+        // Token, hint, list; hint, list; hint.
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (base, server) = mock_backend(captured.clone(), 6, HintMode::Enabled);
+        let client = SnapshotApiClient::new(base.clone());
+        let device = cc_device("device_name_shape");
+        let harvest = || run_harvest(&client, &device, &base, &home, &support_dir).unwrap();
+        crate::key_shapes::without_the_rule(harvest);
+        harvest();
+        harvest();
+
+        server.join().expect("server thread");
+        let posts: Vec<Value> = (captured.lock().unwrap().iter())
+            .filter(|r| r.contains("POST /api/v1/mcp/inventory"))
+            .map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0]["servers"][0]["server"], shaped.as_str());
+        let mut expected = posts[0]["servers"].clone();
+        expected[0]["server"] = json!("hidden connector");
+        assert_eq!(posts[1]["servers"], expected);
         let _ = fs::remove_dir_all(&home);
     }
 
