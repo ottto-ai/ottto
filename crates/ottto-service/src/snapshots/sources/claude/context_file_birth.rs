@@ -486,27 +486,33 @@ pub(in crate::snapshots) struct CacheOwnership {
     pub(in crate::snapshots) held_earlier: BTreeSet<String>,
 }
 
+/// The place of a file in its family, for every rule that gives a shared
+/// request to one file: the root, then the file created first. A fork can
+/// repeat its source from the first response on, so response times alone do
+/// not order the two. They decide only between unknown or equal creation
+/// times, and the session id after them.
+fn family_file_order(item: &SnapshotItem) -> (bool, bool, Option<i128>, Option<i128>, &str) {
+    let created = item.claude_file_birth.physical_birth_nanos();
+    (
+        claude_snapshot_family_root_ref(item) != item.source_session_id,
+        created.is_none(),
+        created,
+        crate::snapshots::claude_request_money::e2::first_own_turn_at(item, 0, &[]),
+        item.source_session_id.as_str(),
+    )
+}
+
 /// Each item's content birth, the provider time of its first own response
 /// (`e2::first_own_turn_at`). That response is at or after the first one this
 /// rule counts as own, and no earlier file of the same family on the page
-/// holds its request id: a subagent copy's prefix stays with the file it was
-/// copied from. Earlier means the root, then an earlier first response, then
-/// the lower session id: content only, so cold, Tail and restored reads
-/// agree. `None` when no own response has a readable time.
+/// (`family_file_order`) holds its request id: a subagent copy's prefix stays
+/// with the file it was copied from. `None` when no own response has a
+/// readable time.
 pub(in crate::snapshots) fn cache_ownerships(
     items: &[SnapshotItem],
 ) -> Vec<Option<CacheOwnership>> {
     use crate::snapshots::claude_request_money::e2::{earlier_holders, first_own_turn_at};
-    let order = items
-        .iter()
-        .map(|item| {
-            (
-                claude_snapshot_family_root_ref(item) != item.source_session_id,
-                first_own_turn_at(item, 0, &[]),
-                item.source_session_id.as_str(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let order = items.iter().map(family_file_order).collect::<Vec<_>>();
     let mut families = BTreeMap::<&str, Vec<usize>>::new();
     for (at, item) in items.iter().enumerate() {
         families

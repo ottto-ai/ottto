@@ -242,8 +242,8 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .map(|(pauses, sizes)| (Some(pauses), sizes))
             .unwrap_or_default();
         // A row whose request another family file holds too would be listed
-        // under both. The root is preferred, then the earlier subagent file on
-        // the page. A record outside the page does not say which of two
+        // under both. The root is preferred, then the subagent file on the page
+        // that was created first. A record outside the page does not say which of two
         // subagent files was first: this one drops the row and says partial.
         // The rows are worked out first, so the item's next request keeps its
         // comparison.

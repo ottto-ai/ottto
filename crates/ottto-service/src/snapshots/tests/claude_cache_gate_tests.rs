@@ -270,9 +270,11 @@ fn copy_family_emits_each_request_once() {
 fn subagent_copy_emits_each_request_once() {
     let dir = temp_dir("claude-cache-gate-subagent-copy");
     let now = OffsetDateTime::now_utc();
+    // The copy's id sorts before its source's, and its first response is the
+    // source's own: only the creation times tell them apart.
     let agents = [
-        "a000000000000000a",
         "b000000000000000b",
+        "a000000000000000a",
         "c000000000000000c",
     ];
     let path = |agent: &str| {
@@ -309,7 +311,14 @@ fn subagent_copy_emits_each_request_once() {
     write(&path(agents[2]), &lines(agents[2], &original[..3]));
     let mut items = agents
         .into_iter()
-        .map(|agent| parse(&path(agent), now))
+        .zip([-700, -35, -20])
+        .map(|(agent, created)| {
+            let mut item = parse(&path(agent), now);
+            let created = now + time::Duration::seconds(created);
+            item.claude_file_birth
+                .set_birth_for_test(created.unix_timestamp_nanos());
+            item
+        })
         .collect::<Vec<_>>();
     let paths = agents.map(path);
     let mut index = indexed(&paths.each_ref().map(PathBuf::as_path));

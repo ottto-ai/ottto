@@ -77,7 +77,7 @@ patch; a path twin or a sealed prefix withholds it too.
 
 A row whose request several files of a family hold is listed by one of them.
 The root's file is preferred. Between two subagent files on one page, the file
-with the earlier first response lists it. The other file works out its rows with
+created first lists it. The other file works out its rows with
 the request in place, so its next own request keeps its comparison, and then
 drops the row; its coverage is unchanged. A root outside the page counts as a
 holder by a record the money fold accepts as proof of that scan. When only
