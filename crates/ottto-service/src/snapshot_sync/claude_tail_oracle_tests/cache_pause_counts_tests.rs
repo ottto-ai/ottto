@@ -700,11 +700,9 @@ fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
             let list = body(&full, ROOT).unwrap().cache_observations.as_ref();
             let rebuilt = serde_json::to_value(&list.unwrap().operations[0]).unwrap();
             assert_eq!(rebuilt["observation"]["affected_request_ref"], "b");
+            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "zero");
             assert!(rebuilt["observation"]["baseline_request_ref"].is_null());
-            assert_ne!(
-                rebuilt["observation"]["observation_kind"],
-                "unexpected_loss"
-            );
+            assert_eq!(rebuilt["observation"]["observation_kind"], "cold_start");
             let mut grown = if mode == Mode::Ram {
                 c.raw(&scanner, prior, 100, true, &[path])
             } else {
@@ -1127,7 +1125,7 @@ fn a_family_lists_the_rows_of_the_requests_each_file_bills() {
 }
 
 /// [money] A subagent file repeats the root's response and holds the same
-/// request id once more with other usage. The id names no one request, so the
+/// request id once more with other cache counters. The id names no one request, so the
 /// file sends a partial list with no rows: it neither lists nor retracts one.
 #[test]
 fn a_request_id_with_two_different_responses_sends_no_rows() {

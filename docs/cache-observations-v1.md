@@ -77,8 +77,9 @@ patch; a path twin or a sealed prefix withholds it too. The detector reads the
 file's own requests, less those that the money fold has set aside in this file
 as copies. No order between the family files and no other file's requests enter
 here. A main file's responses from before the file was created are not its own
-here, also when the money fold bills them. A request ID with two different
-responses sends an empty partial patch.
+here, also when the money fold bills them. A request ID with
+conflicting cache slots among the file's own requests sends an empty partial
+patch.
 
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first
@@ -96,8 +97,9 @@ When the hint also advertises `cache_full_replacement:v1` through
 accepted local cache state marks its patch `full_replacement: true` when the
 patch says `coverage: "complete"`. A partial patch stays unmarked and goes
 without rows: the receiver keeps its own and returns them when it holds any
-(`cache_state_ack:v1`), and a later upload of the file adds the missing rows to them. An
-unchanged file has no such upload, and its list stays partial. A
+(`cache_state_ack:v1`), and a later eligible upload of the
+file adds the missing rows that fit. A file that is not read again keeps its
+partial list. A
 marked patch already completes from empty, so the receiver replaces the
 session's cache state rather than merging onto a predecessor this collector
 never acknowledged. The marker is transport-only (outside the body witness and semantic revision),
