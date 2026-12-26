@@ -73,19 +73,11 @@ the addition fits. A refused cache member sends no count at all.
 A Claude session's files need not be in one scan page. A family file outside
 the page is known by its request census record. An unverified record must be
 complete and match its own index entry, otherwise the family sends no cache
-patch; a path twin or a sealed prefix withholds it too.
-
-A row whose request several files of a family hold is listed by one of them.
-The root's file is preferred. Between two subagent files on one page, the file
-created first lists it. The other file works out its rows with
-the request in place, so its next own request keeps its comparison, and then
-drops the row; its coverage is unchanged. A root outside the page counts as a
-holder by a record the money fold accepts as proof of that scan. When only
-another subagent file outside the page holds the request, or the root's record
-is not such a proof, the record does not say which file was first: the file on
-the page drops the row and sends the others with `coverage: "partial"` and a
-null omitted count. `complete` describes this list of the session's own
-requests; it does not say that another file's upload has arrived.
+patch; a path twin or a sealed prefix withholds it too. A request that the
+money fold has set aside as a copy is left out before detection, so a row is
+listed where its request is billed. A subagent file that repeats the root's
+last response therefore does not list it, also when the root is outside the
+page.
 
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first

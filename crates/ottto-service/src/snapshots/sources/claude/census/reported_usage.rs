@@ -2,7 +2,6 @@
 //! evidence pass, the reported-usage entry points over the index and the
 //! local API rows, and the family-root helpers they key by.
 
-use crate::snapshots::usage::cache_observations::Operation;
 use crate::snapshots::usage::cache_pause_counts::{CachePauseCounts, PauseRow};
 use crate::snapshots::usage::context_size_counts::{bust, ContextSizeCounts};
 use crate::snapshots::*;
@@ -203,9 +202,8 @@ fn apply_claude_reported_usage_with_index_and_rows(
     let mut context_file_birth = ClaudeContextFileBirthCounts::default();
     #[cfg(test)]
     let mut posture_admissions = BTreeMap::new();
-    let cache_ownerships = sources::claude::context_file_birth::cache_ownerships(snapshots);
-    let outside = sources::claude::context_file_birth::OutsideFamilyRequests::new(snapshots, index);
-    for (item, cache_ownership) in snapshots.iter_mut().zip(cache_ownerships) {
+    let cache_births = sources::claude::context_file_birth::cache_content_births(snapshots);
+    for (item, cache_birth) in snapshots.iter_mut().zip(cache_births) {
         let root_session_id = claude_snapshot_family_root(item);
         if posture_uncertified_roots.contains(&root_session_id) {
             clear_claude_context_posture(item);
@@ -230,51 +228,28 @@ fn apply_claude_reported_usage_with_index_and_rows(
         }
         // Cache rows ship only for an owned file (an Admitted file birth),
         // and only its own requests: those not more than the copy slack
-        // before its content birth. No content birth (no timed own response)
-        // ships nothing. The pause and size counts read the same requests; the
-        // money fold has already set copies aside, also those of a file outside
-        // this batch, so they need only the Admitted verdict.
-        let ownership = cache_ownership
+        // before its content birth, less those the money fold has set aside
+        // as copies, also of a file outside this batch. A row is so listed
+        // where its request is billed. No content birth (no timed own
+        // response) ships nothing. The pause and size counts read the same
+        // requests.
+        let owned_birth = cache_birth
             .filter(|_| item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted));
-        (item.cache_pause_counts, item.context_size_counts) = ownership
-            .as_ref()
-            .and_then(|ownership| claude_request_counts(item, ownership.birth))
+        (item.cache_pause_counts, item.context_size_counts) = owned_birth
+            .and_then(|birth| claude_request_counts(item, birth))
             .map(|(pauses, sizes)| (Some(pauses), sizes))
             .unwrap_or_default();
-        // A row whose request another family file holds too would be listed
-        // under both. The root is preferred, then the subagent file on the page
-        // that was created first. A record outside the page does not say which of two
-        // subagent files was first: this one drops the row and says partial.
-        // The rows are worked out first, so the item's next request keeps its
-        // comparison.
-        item.cache_observations = ownership.map(|ownership| {
-            let mut undecided = false;
-            let mut wire = cache_wire(
+        item.cache_observations = owned_birth.map(|birth| {
+            cache_wire(
                 &item.source_session_id,
                 item.cache_requests.iter().filter(|request| {
                     sources::claude::context_file_birth::cache_owns(
-                        ownership.birth,
+                        birth,
                         &request.slot.occurred_at,
-                    )
+                    ) && !money_set_aside(item, &request.slot.request_ref)
                 }),
                 item.cache_requests_complete,
-            );
-            wire.operations.retain(|operation| {
-                let Operation::Upsert { observation } = operation else {
-                    return true;
-                };
-                let request = observation.affected_request_ref.as_str();
-                if ownership.held_earlier.contains(request) {
-                    return false;
-                }
-                let holder = outside.holder(item, request);
-                undecided |= holder == Some(false);
-                holder.is_none()
-            });
-            if undecided {
-                wire.coverage = "partial".into();
-            }
-            wire
+            )
         });
         // Context posture participates in semantic identity. Recompute after
         // the ownership fold.
@@ -295,6 +270,14 @@ fn apply_claude_reported_usage_with_index_and_rows(
         }
     }
     disposition
+}
+
+/// The money fold set this request aside as a copy: another file bills it.
+fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
+    item.claude_money
+        .as_deref()
+        .zip(item.claude_usage_occurrences.get(request))
+        .is_some_and(|(fold, occurrence)| fold.is_skipped(occurrence.sequence))
 }
 
 /// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the

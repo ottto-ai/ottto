@@ -16,8 +16,6 @@
 //! Everything here is local. Nothing is uploaded except the existing scalar
 //! fields and the content-free local counters; the content-free scalars are
 //! persisted only in the local durable-tail store.
-use crate::snapshots::claude_request_census::claude_request_hash;
-use crate::snapshots::sources::claude::census::reported_usage::claude_snapshot_family_root;
 use crate::snapshots::*;
 use std::hash::{Hash, Hasher};
 
@@ -479,40 +477,24 @@ pub(in crate::snapshots) fn apply_own_context_scalars(
         .saturating_add(id_less.after);
 }
 
-/// Cache rows only: where an item's own requests begin, and which of them an
-/// earlier file of its family on the page holds too.
-pub(in crate::snapshots) struct CacheOwnership {
-    pub(in crate::snapshots) birth: i128,
-    pub(in crate::snapshots) held_earlier: BTreeSet<String>,
-}
-
-/// The place of a file in its family, for every rule that gives a shared
-/// request to one file: the root, then the file created first. A fork can
-/// repeat its source from the first response on, so response times alone do
-/// not order the two. They decide only between unknown or equal creation
-/// times, and the session id after them.
-fn family_file_order(item: &SnapshotItem) -> (bool, bool, Option<i128>, Option<i128>, &str) {
-    let created = item.claude_file_birth.physical_birth_nanos();
-    (
-        claude_snapshot_family_root_ref(item) != item.source_session_id,
-        created.is_none(),
-        created,
-        crate::snapshots::claude_request_money::e2::first_own_turn_at(item, 0, &[]),
-        item.source_session_id.as_str(),
-    )
-}
-
-/// Each item's content birth, the provider time of its first own response
-/// (`e2::first_own_turn_at`). That response is at or after the first one this
-/// rule counts as own, and no earlier file of the same family on the page
-/// (`family_file_order`) holds its request id: a subagent copy's prefix stays
-/// with the file it was copied from. `None` when no own response has a
-/// readable time.
-pub(in crate::snapshots) fn cache_ownerships(
-    items: &[SnapshotItem],
-) -> Vec<Option<CacheOwnership>> {
+/// Cache rows only: each item's content birth, the provider time of its
+/// first own response (`e2::first_own_turn_at`). That response is at or after
+/// the first one this rule counts as own, and no earlier file of the same
+/// family on the page holds its request id: a subagent copy's prefix stays
+/// with the file it was copied from. Earlier means an earlier first
+/// response, then the lower session id: content only, so cold, Tail and
+/// restored reads agree. `None` when no own response has a readable time.
+pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<Option<i128>> {
     use crate::snapshots::claude_request_money::e2::{earlier_holders, first_own_turn_at};
-    let order = items.iter().map(family_file_order).collect::<Vec<_>>();
+    let order = items
+        .iter()
+        .map(|item| {
+            (
+                first_own_turn_at(item, 0, &[]),
+                item.source_session_id.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut families = BTreeMap::<&str, Vec<usize>>::new();
     for (at, item) in items.iter().enumerate() {
         families
@@ -530,74 +512,9 @@ pub(in crate::snapshots) fn cache_ownerships(
                 &order[at],
                 |other| Some(order[other]),
             );
-            let birth =
-                first_own_turn_at(item, item.claude_file_birth.first_own_sequence?, &earlier)?;
-            let held_earlier = item
-                .cache_requests
-                .iter()
-                .filter(|request| cache_owns(birth, &request.slot.occurred_at))
-                .map(|request| &request.slot.request_ref)
-                .filter(|id| earlier.iter().any(|ids| ids.contains(*id)))
-                .cloned()
-                .collect();
-            Some(CacheOwnership {
-                birth,
-                held_earlier,
-            })
+            first_own_turn_at(item, item.claude_file_birth.first_own_sequence?, &earlier)
         })
         .collect()
-}
-
-/// The requests that family files outside the page hold, by family root, for
-/// the families with a subagent file on it; true when the root's file does
-/// and its record proves that scan, the money fold's own condition.
-pub(in crate::snapshots) struct OutsideFamilyRequests(
-    BTreeMap<String, std::collections::HashMap<u64, bool>>,
-);
-
-impl OutsideFamilyRequests {
-    pub(in crate::snapshots) fn new(items: &[SnapshotItem], index: &ScanIndex) -> Self {
-        let mut families = items
-            .iter()
-            .filter(|item| claude_snapshot_family_root_ref(item) != item.source_session_id)
-            .map(|item| (claude_snapshot_family_root(item), Default::default()))
-            .collect::<BTreeMap<_, _>>();
-        if families.is_empty() {
-            return Self(families);
-        }
-        let here = items
-            .iter()
-            .map(|item| item.source_session_id.as_str())
-            .collect::<BTreeSet<_>>();
-        for (key, record) in index.claude_request_census.records() {
-            let Some((root, member)) = claude_index_path_family_member(Path::new(key)) else {
-                continue;
-            };
-            if !here.contains(member.as_str()) {
-                if let Some(requests) = families.get_mut(&root) {
-                    let root_holds = member == root && record.proves_scan();
-                    for hash in record.request_hashes() {
-                        *requests.entry(*hash).or_default() |= root_holds;
-                    }
-                }
-            }
-        }
-        Self(families)
-    }
-
-    /// Whether another file of the family, outside the page, holds a request
-    /// of the subagent file `item`: `Some(true)` when the root does, which
-    /// is preferred, `Some(false)` when only another subagent file or an
-    /// older root record does. A record does not say which of two subagent
-    /// files was first.
-    pub(in crate::snapshots) fn holder(&self, item: &SnapshotItem, request: &str) -> Option<bool> {
-        let root = claude_snapshot_family_root_ref(item);
-        if root == item.source_session_id {
-            return None;
-        }
-        let requests = self.0.get(root).filter(|requests| !requests.is_empty())?;
-        requests.get(&claude_request_hash(request)).copied()
-    }
 }
 
 /// A cache request is the file's own unless its provider time is more than

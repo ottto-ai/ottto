@@ -263,18 +263,16 @@ fn copy_family_emits_each_request_once() {
 }
 
 /// [money] Subagent B copies subagent A's turns. B's content birth is its
-/// first response A does not hold, so A's turns stay with A, also a copied
-/// turn within the 60 s slack before B's first own one. B's own turn after it
-/// keeps its comparison. A file A holds entirely ships nothing.
+/// first response A does not hold, so A's turns stay with A; a copied turn
+/// within the 60 s slack before B's first own one ships in both (the
+/// disclosed residual, pinned here). A file A holds entirely ships nothing.
 #[test]
-fn subagent_copy_emits_each_request_once() {
+fn subagent_copy_emits_each_request_once_outside_the_slack() {
     let dir = temp_dir("claude-cache-gate-subagent-copy");
     let now = OffsetDateTime::now_utc();
-    // The copy's id sorts before its source's, and its first response is the
-    // source's own: only the creation times tell them apart.
     let agents = [
-        "b000000000000000b",
         "a000000000000000a",
+        "b000000000000000b",
         "c000000000000000c",
     ];
     let path = |agent: &str| {
@@ -288,11 +286,9 @@ fn subagent_copy_emits_each_request_once() {
         ("req_a3", -598, 90_000),
         // Within 60 s of B's first own turn.
         ("req_a4", -50, 0),
-        ("req_a5", -40, 90_000),
     ];
     let own = [
-        // A loss only next to the copied request before it.
-        ("req_b1", -30, 30_000),
+        ("req_b1", -30, 90_000),
         ("req_b2", -29, 0),
         ("req_b3", -28, 90_000),
     ];
@@ -311,14 +307,7 @@ fn subagent_copy_emits_each_request_once() {
     write(&path(agents[2]), &lines(agents[2], &original[..3]));
     let mut items = agents
         .into_iter()
-        .zip([-700, -35, -20])
-        .map(|(agent, created)| {
-            let mut item = parse(&path(agent), now);
-            let created = now + time::Duration::seconds(created);
-            item.claude_file_birth
-                .set_birth_for_test(created.unix_timestamp_nanos());
-            item
-        })
+        .map(|agent| parse(&path(agent), now))
         .collect::<Vec<_>>();
     let paths = agents.map(path);
     let mut index = indexed(&paths.each_ref().map(PathBuf::as_path));
@@ -330,9 +319,7 @@ fn subagent_copy_emits_each_request_once() {
         );
     }
     assert_eq!(affected(&items[0]), ["req_a2", "req_a4"]);
-    assert_eq!(affected(&items[1]), ["req_b1", "req_b2"]);
-    let list = items[1].cache_observations.as_ref().unwrap();
-    assert_eq!(list.coverage, "complete");
+    assert_eq!(affected(&items[1]), ["req_a4", "req_b2"]);
     assert!(!named(&items[1]).contains("req_a2"));
     assert!(items[2].cache_observations.is_none());
     let _ = fs::remove_dir_all(dir);
