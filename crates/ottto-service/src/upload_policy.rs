@@ -20,6 +20,7 @@ use crate::composition_kinds::names::without_ids;
 use crate::context_footprint::{
     sha256_hex, ContextFootprintIngestRequest, ContextFootprintItemInput,
 };
+use crate::key_shapes::holds_key;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshots::{
@@ -371,6 +372,7 @@ pub(crate) fn apply_upload_policy_with_capabilities(
             entrypoint_inherited_supported,
         );
         fingerprint_needs_refresh |= leave_out_key_shapes(item);
+        fingerprint_needs_refresh |= hide_tools(item, |name| !policy.names() || holds_key(name));
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -502,10 +504,10 @@ fn apply_released_rules(
     changed
 }
 
-/// Leaves out a title or a label that holds the shape of a key. The fact and
-/// its id stay, so the session keeps its group.
+/// Leaves out a title, a label or a skill that holds the shape of a key. The
+/// fact and its id stay, so the session keeps its group.
 fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
-    let holds = |text: &Option<String>| text.as_deref().is_some_and(crate::key_shapes::holds_key);
+    let holds = |text: &Option<String>| text.as_deref().is_some_and(holds_key);
     let mut changed = false;
     if holds(&item.session_display_name) {
         item.session_display_name = None;
@@ -519,18 +521,43 @@ fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
             changed = true;
         }
     }
+    if let Some(summary) = item.activity_summary.as_mut() {
+        let listed = summary.skills.len();
+        summary.skills.retain(|name| !holds_key(name));
+        if summary.skills.len() != listed {
+            // Only v2 says that the list names every skill.
+            if let Some(version) = summary.capability_collection_version.as_mut() {
+                *version = "agent_capability_usage:v1".to_string();
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Gives each tool that `hides` picks the shared name of a hidden one and adds
+/// up the calls. The other tools keep their names.
+fn hide_tools(item: &mut SnapshotItem, hides: impl Fn(&str) -> bool) -> bool {
+    let hide = |rows: &mut Vec<SnapshotActivityCount>, shared: fn(&str) -> &'static str| {
+        rows.iter().any(|row| hides(&row.name))
+            && merge_tool_rows(rows, |name| {
+                let name = if hides(name) { shared(name) } else { name };
+                name.to_string()
+            })
+    };
+    let mut changed = false;
+    if let Some(summary) = item.activity_summary.as_mut() {
+        changed |= hide(&mut summary.mcp_tool_counts, |_| HIDDEN_MCP_NAME);
+        changed |= hide(&mut summary.tool_counts, withheld_tool);
+    }
+    if let Some(rows) = item.tool_usage.as_mut() {
+        changed |= hide(rows, withheld_tool);
+    }
     changed
 }
 
 fn hide_names(item: &mut SnapshotItem) -> bool {
     let mut changed = false;
-    if let Some(summary) = item.activity_summary.as_mut() {
-        changed |= merge_tool_rows(&mut summary.mcp_tool_counts, |_| HIDDEN_MCP_NAME);
-        changed |= merge_tool_rows(&mut summary.tool_counts, withheld_tool);
-    }
-    if let Some(rows) = item.tool_usage.as_mut() {
-        changed |= merge_tool_rows(rows, withheld_tool);
-    }
     // One opaque id per skill. Prompt and template group ids are a grouping class,
     // not a name list, so they stay.
     let facts = item.attribution_facts.len();

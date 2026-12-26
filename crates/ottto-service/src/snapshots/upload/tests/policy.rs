@@ -393,6 +393,79 @@ fn a_title_or_label_with_a_key_shape_is_left_out_and_the_rest_is_unchanged() {
     }
 }
 
+/// [money] A tool whose name holds the shape of a key goes up under the shared
+/// hidden name of its kind, its calls added to what is there. Such a skill is
+/// left out, and the list then no longer says that it is whole. Under every
+/// policy the body equals the one of a session that had those names already.
+#[test]
+fn a_tool_or_skill_with_a_key_shape_is_hidden_and_no_call_is_lost() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let total = |rows: &[SnapshotActivityCount]| rows.iter().map(|row| row.count).sum::<u64>();
+    for policy in every_policy() {
+        for (version, after) in [
+            (None, None),
+            (
+                Some("agent_capability_usage:v2"),
+                Some("agent_capability_usage:v1"),
+            ),
+        ] {
+            let mut item = seeded();
+            let summary = item.activity_summary.as_mut().unwrap();
+            summary.capability_collection_version = version.map(str::to_string);
+            summary.tool_counts = vec![
+                count(&format!("{shaped}_one"), 7),
+                count("Read", 5),
+                count("other", 3),
+                count(&format!("run.{shaped}"), 1),
+            ];
+            summary.mcp_tool_counts = vec![
+                count(&format!("{shaped}.list"), 4),
+                count("server.list", 3),
+                count(&format!("server.{shaped}"), 2),
+            ];
+            summary.skills = vec!["review".to_string(), shaped.clone()];
+            item.tool_usage = Some(vec![
+                usage(&format!("mcp__{shaped}__list"), 9),
+                usage(&format!("{shaped}_one"), 7),
+                usage("Read", 5),
+                usage(&format!("mcp__server__{shaped}"), 4),
+                usage("other", 3),
+                usage("mcp__server__list", 2),
+                usage(&format!("run.{shaped}"), 1),
+            ]);
+
+            let mut hidden = item.clone();
+            let summary = hidden.activity_summary.as_mut().unwrap();
+            // Without skill labels the whole list is left out, whatever it holds.
+            if policy.private_labels() {
+                summary.capability_collection_version = after.map(str::to_string);
+            }
+            summary.tool_counts = vec![count("other", 11), count("Read", 5)];
+            summary.mcp_tool_counts = vec![count(HIDDEN_MCP_NAME, 6), count("server.list", 3)];
+            summary.skills = vec!["review".to_string()];
+            hidden.tool_usage = Some(vec![
+                usage(HIDDEN_MCP_NAME, 13),
+                usage("other", 11),
+                usage("Read", 5),
+                usage("mcp__server__list", 2),
+            ]);
+
+            let calls = total(item.tool_usage.as_ref().unwrap());
+            let sent = |mut item: SnapshotItem| {
+                item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+                let items = std::slice::from_mut(&mut item);
+                apply_upload_policy(SnapshotSource::ClaudeCode, items, policy);
+                item
+            };
+            let (item, hidden) = (sent(item), sent(hidden));
+            assert!(!wire(&item, policy).contains(&shaped), "{policy:?}");
+            assert_eq!(wire(&item, policy), wire(&hidden, policy), "{policy:?}");
+            assert_eq!(total(item.tool_usage.as_ref().unwrap()), calls);
+        }
+    }
+}
+
 #[test]
 fn names_on_body_is_byte_identical_to_the_released_filter() {
     for policy in every_policy().filter(|policy| policy.names()) {
