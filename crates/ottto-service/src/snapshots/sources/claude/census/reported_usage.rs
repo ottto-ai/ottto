@@ -121,11 +121,12 @@ fn apply_claude_reported_usage_with_index_and_rows(
         .map(|entry| entry.source_file_fingerprint.as_str())
         .filter(|revision| !revision.is_empty())
         .collect::<BTreeSet<_>>();
-    // `own_entry` gates context posture only (display): a record also binds
-    // to its own index entry at the record's revision, including an ordinary
-    // unverified Tail read, so an idle member outside this batch keeps its
-    // family's posture. The record must still be complete and current, and
-    // its fingerprint must match. Cache rows keep the in-batch rule.
+    // `own_entry` gates context posture and, through its verdict, the pause and
+    // size counts: a record also binds to its own index entry at the record's
+    // revision, including an ordinary unverified Tail read, so an idle member
+    // outside this batch keeps its family's posture and counts. The record must
+    // still be complete and current, and its fingerprint must match. Cache rows
+    // keep the in-batch rule.
     let census_roots = |own_entry: bool| {
         index
             .claude_request_census
@@ -233,16 +234,17 @@ fn apply_claude_reported_usage_with_index_and_rows(
         // Cache rows ship only for an owned file (an Admitted file birth),
         // and only its own requests: those not more than the copy slack
         // before its content birth. No content birth (no timed own response)
-        // ships nothing. The pause counts use the same gate and requests.
-        let owned_birth = cache_birth.filter(|_| {
-            item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted)
-                && !uncertified_roots.contains(&root_session_id)
-        });
+        // ships nothing. The pause and size counts read the same requests; the
+        // money fold has already set copies aside, also those of a file outside
+        // this batch, so they need only the Admitted verdict.
+        let owned_birth = cache_birth
+            .filter(|_| item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted));
         (item.cache_pause_counts, item.context_size_counts) = owned_birth
             .and_then(|birth| claude_request_counts(item, birth))
             .map(|(pauses, sizes)| (Some(pauses), sizes))
             .unwrap_or_default();
-        item.cache_observations = owned_birth.map(|birth| {
+        let cache_birth = owned_birth.filter(|_| !uncertified_roots.contains(&root_session_id));
+        item.cache_observations = cache_birth.map(|birth| {
             cache_wire(
                 &item.source_session_id,
                 item.cache_requests.iter().filter(|request| {
