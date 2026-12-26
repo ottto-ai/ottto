@@ -1063,7 +1063,16 @@ fn a_saved_state_with_256_compaction_sizes_keeps_its_newest_64() {
 
     let (_, report, scalars) = reduction.finish_view();
     let view = PreFinalization::new(&restored, report, scalars);
-    let again = loaded(&stage_full::<Codex>(&view, &certificate, &identity()));
+    let staged = stage_full::<Codex>(&view, &certificate, &identity());
+    let (_, (), (_, counted), _) = super::super::decode_envelope::<Codex, _, _>(
+        staged.revision,
+        &staged.head,
+        |_| Ok(()),
+        |d| Ok((Trailer::take(d)?, CountedTrailer::take(d)?)),
+    )
+    .expect("the staged head decodes");
+    assert_eq!(counted.request_indices.len(), MAX_COMPACTION_TIMESTAMPS);
+    let again = loaded(&staged);
     assert_eq!(indices(&again), indices(&restored));
     assert_eq!(item(again).compaction_events, next.compaction_events);
 }
