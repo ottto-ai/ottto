@@ -149,14 +149,16 @@ pub(super) fn cycle_with_transport(
             .active_quarantine_retries
             .insert(item.snapshot_fingerprint.clone());
     }
-    let page = selected_page(progress, items, now, class, enforce, server, false);
+    let page = selected_page(progress, items, now, class, enforce, server, false, None);
     progress.active_quarantine_retries.clear();
     page
 }
 
 /// `cycle_with_transport` under only the retry leases already in `progress`,
-/// as the real quarantine retry selection left them.
-fn selected_page(
+/// as the real quarantine retry selection left them. `source` sets the
+/// requests' source where the fixture's own is not the one under test.
+#[expect(clippy::too_many_arguments, reason = "test helper, 8 case inputs")]
+pub(super) fn selected_page(
     progress: &mut SnapshotUploadProgress,
     items: &[SnapshotItem],
     now: u64,
@@ -167,6 +169,7 @@ fn selected_page(
         &Value,
     ) -> Result<SnapshotBatchResponse>,
     replacement: bool,
+    source: Option<SnapshotSource>,
 ) -> (Result<ResumableUploadResult>, Vec<Value>) {
     let root = crate::test_scratch::ScratchDir::canonical("head-conflict-cycle");
     let native_index = progress
@@ -210,7 +213,10 @@ fn selected_page(
         |_| None,
         &mut InplaceRetryBudget::default(),
         |batch| {
-            let request = request(batch.to_vec());
+            let mut request = request(batch.to_vec());
+            if let Some(source) = source {
+                request.source = source.api_slug().into();
+            }
             let cas = enforce(request.snapshots.as_slice());
             let wire = if cas {
                 serde_json::to_value(request.wire_with_head_cas())?
@@ -641,6 +647,7 @@ fn a_named_witness_refusal_sets_aside_only_its_body_and_resends_the_owed_answer(
                 Ok(ack)
             },
             false,
+            None,
         );
         progress.active_quarantine_retries.clear();
         let carried = |wire: &Value| {
@@ -1413,6 +1420,7 @@ fn replacing_cycle(
         |_| true,
         |request, _| server(request.snapshots[0]),
         true,
+        None,
     );
     progress.active_quarantine_retries.clear();
     (result, wires.pop().unwrap_or(Value::Null))
@@ -1898,6 +1906,7 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
         |_| true,
         |_, _| panic!("a settled body is not posted again"),
         false,
+        None,
     );
     assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
     assert!(wires.is_empty(), "zero bytes");
