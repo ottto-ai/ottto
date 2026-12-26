@@ -1202,7 +1202,7 @@ fn switch_keeps_b_debt() {
 }
 
 #[test]
-fn logout_erases_only_its_destination_through_last_commit() {
+fn a_recorded_discard_covers_only_its_destination_through_last_commit() {
     let (mut index, mut s) = counted();
     let mut b = s.counts[0].clone();
     b.destination = "b".into();
@@ -1417,14 +1417,26 @@ pub(super) fn body_prepared(run: &Run) {
 
 // Apply the durable logout transition without touching any real account.
 pub(in crate::context_composition::v2) fn logout(dir: &Path) {
-    let _guard =
-        credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
+    drop(credential_change(dir, false, ADMISSION_LIMIT).unwrap());
+}
+
+// The mark that a logout in an earlier version left. It still counts.
+pub(in crate::context_composition::v2) fn discarding_logout(dir: &Path) {
+    for source in [Source::Claude, Source::Codex] {
+        let path = install_path(dir, source.label());
+        if let Ok(Some(mut saved)) = read_json::<InstallRecord>(&path) {
+            let epoch = saved.gate.epoch;
+            saved.gate.erased_through.insert("a".into(), epoch);
+            write_json(&path, &saved).unwrap();
+        }
+    }
+    logout(dir);
 }
 
 // Both durable steps of an account change, without touching any real account.
 pub(in crate::context_composition::v2) fn change_account(dir: &Path) {
     for resumed_only in [false, true] {
-        drop(credential_change(dir, false, resumed_only, || Ok(None), ADMISSION_LIMIT).unwrap());
+        drop(credential_change(dir, resumed_only, ADMISSION_LIMIT).unwrap());
     }
 }
 
@@ -1694,7 +1706,7 @@ fn logout_after_commit_sends_nothing_for_a() {
 }
 
 #[test]
-fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
+fn logout_counts_an_admission_timeout_and_ends_the_pass() {
     let mut e = Example::new(|_| {});
     // A separate open file description simulates another process.
     let path = admission_path(&e.dir).unwrap();
@@ -1704,7 +1716,7 @@ fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let before = ADMISSION_FAILED.load(Ordering::Relaxed);
     let limit = Duration::from_millis(50);
     let start = Instant::now();
-    drop(credential_change(&e.dir, true, false, || Ok(Some("a".into())), limit).unwrap());
+    drop(credential_change(&e.dir, false, limit).unwrap());
     assert!(start.elapsed() >= limit);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
@@ -1712,7 +1724,6 @@ fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let saved = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
         .unwrap()
         .unwrap();
-    assert_eq!(saved.gate.erased_through["a"], 1);
     assert_eq!(saved.gate.epoch, 2);
     assert_eq!(e.run(false).windows["fenced"], 1);
     assert!(e.relay.bodies.is_empty());
@@ -1733,14 +1744,11 @@ fn logout_drains_both_the_replacement_and_the_displaced_lock() {
             replacement.lock_shared().unwrap();
         }
         let limit = Duration::from_millis(50);
-        // Exercise logout on the replacement and both switch fences on the old file.
-        for (erase, resumed_only) in [(hold_replacement, false), (false, true)] {
+        // Both fences of a switch; a logout is the first one.
+        for resumed_only in [false, true] {
             let before = ADMISSION_FAILED.load(Ordering::Relaxed);
             let start = Instant::now();
-            drop(
-                credential_change(&e.dir, erase, resumed_only, || Ok(Some("a".into())), limit)
-                    .unwrap(),
-            );
+            drop(credential_change(&e.dir, resumed_only, limit).unwrap());
             assert!(start.elapsed() >= limit);
             assert!(start.elapsed() < Duration::from_secs(5));
             assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
@@ -1839,7 +1847,6 @@ fn paused_logout(attempt: u32) {
                     .unwrap()
                     .unwrap();
                 if saved.gate.epoch == 2 {
-                    assert_eq!(saved.gate.erased_through["a"], 1);
                     break;
                 }
                 assert!(Instant::now() < until);
@@ -2125,7 +2132,7 @@ fn detail_lists_resume_when_sending_off() {
         assert!(example.pass(true));
         assert!(!example.pass(true));
         if erase {
-            logout(&example.dir);
+            discarding_logout(&example.dir);
         } else {
             example.relay.live = Some(Hint::default());
         }
@@ -2273,6 +2280,7 @@ mod registration;
 mod shards;
 mod token_types;
 mod vectors;
+mod waiting_day;
 mod write_bytes;
 
 fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
@@ -2290,12 +2298,12 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
 }
 
 #[test]
-fn logout_covers_unreadable_manifest_and_reset_preserves_gate() {
+fn a_recorded_discard_covers_unreadable_manifest_and_reset_preserves_gate() {
     let mut e = Example::new(|_| {});
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"{").unwrap();
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     std::fs::write(&path, bytes).unwrap();
     install(&e.dir, SOURCE, 1234, true).unwrap();
     let record = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
@@ -2351,9 +2359,9 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
 }
 
 #[test]
-fn logout_preserves_second_destination_debt() {
+fn a_recorded_discard_preserves_second_destination_debt() {
     let mut e = Example::new(|r| r.destination = "b".into());
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     e.pass(true);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
@@ -2856,7 +2864,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .insert("call".into(), "Skill/demo".into());
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     let run = Run {
         roster: None,
         clock: &Default::default(),
@@ -2931,7 +2939,7 @@ fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
     let path = install_path(&e.dir, SOURCE.label());
     let before = CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed);
     let mut attempts = 0;
-    update_install(&path, true, false, Some("a"), |_, _| {
+    update_install(&path, false, |_, _| {
         attempts += 1;
         Err(std::io::Error::other("storage unavailable"))
     });

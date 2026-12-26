@@ -728,6 +728,37 @@ fn census_status_legacy_transport_reservation_round_trips() {
     assert_eq!(serde_json::to_string(&cause).unwrap(), wire);
 }
 
+/// The status line names the block cause in the words the report sends, and
+/// nothing when the report carries none.
+#[test]
+fn collector_status_line_names_the_block_cause() {
+    let line = |code: Option<&str>, cause| {
+        super::status::collector_status_line(SnapshotSource::Codex, &(true, code.map(Into::into), cause))
+    };
+    assert_eq!(
+        line(None, None),
+        "ottto-service: collector status source=codex enabled=true code=none"
+    );
+    for (cause, word) in [
+        (CensusBlockCause::UnreadableEvents, "unreadable_events"),
+        (CensusBlockCause::DisappearedFiles, "disappeared_files"),
+        (CensusBlockCause::StateLoader, "state_loader"),
+        (
+            CensusBlockCause::OwnershipIncomplete,
+            "ownership_incomplete",
+        ),
+        (CensusBlockCause::Other, "other"),
+    ] {
+        assert_eq!(
+            line(Some("census_blocked"), Some(cause)),
+            format!(
+                "ottto-service: collector status source=codex enabled=true \
+                 code=census_blocked cause={word}"
+            )
+        );
+    }
+}
+
 mod census_ownership_tests {
     use super::*;
 
