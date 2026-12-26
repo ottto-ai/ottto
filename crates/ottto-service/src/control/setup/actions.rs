@@ -761,10 +761,6 @@ pub(in crate::control) fn setup_action_execution_error_detail(
             "manual_fence_review_required",
             "Setup needs manual config review before it can continue.".to_string(),
         ),
-        LocalApiError::CloudSessionCleanupRequired => (
-            "cloud_session_cleanup_required",
-            error.to_string(),
-        ),
         LocalApiError::IdentityMutationInProgress => (
             "identity_mutation_in_progress",
             error.to_string(),

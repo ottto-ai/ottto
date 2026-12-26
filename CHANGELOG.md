@@ -23,11 +23,11 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 - Usage uploads now switch from compressed to uncompressed only when the server
   says it cannot read the compressed data. A general bad-request answer no longer
   does this: the usage stays pending and a later pass sends it again.
-- Pausing Codex now stops daily comparisons, cloud task listing and their uploads
+- Pausing Codex now stops daily comparisons and their uploads
   for all Codex logins on this Mac. Data, permissions and exclusions stay.
   Requests already sent and commands already running can finish. After Resume,
-  Codex can supply tasks and daily totals from the pause (up to 120 days for
-  totals). Earlier versions can still collect both while paused.
+  Codex can supply daily totals from the pause (up to 120 days).
+  Earlier versions can still collect them while paused.
 - Pausing an app now also stops its context, footprint, MCP inventory and status uploads that are already running, before their next request. After Resume, the next pass sends what is due then.
 - Session-day counts identify listed browser and computer-use providers even with readable labels off.
 - Codex now splits shared context growth by token count where available. Measured totals stay the same.

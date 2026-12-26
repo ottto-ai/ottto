@@ -106,10 +106,6 @@ pub enum LocalApiError {
     #[error("this Mac is attached to a different setup run; open the Ottto app from Ottto")]
     SetupRunConnectionMismatch,
     #[error(
-        "Codex cloud task listing did not stop in time to change this Mac's Ottto account or device; wait a minute, then retry"
-    )]
-    CloudSessionCleanupRequired,
-    #[error(
         "another Ottto account or device update is in progress; wait for it to finish, then retry"
     )]
     IdentityMutationInProgress,

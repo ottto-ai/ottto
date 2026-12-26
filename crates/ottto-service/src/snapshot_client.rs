@@ -448,76 +448,6 @@ impl std::fmt::Display for BatchAuthorizationRejected {
 
 impl std::error::Error for BatchAuthorizationRejected {}
 
-/// The dedicated cloud-session ingest route rejected the relay principal.
-/// Kept typed so the transport can refresh once without inspecting response
-/// bodies or logging token-adjacent material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloudSessionAuthorizationRejected {
-    pub status: u16,
-}
-
-impl std::fmt::Display for CloudSessionAuthorizationRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "backend rejected cloud-session relay authorization: HTTP {}",
-            self.status
-        )
-    }
-}
-
-impl std::error::Error for CloudSessionAuthorizationRejected {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloudSessionContractRejected {
-    pub status: u16,
-}
-
-impl std::fmt::Display for CloudSessionContractRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "backend rejected cloud-session observation contract: HTTP {}",
-            self.status
-        )
-    }
-}
-
-impl std::error::Error for CloudSessionContractRejected {}
-
-/// The server refused a cloud-task request as a whole (HTTP 409: listing
-/// off, a policy mismatch, an unavailable predecessor). No body is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloudTaskRefused {
-    pub status: u16,
-}
-
-impl std::fmt::Display for CloudTaskRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "backend refused cloud tasks: HTTP {}", self.status)
-    }
-}
-
-impl std::error::Error for CloudTaskRefused {}
-
-/// The server does not offer this cloud-task route (an older server).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloudSessionRouteUnsupported {
-    pub status: u16,
-}
-
-impl std::fmt::Display for CloudSessionRouteUnsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "backend does not offer this cloud-session route: HTTP {}",
-            self.status
-        )
-    }
-}
-
-impl std::error::Error for CloudSessionRouteUnsupported {}
-
 /// The provider-daily-reference ingest route refused the principal or the
 /// build. Kept typed and distinct from a contract rejection because
 /// "this collector version is not admitted yet" is the expected steady state
@@ -922,15 +852,6 @@ pub struct ActivityHintResponse {
     /// which every backend accepts.
     #[serde(default)]
     pub census_residue_status_contract: Option<String>,
-    /// Codex only: the user's "List my Codex cloud tasks" setting as this
-    /// server resolves it. An older server omits it, which means off. This
-    /// and the next one are set only by `decode_activity_hint`, tolerantly:
-    /// a missing or malformed value is off and never fails the hint.
-    #[serde(skip_deserializing)]
-    pub codex_cloud_tasks_enabled: bool,
-    /// Codex only: the task-list contract the server accepts.
-    #[serde(skip_deserializing)]
-    pub codex_cloud_tasks_contract: Option<String>,
     #[serde(skip_serializing)]
     pub recommended_scan_after: String,
     /// Exact `mcp_tool_catalog.v1` while the server takes the MCP tool-name
@@ -1234,43 +1155,6 @@ pub(crate) fn relay_token_upload_response(
             Err(anyhow!("backend rejected {label}: HTTP {code}"))
         }
         Err(error) => Err(anyhow!("upload {label} failed: {error}")),
-    }
-}
-
-/// A failed cloud-session request: 401/403 is an authorization rejection;
-/// 404/405/410 means this server does not offer the route (410: not this
-/// contract any more); 409 a refusal; 400/415/422 a contract rejection; 408/429/503 a
-/// shed with its `Retry-After`; any other status or a transport failure
-/// carries upload diagnostics. No other response body is read.
-fn cloud_session_request_error(
-    error: ureq::Error,
-    operation: &'static str,
-    endpoint: &'static str,
-) -> anyhow::Error {
-    match error {
-        ureq::Error::Status(code @ (401 | 403), _response) => {
-            anyhow::Error::new(CloudSessionAuthorizationRejected { status: code })
-        }
-        ureq::Error::Status(code @ (404 | 405 | 410), _response) => {
-            anyhow::Error::new(CloudSessionRouteUnsupported { status: code })
-        }
-        ureq::Error::Status(409, _response) => anyhow::Error::new(CloudTaskRefused { status: 409 }),
-        ureq::Error::Status(code @ (400 | 415 | 422), _response) => {
-            anyhow::Error::new(CloudSessionContractRejected { status: code })
-        }
-        ureq::Error::Status(status @ (408 | 429 | 503), response) => {
-            anyhow::Error::new(UploadShed {
-                status,
-                retry_after: response_retry_after(&response),
-                code: None,
-            })
-        }
-        ureq::Error::Status(code, response) => anyhow::Error::new(UploadFailureDiagnostics::http(
-            operation, endpoint, code, &response,
-        )),
-        error => anyhow::Error::new(UploadFailureDiagnostics::transport(
-            operation, endpoint, &error,
-        )),
     }
 }
 
@@ -2053,109 +1937,6 @@ impl SnapshotApiClient {
             .set("Authorization", &format!("Bearer {relay_token}"))
     }
 
-    /// Upload one `cloud_session_changes.v3` request with the same
-    /// source-scoped relay principal as local snapshots. Only the parsed ACK,
-    /// or a refusal's typed code, is returned.
-    pub fn upload_cloud_session_changes_with_timeout(
-        &self,
-        relay_token: &str,
-        request: &Value,
-        timeout: Duration,
-        gzip_enabled: &AtomicBool,
-        source_on: impl FnOnce() -> bool,
-    ) -> Result<Value> {
-        let deadline = Instant::now() + timeout;
-        let body = serde_json::to_vec(request)?;
-        if body.len() > 512 * 1024 {
-            return Err(anyhow!(
-                "cloud-session changes exceed the decoded request budget"
-            ));
-        }
-        let compressed = gzip_enabled
-            .load(Ordering::Relaxed)
-            .then(|| gzip(&body))
-            .flatten();
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| anyhow!("cloud-session request deadline exhausted"))?;
-        let (agent, request_timeout) = cloud_session_deadline_agent(remaining)?;
-        let post = agent
-            .post(&self.api_url("/api/v1/cloud-session-observations/changes"))
-            .timeout(request_timeout)
-            .set("Accept", "application/json")
-            .set("Content-Type", "application/json")
-            .set("Authorization", &format!("Bearer {relay_token}"));
-        let mut outcome = match compressed.as_ref() {
-            Some(encoded) => relay_sent(
-                relay_token,
-                post.set("Content-Encoding", "gzip").send_bytes(encoded),
-            ),
-            None => relay_sent(relay_token, post.send_bytes(&body)),
-        };
-        // 415 explicitly refuses the encoding. A general semantic 400/422
-        // does not negotiate gzip. Never change local snapshot gzip state.
-        if compressed.is_some() && matches!(&outcome, Err(ureq::Error::Status(415, _))) {
-            gzip_enabled.store(false, Ordering::Relaxed);
-            anyhow::ensure!(source_on(), "source paused");
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| anyhow!("cloud-session request deadline exhausted"))?;
-            let (agent, request_timeout) = cloud_session_deadline_agent(remaining)?;
-            outcome = relay_sent(
-                relay_token,
-                agent
-                    .post(&self.api_url("/api/v1/cloud-session-observations/changes"))
-                    .timeout(request_timeout)
-                    .set("Accept", "application/json")
-                    .set("Content-Type", "application/json")
-                    .set("Authorization", &format!("Bearer {relay_token}"))
-                    .send_bytes(&body),
-            );
-        }
-        match outcome {
-            Ok(response) => require_cloud_session_success(
-                response,
-                "cloud-session changes upload",
-                "cloud_session_changes",
-            )?
-            .into_json()
-            .map_err(|error| anyhow!("parse cloud-session changes response failed: {error}")),
-            Err(error) => Err(cloud_session_request_error(
-                error,
-                "cloud-session changes upload",
-                "cloud_session_changes",
-            )),
-        }
-    }
-
-    /// Read the activity hint for the cloud-task collector within its slice
-    /// deadline. Errors map like the other cloud-task requests, so a 401/403
-    /// refreshes the relay token once.
-    pub(crate) fn get_activity_hint_with_timeout(
-        &self,
-        relay_token: &str,
-        timeout: Duration,
-    ) -> Result<ActivityHintResponse> {
-        let (agent, request_timeout) = cloud_session_deadline_agent(timeout)?;
-        match relay_sent(
-            relay_token,
-            self.activity_hint_request(&agent, relay_token)
-                .timeout(request_timeout)
-                .call(),
-        ) {
-            Ok(response) => bounded_response_json::<Value>(
-                require_cloud_session_success(response, "activity hint request", "activity_hint")?,
-                crate::snapshot_retry::TOKEN_RESPONSE_BYTES,
-            )
-            .and_then(decode_activity_hint),
-            Err(error) => Err(cloud_session_request_error(
-                error,
-                "activity hint request",
-                "activity_hint",
-            )),
-        }
-    }
-
     /// Rebind an existing enabled grant using the target relay credential.
     pub(crate) fn rebind_collector_grant(
         &self,
@@ -2673,17 +2454,36 @@ mod tests {
             sources: vec!["codex".to_string()],
         };
         for status in ["302 Found", "307 Temporary Redirect"] {
-            let secret = format!("synthetic-snapshot-device-secret-{}", &status[..3]);
-            let backend = RedirectingBackend::start(status);
-            assert!(SnapshotApiClient::new(backend.base_url.clone())
-                .issue_relay_token(&device, &secret, SnapshotSource::Codex)
-                .is_err());
-            let request = backend.finish();
-            assert!(
-                request.starts_with("POST /api/v1/telemetry/devices/device-synthetic/relay-token ")
-            );
-            assert!(request.contains(&format!("X-Ottto-Device-Secret: {secret}")));
-            assert_never_logged(&secret);
+            // The two entry points build different agents.
+            for timeout in [None, Some(Duration::from_secs(5))] {
+                let secret = format!(
+                    "synthetic-snapshot-device-secret-{}-{}",
+                    &status[..3],
+                    timeout.is_some()
+                );
+                let backend = RedirectingBackend::start(status);
+                let client = SnapshotApiClient::new(backend.base_url.clone());
+                let source = SnapshotSource::Codex;
+                let error = match timeout {
+                    None => client.issue_relay_token(&device, &secret, source),
+                    Some(timeout) => {
+                        client.issue_relay_token_with_timeout(&device, &secret, source, timeout)
+                    }
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<UploadFailureDiagnostics>()
+                        .expect("a refused status")
+                        .status_family(),
+                    "http_3xx"
+                );
+                let request = backend.finish();
+                assert!(request
+                    .starts_with("POST /api/v1/telemetry/devices/device-synthetic/relay-token "));
+                assert!(request.contains(&format!("X-Ottto-Device-Secret: {secret}")));
+                assert_never_logged(&secret);
+            }
         }
     }
 
@@ -2830,30 +2630,20 @@ mod tests {
         request
     }
 
+    /// A server may keep sending these two fields; no value of them changes
+    /// or fails the hint.
     #[test]
-    fn codex_cloud_task_fields_default_off_and_never_fail_the_hint() {
+    fn retired_hint_fields_are_ignored() {
         let decode = |extra: &str| {
-            decode_activity_hint(serde_json::from_str(&activity_hint_json(extra)).unwrap()).unwrap()
+            let hint = serde_json::from_str(&activity_hint_json(extra)).unwrap();
+            serde_json::to_value(decode_activity_hint(hint).unwrap()).unwrap()
         };
         for extra in [
-            "",
+            r#", "codex_cloud_tasks_enabled":true, "codex_cloud_tasks_contract":"cloud_session_changes.v3""#,
             r#", "codex_cloud_tasks_enabled":"yes", "codex_cloud_tasks_contract":{"v":3}"#,
         ] {
-            let hint = decode(extra);
-            assert!(!hint.codex_cloud_tasks_enabled);
-            assert_eq!(hint.codex_cloud_tasks_contract, None);
+            assert_eq!(decode(extra), decode(""));
         }
-        // A stray retired key field is ignored.
-        let hint = decode(
-            r#", "codex_cloud_tasks_enabled":true,
-               "codex_cloud_task_key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
-               "codex_cloud_tasks_contract":"cloud_session_changes.v3""#,
-        );
-        assert!(hint.codex_cloud_tasks_enabled);
-        assert_eq!(
-            hint.codex_cloud_tasks_contract.as_deref(),
-            Some("cloud_session_changes.v3")
-        );
     }
 
     #[test]
@@ -4652,7 +4442,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, account_start, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, account_start, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {
