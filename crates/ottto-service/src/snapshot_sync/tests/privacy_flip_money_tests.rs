@@ -96,9 +96,10 @@ pub(super) fn page_under(
 /// a first prompt (a keyed template and its label) and a skill (a keyed id, its
 /// label and the activity summary).
 fn write_root_material(c: &mut Corpus, prompt: &str) -> PathBuf {
-    write_root_titled(c, prompt, "Synthetic title")
+    write_root_titled(c, prompt, "Synthetic title", &[])
 }
-fn write_root_titled(c: &mut Corpus, prompt: &str, title: &str) -> PathBuf {
+/// Also calls each of `tools` once.
+fn write_root_titled(c: &mut Corpus, prompt: &str, title: &str, tools: &[String]) -> PathBuf {
     let repository = c.base.join("synthetic-repo");
     std::fs::create_dir_all(&repository).unwrap();
     let status = std::process::Command::new("git")
@@ -115,6 +116,12 @@ fn write_root_titled(c: &mut Corpus, prompt: &str, title: &str) -> PathBuf {
         {"type":"tool_use","id":"skill-2","name":"Read",
             "input":{"file_path":format!("/synthetic/skills/{SKILL}/SKILL.md")}}
     ]);
+    let calls = response["message"]["content"].as_array_mut().unwrap();
+    calls.extend(
+        tools
+            .iter()
+            .map(|name| json!({"type":"tool_use","id":name,"name":name,"input":{}})),
+    );
     let text = [
         json!({"type":"user","sessionId":ROOT,"timestamp":AT,"cwd":cwd,
             "message":{"role":"user","content":prompt}}),
@@ -437,13 +444,13 @@ fn flipped_policy_tail_places_money_like_a_full() {
     });
 }
 
-/// [money] A title with the shape of a key, on the corpus of the test above
-/// (two accounts placed, a side call, an evidence gap). The Full without the
-/// title equals in usage, cost and placement a Full with the rule off, and a
-/// Tail after a parse with the rule off equals the Full.
+/// [money] A title and tools with the shape of a key, on the corpus of the test
+/// above (two accounts placed, a side call, an evidence gap). The Full without
+/// them equals in usage, cost, placement and calls a Full with the rule off,
+/// and a Tail after a parse with the rule off equals the Full.
 #[cfg(unix)]
 #[test]
-fn a_title_with_a_key_shape_moves_no_usage_cost_or_placement() {
+fn a_text_with_a_key_shape_moves_no_usage_cost_placement_or_call() {
     if !crate::heap_layout_bound::layout_supported() {
         println!("KEY_SHAPE_MONEY UNEXECUTED: native retained layout unavailable");
         return;
@@ -452,6 +459,13 @@ fn a_title_with_a_key_shape_moves_no_usage_cost_or_placement() {
         let mode = start_of("", true);
         // Made here, so that the repository holds no such text.
         let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
+        let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+        let tools = [
+            format!("{shaped}_one"),
+            format!("{shaped}_two"),
+            format!("mcp__server__{shaped}"),
+            format!("mcp__{shaped}__list"),
+        ];
         let page = |c: &Corpus, rule: bool| {
             let scanner = E2ScanFixture::with_identity_capture(true);
             let index = scanner.routed(ScanIndex::default(), &c.base);
@@ -469,7 +483,7 @@ fn a_title_with_a_key_shape_moves_no_usage_cost_or_placement() {
             (scanner, page)
         };
         let (mut c, _) = claude_corpus("progressive_response");
-        let path = write_root_titled(&mut c, JOB_PROMPT, &title);
+        let path = write_root_titled(&mut c, JOB_PROMPT, &title, &tools);
         evidence_gap(&mut c, false);
         resumed_session(&mut c, false);
         cold_session(&mut c, false);
@@ -492,8 +506,31 @@ fn a_title_with_a_key_shape_moves_no_usage_cost_or_placement() {
             rule_off.snapshots[ROOT]["session_display_name"],
             json!(title)
         );
+        let usage = |route: &RouteResult| {
+            route.snapshots[ROOT]["tool_usage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap().into(),
+                        row["count"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<String, u64>>()
+        };
+        let mut calls = usage(&rule_off);
+        for name in &tools {
+            assert_eq!(calls.remove(name), Some(1));
+        }
+        *calls.entry("other".into()).or_default() += 2;
+        *calls
+            .entry(crate::upload_policy::HIDDEN_MCP_NAME.into())
+            .or_default() += 2;
         for route in [&full, &tail] {
-            assert!(!route.snapshots[ROOT].to_string().contains("api_key"));
+            let body = route.snapshots[ROOT].to_string();
+            assert!(!body.contains("api_key") && !body.contains(&shaped));
+            assert_eq!(usage(route), calls);
         }
         assert_placement_equivalent(&rule_off, &full);
         let mut differences = Vec::new();
