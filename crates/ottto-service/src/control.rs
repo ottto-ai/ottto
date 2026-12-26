@@ -261,7 +261,6 @@ use auth::require_authorized_local_client;
 use auth::require_cli_token;
 use auth::require_local_caller;
 use auth::require_local_control_account;
-use auth::require_non_empty_field;
 use auth::validate_control_token_fresh;
 use auth::validate_control_token_with_backend;
 use backend_http::api_url_with_base;
@@ -303,7 +302,6 @@ use backend_http::MAC_DISCONNECTED_FROM_EARLIER_ACCOUNT_MESSAGE;
 #[cfg(test)]
 use backend_http::MAC_DISCONNECTED_MESSAGE;
 use diagnostics::diagnostics_collect;
-use managed_config::apply_telemetry_config;
 use managed_config::claude_code_relay_env_for_machine_id;
 #[cfg(test)]
 use managed_config::claude_code_relay_env_with_base;
@@ -526,11 +524,8 @@ use setup::actions::smoke::claude_smoke_command;
 use setup::actions::smoke::command_diagnostic_is_usage_limited;
 #[cfg(test)]
 use setup::actions::smoke::command_diagnostic_requires_claude_reauth;
-use setup::actions::smoke::emit_api_key_verification_marker;
 use setup::actions::smoke::no_fresh_telemetry_code;
 use setup::actions::smoke::not_installed_verification_result;
-#[cfg(test)]
-use setup::actions::smoke::otlp_metrics_url;
 use setup::actions::smoke::pi_route_is_unscoped;
 use setup::actions::smoke::pi_route_label;
 use setup::actions::smoke::pi_route_model;
@@ -556,8 +551,6 @@ use setup::actions::smoke::truncate_diagnostic;
 use setup::actions::smoke::usage_limited_smoke_message;
 use setup::actions::smoke::verification_failure_code;
 use setup::actions::smoke::verification_failure_message;
-#[cfg(test)]
-use setup::actions::smoke::verification_marker_body;
 use setup::actions::smoke::SmokeResult;
 #[cfg(test)]
 pub(crate) use setup::actions::smoke::CLAUDE_LOGIN_REFRESH_PENDING_CODE;
@@ -910,12 +903,6 @@ const VERIFICATION_WAIT_TIMEOUT: Duration = Duration::from_secs(110);
 const VERIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const AGENT_STATUS_SNAPSHOT_TTL_MINUTES: u64 = 15;
-
-const VERIFICATION_MARKER_METRIC_NAME: &str = "ottto.verification.smoke";
-
-const VERIFICATION_MARKER_ATTRIBUTE: &str = "ottto.verification";
-
-const VERIFICATION_MARKER_HEADER: &str = "X-Ottto-Verification";
 
 const SMOKE_USAGE_LIMIT_ERROR_CODE: &str = "usage_limited";
 
@@ -1789,8 +1776,6 @@ fn handle_command_with_work(
             api_base_url,
             key_id,
             organization_id,
-            otlp_endpoint,
-            ingest_key,
         } => to_value(telemetry_control(
             daemon,
             action,
@@ -1799,8 +1784,6 @@ fn handle_command_with_work(
             api_base_url,
             key_id,
             organization_id,
-            otlp_endpoint,
-            ingest_key,
         )?),
         LocalControlCommand::ProviderDailyReferenceControl {
             action,

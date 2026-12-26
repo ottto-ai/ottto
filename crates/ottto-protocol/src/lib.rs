@@ -4615,8 +4615,6 @@ pub enum LocalControlCommand {
         api_base_url: Option<String>,
         key_id: Option<String>,
         organization_id: Option<String>,
-        otlp_endpoint: Option<String>,
-        ingest_key: Option<SecretString>,
     },
     /// One short-lived, backend-authorized mutation/read of the local Codex
     /// daily-aggregates (`provider_daily_reference.v1`) consent state.
@@ -4725,7 +4723,6 @@ pub struct UploadReceiptsResponseV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryControlAction {
-    EnableTelemetry,
     DisableTelemetry,
     Status,
 }
@@ -7239,40 +7236,38 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_control_command_round_trips_with_redacted_secret_debug() {
-        let request: LocalControlRequest = serde_json::from_value(serde_json::json!({
-            "request_id": "req_telemetry_enable",
-            "protocol_version": PROTOCOL_VERSION,
-            "client_kind": "web_ui",
-            "command": "telemetry_control",
-            "action": "enable_telemetry",
-            "source": "codex",
-            "control_token": "header.payload.signature",
-            "api_base_url": "https://api.ottto.net",
-            "key_id": "key_123",
-            "organization_id": "org_123",
-            "otlp_endpoint": "https://api.ottto.net",
-            "ingest_key": "transit_secret_for_tests"
-        }))
-        .expect("telemetry control request");
-
-        assert_eq!(request.client_kind, Some(LocalClientKind::WebUi));
+    fn telemetry_control_command_ignores_unknown_fields_and_actions_are_closed() {
+        let request = |action: &str| {
+            serde_json::from_value::<LocalControlRequest>(serde_json::json!({
+                "request_id": "req_telemetry_disable",
+                "protocol_version": PROTOCOL_VERSION,
+                "client_kind": "web_ui",
+                "command": "telemetry_control",
+                "action": action,
+                "source": "codex",
+                "control_token": "header.payload.signature",
+                "api_base_url": "https://api.ottto.net",
+                "key_id": "key_123",
+                "organization_id": "org_123",
+                "unknown_field": "transit_secret_for_tests"
+            }))
+        };
+        let disable = request("disable_telemetry").expect("telemetry control request");
+        assert_eq!(disable.client_kind, Some(LocalClientKind::WebUi));
         assert_eq!(
-            request.command,
+            disable.command,
             LocalControlCommand::TelemetryControl {
-                action: TelemetryControlAction::EnableTelemetry,
+                action: TelemetryControlAction::DisableTelemetry,
                 source: SourceKind::Codex,
                 control_token: "header.payload.signature".to_string(),
                 api_base_url: Some("https://api.ottto.net".to_string()),
                 key_id: Some("key_123".to_string()),
                 organization_id: Some("org_123".to_string()),
-                otlp_endpoint: Some("https://api.ottto.net".to_string()),
-                ingest_key: Some(SecretString::new("transit_secret_for_tests")),
             }
         );
-        let debug = format!("{request:?}");
-        assert!(!debug.contains("transit_secret_for_tests"));
-        assert!(debug.contains("<redacted>"));
+        assert!(!format!("{disable:?}").contains("transit_secret_for_tests"));
+        assert!(request("status").is_ok());
+        assert!(request("unknown_action").is_err());
     }
 
     #[test]
