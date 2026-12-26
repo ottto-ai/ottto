@@ -389,15 +389,15 @@ fn a_refused_tool_of_two_connectors_is_added_up_before_the_largest_is_chosen() {
     let mut scope = scope();
     let other = ID.replace('1', "2");
     for (name, tokens) in [
-        (format!("{ID}/otel_x"), 6),
-        (format!("{other}/otel_x"), 6),
+        (format!("{ID}/otel_4318"), 6),
+        (format!("{other}/otel_4318"), 6),
         ("demo/read".to_string(), 10),
     ] {
         add(&mut scope.agg, &base, today, "both", &name, tokens);
     }
     let body = payload(&scope, true, true);
     check_server_rules(&body).unwrap();
-    assert!(!body.to_string().contains("otel_x"));
+    assert!(!body.to_string().contains("otel_4318"));
     assert_eq!(body["sessions_7d"][0]["source_session_id"], "both");
     assert!(body["sessions_7d"][0]["top_tool"].is_null());
     let tools = body["tools"].as_array().unwrap();

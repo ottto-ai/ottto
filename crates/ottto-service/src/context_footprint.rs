@@ -1947,7 +1947,7 @@ pub(crate) fn saved_text(raw: &str, max_len: usize) -> Option<String> {
         || lowered.contains("otdev_")
         || lowered.contains("otsi_")
         || lowered.contains("otsr_")
-        || lowered.contains("otel_")
+        || crate::key_shapes::holds_ingest_key_start(&lowered)
         || lowered.contains("otrelay_")
     {
         return None;
