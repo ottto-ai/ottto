@@ -641,6 +641,8 @@ fn sent_before_and_after_the_rule(line: Value, shaped: &str) -> [Value; 2] {
     f.uploader
         .send(source, &mut f.index, &previous, &scan.snapshots)
         .unwrap();
+    // A restart needs every other handle on the index closed.
+    drop(previous);
     assert_eq!(f.uploader.posts.len(), posts + 1, "one upload");
     let sent = f.uploader.posts.last().unwrap();
     assert_eq!(sent.len(), 1, "one body");
