@@ -114,9 +114,10 @@ ottto fix --app codex --json
 ottto verify --app codex --json
 ```
 
-Verify checks local setup, even offline on a connected Mac. If app registration
-is missing, finish setup in Ottto. Use `verify --repair` to fix managed config
-drift. Usage appears after you next use the app.
+Plain verify is read-only. `verify --repair` repairs only daemon-owned
+WriteConfig config drift, then re-reads config. A connected Mac can verify
+offline. If app registration is missing, finish setup in Ottto. Usage appears
+after you next use the app.
 
 If repair JSON requires browser approval, or if verify
 returns `patch_disabled`, do not edit config files directly. Present the
