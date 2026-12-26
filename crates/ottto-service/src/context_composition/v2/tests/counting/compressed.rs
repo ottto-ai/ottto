@@ -89,6 +89,38 @@ fn a_compressed_import_waits_for_its_day_and_an_answer_here() {
 }
 
 #[test]
+fn installation_notes_every_archive_after_its_time_is_up() {
+    let env = Env::uninstalled("codex-install-late");
+    let at = now();
+    let paths = ["a", "b"].map(|name| env.root.join(format!("{name}.jsonl.zst")));
+    for (path, ago) in paths.iter().zip([8, 6]) {
+        archive(path, &body(&turn(&env, ago)));
+        accept(&env, path, at);
+    }
+    let mut run = Run {
+        clock: &env.clock,
+        roster: None,
+        start_verdicts: Default::default(),
+        state_dir: env.state.clone(),
+        now: at,
+        deadline: Instant::now(),
+        resolver: &mut FolderResolver::default(),
+        repair_left: 0,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+    };
+    let install = run_source(&mut run, CODEX, std::slice::from_ref(&env.root), None, None);
+    assert_eq!(
+        (install.windows["compressed_noted"], install.files_read),
+        (2, 0)
+    );
+    assert_eq!(history(&env, at).files_read, 2);
+    assert_eq!(history(&env, at).files_read, 0);
+    env.cleanup();
+}
+
+#[test]
 fn an_unread_import_closes_after_thirty_days() {
     let env = Env::uninstalled("codex-unread-age");
     let at = now();
@@ -180,7 +212,7 @@ fn a_partial_listing_keeps_an_unread_import_until_the_next_complete_pass() {
     let path = env.root.join("a.jsonl.zst");
     archive(&path, &body(&turn(&env, 1)));
     env.run(CODEX, at, None);
-    let later = at + time::Duration::days(31);
+    let later = at + time::Duration::days(29);
     accept(&env, &path, later);
     fs::create_dir_all(env.state.join("scopes")).unwrap();
     harvest::tests::FAIL_SCOPE_ENTRY.set(true);

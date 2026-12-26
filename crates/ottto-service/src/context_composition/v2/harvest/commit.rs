@@ -451,7 +451,8 @@ pub(super) fn run_source_inner(
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
         }
-        let available = can_read && Instant::now() < run.deadline;
+        // Installation only notes its archives. Later passes read them, however many.
+        let available = can_read && (first_run || Instant::now() < run.deadline);
         if let Some(pin) = index.files.get_mut(&key) {
             if pin.unread_install(index.created, file.identity)
                 && file.stamp.0 >= since.unix_timestamp()
