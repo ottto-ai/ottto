@@ -99,10 +99,6 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<MeasuredChild> {
     })
 }
 impl MeasuredChild {
-    pub(crate) fn into_inner(self) -> Child {
-        self.inner
-    }
-
     pub(crate) fn kill(&mut self) -> io::Result<()> {
         // wait4 reaped the PID without filling std::Child's private cache.
         // Preserve Child::kill's already-exited guard before delegating.

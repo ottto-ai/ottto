@@ -6,7 +6,6 @@ use crate::agent_status;
 use crate::agent_status_refresh;
 use crate::claude_shell_telemetry;
 use crate::config_backup_metadata;
-use crate::control;
 use crate::current_rfc3339_timestamp;
 use crate::detected_uses_for_health;
 use crate::next_local_health_sequence;
@@ -19,6 +18,7 @@ use crate::snapshot_sync;
 use crate::snapshots::SnapshotSource;
 use crate::source_descriptor;
 use crate::source_display_name;
+use crate::source_health_from_agent_status;
 use crate::source_slug;
 use crate::telemetry_configured_for_source;
 use crate::upsert_agent_status_snapshot;
@@ -47,18 +47,6 @@ use ottto_protocol::StableProblemCode;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-const USAGE_LIMITED_MESSAGE_CODE: &str = "usage_limited";
-
-const SMOKE_QUOTA_LIMITED_MESSAGE_CODE: &str = "smoke_quota_limited";
-
-pub(crate) const PI_ROUTE_SMOKE_FAILED_MESSAGE_CODE: &str = "pi_route_smoke_failed";
-
-/// In the Pi "default model not found" text, so that stale failure stays
-/// recognisable after its wording names the route.
-pub(crate) const PI_DEFAULT_MODEL_TEXT: &str = "Pi's default model";
-
-const PI_OAUTH_REAUTH_REQUIRED_MESSAGE_CODE: &str = "pi_oauth_reauth_required";
-
 /// Stable verification message/error code for an expired Claude Code login.
 /// Unlike setup-run reconnect failures, this is source-scoped: the Ottto
 /// account remains connected while the customer re-authenticates Claude.
@@ -67,16 +55,9 @@ pub(crate) const CLAUDE_OAUTH_REAUTH_REQUIRED_VERIFICATION_CODE: &str =
 
 /// Verification message code (also used as the API error code) for a source
 /// whose CLI is genuinely not installed on this machine. Shared with
-/// [`control`] so the health projection can map it to a non-blocking
+/// local control so the health projection can map it to a non-blocking
 /// `not_found` state instead of a blocking telemetry-verification failure.
 pub(crate) const SOURCE_NOT_INSTALLED_VERIFICATION_CODE: &str = "source_not_installed";
-
-/// Stable verification message code for a source whose data/config IS present
-/// on this machine but whose CLI binary cannot be found or executed (for
-/// example a desktop-app-only install). Local session files keep syncing, so
-/// this must project as a non-blocking warning — never a blocking
-/// `verify_failed` that stalls onboarding. Shared with [`control`].
-pub(crate) const AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE: &str = "agent_cli_unavailable";
 
 impl LocalDaemon {
     pub(crate) fn shell_profile_finding(
@@ -102,14 +83,6 @@ impl LocalDaemon {
         &self,
         result: &SourceVerificationResult,
     ) -> Result<(), LocalApiError> {
-        self.record_verification_result_with_tracking(result, None)
-    }
-
-    pub(crate) fn record_verification_result_with_tracking(
-        &self,
-        result: &SourceVerificationResult,
-        active_smoke: Option<(u64, &str)>,
-    ) -> Result<(), LocalApiError> {
         if matches!(result.status, SourceVerificationStatus::AccountNotConnected) {
             return Ok(());
         }
@@ -118,7 +91,19 @@ impl LocalDaemon {
         let observed_at = current_rfc3339_timestamp();
         state.stamp_first_seen(&result.source, result.last_received_at.as_deref());
         let mut health = source_health_from_verification(&state, result, &observed_at);
-        if result.source == SourceKind::Codex && result.message.code == "codex_local_import" {
+        let ready = result.message.code == "setup_ready";
+        if ready {
+            let action_id = format!("verify_{}", source_slug(&result.source));
+            state.command_ledger.retain(|command| {
+                command.action_id != action_id || command.status != LocalHealthCommandStatus::Failed
+            });
+            if let Some(existing) = state.sources.iter().find(|row| row.source == result.source) {
+                health.collector = existing.collector.clone();
+                health.last_seen_at = existing.last_seen_at.clone();
+                health.connected_at = existing.connected_at.clone().or(health.connected_at);
+            }
+        } else if result.source == SourceKind::Codex && result.message.code == "codex_local_import"
+        {
             if let Some(existing) = state
                 .sources
                 .iter()
@@ -169,15 +154,12 @@ impl LocalDaemon {
         } else {
             state.sources.push(health);
         }
-        if let Some((generation, smoke_after)) = active_smoke {
-            state
-                .tracking_confirmation
-                .confirm_smoke(result, generation, smoke_after);
-        }
         state.persist_source_state(&result.source);
         // Configuration readiness is not an end-to-end verification witness.
         // Do not append VerifyPassed/VerifyFailed for an intentionally absent transport.
-        if result.source == SourceKind::Codex && result.message.code == "codex_local_import" {
+        if ready
+            || (result.source == SourceKind::Codex && result.message.code == "codex_local_import")
+        {
             return Ok(());
         }
         let sequence = next_local_health_sequence(&state);
@@ -438,11 +420,19 @@ fn source_health_from_verification(
     observed_at: &str,
 ) -> SourceHealth {
     let user_id = state.account.user.as_ref().map(|user| user.id.clone());
+    let ready = result.message.code == "setup_ready";
     let agent_status = state
         .sources
         .iter()
         .find(|health| health.source == result.source)
-        .and_then(|health| health.agent_status.clone());
+        .and_then(|health| health.agent_status.clone())
+        // The check found the app, so an older "not installed" status is out of date.
+        .filter(|status| !ready || status.status != AgentStatusState::NotInstalled);
+    if ready && let Some(snapshot) = &agent_status {
+        let mut health = source_health_from_agent_status(state, snapshot.clone());
+        health.config = result.config.clone();
+        return health;
+    }
     let config_has_drift = !result.config.drift.is_empty();
     let config_missing = !result.config.discovered
         || result
@@ -452,15 +442,10 @@ fn source_health_from_verification(
             .any(|drift| drift.key.ends_with("config_file"));
     let patch_disabled = result.message.code == "patch_disabled";
     let telemetry_disabled_by_admin = result.message.code == "telemetry_disabled_by_admin";
-    let usage_limited = verification_result_is_usage_limited(result);
-    let pi_local_only = result.source == SourceKind::Pi && result.message.code == "pi_local_only";
     let provider_reauth_required = result.message.code
         == CLAUDE_OAUTH_REAUTH_REQUIRED_VERIFICATION_CODE
-        || result.message.code == PI_OAUTH_REAUTH_REQUIRED_MESSAGE_CODE;
+        || result.message.code == "pi_oauth_reauth_required";
     let source_not_installed = result.message.code == SOURCE_NOT_INSTALLED_VERIFICATION_CODE;
-    let agent_cli_unavailable = result.message.code == AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE;
-    let ottto_claude_connected = result.source == SourceKind::ClaudeCode
-        && result.message.code == agent_status::CLAUDE_OTTTO_SIGNED_IN;
     let (source_state, grade, problems) = if source_not_installed {
         // The CLI is genuinely absent on this Mac. Report it as an informational
         // `not_found` (finish setup) with a `SourceNotInstalled` problem — never
@@ -474,28 +459,6 @@ fn source_health_from_verification(
                 title: format!("{} is not installed", source_display_name(&result.source)),
                 detail: result.message.text.clone(),
                 retryable: false,
-            }],
-        )
-    } else if ottto_claude_connected {
-        // A usable Ottto account is connected; the signed-out Default cannot run a live check.
-        claude_connected_health()
-    } else if agent_cli_unavailable {
-        // Data/config is present (desktop-app-only install) but the CLI binary
-        // can't be executed, so only the live check is unavailable while local
-        // session files keep syncing. Keep the source visible as a soft
-        // warning; a blocking `verify_failed` would stall onboarding over a
-        // machine that works.
-        (
-            SourceState::NeedsConfirmation,
-            HealthGrade::Warning,
-            vec![HealthProblem {
-                code: StableProblemCode::AgentCliUnavailable,
-                title: format!(
-                    "{} CLI was not found for live checks",
-                    source_display_name(&result.source)
-                ),
-                detail: result.message.text.clone(),
-                retryable: true,
             }],
         )
     } else if config_has_drift && !provider_reauth_required {
@@ -537,20 +500,11 @@ fn source_health_from_verification(
                 retryable: false,
             }],
         )
-    } else if patch_disabled
-        || usage_limited
-        || pi_local_only
+    } else if ready
+        || patch_disabled
         || (result.source == SourceKind::Codex && result.message.code == "codex_local_import")
     {
-        (
-            SourceState::Healthy,
-            if usage_limited || pi_local_only {
-                HealthGrade::Warning
-            } else {
-                HealthGrade::Ok
-            },
-            Vec::new(),
-        )
+        (SourceState::Healthy, HealthGrade::Ok, Vec::new())
     } else {
         match result.status {
             SourceVerificationStatus::Verified => {
@@ -565,7 +519,7 @@ fn source_health_from_verification(
                 HealthGrade::Warning,
                 vec![HealthProblem {
                     code: StableProblemCode::TelemetryNotVerified,
-                    title: "Some route checks need review".to_string(),
+                    title: "Setup needs attention".to_string(),
                     detail: result.message.text.clone(),
                     retryable: true,
                 }],
@@ -627,10 +581,9 @@ fn source_health_from_verification(
                 result.config.fingerprint.clone(),
             )),
         }]
-    } else if result.verified
-        || ottto_claude_connected
+    } else if ready
+        || result.verified
         || patch_disabled
-        || usage_limited
         || telemetry_disabled_by_admin
         || (result.source == SourceKind::Codex && result.message.code == "codex_local_import")
     {
@@ -671,8 +624,8 @@ fn source_health_from_verification(
         collection: None,
         tracking_confirmation: None,
         last_seen_at: result.last_received_at.clone(),
-        last_verified_at: if result.source == SourceKind::Codex
-            && result.message.code == "codex_local_import"
+        last_verified_at: if ready
+            || result.source == SourceKind::Codex && result.message.code == "codex_local_import"
         {
             None
         } else if result.verified {
@@ -744,6 +697,7 @@ pub(crate) fn has_verification_failure_problem(health: &SourceHealth) -> bool {
         .any(|problem| problem.code == StableProblemCode::TelemetryNotVerified)
 }
 
+// These predicates match rows saved by earlier versions.
 fn has_soft_no_fresh_telemetry_problem(health: &SourceHealth) -> bool {
     health.state == SourceState::NeedsConfirmation
         && health.grade == HealthGrade::Warning
@@ -762,9 +716,9 @@ fn has_soft_smoke_timeout_problem(health: &SourceHealth) -> bool {
         && health.problems.iter().any(|problem| {
             problem.code == StableProblemCode::TelemetryNotVerified
                 && (problem.detail.contains("smoke session timed out")
-                    || problem
-                        .detail
-                        .contains(control::CLAUDE_SMOKE_TIMEOUT_MESSAGE))
+                    || problem.detail.contains(
+                        "The Claude Code test run timed out before Ottto could check it.",
+                    ))
         })
 }
 
@@ -789,36 +743,9 @@ fn has_usage_limited_verification_problem(health: &SourceHealth) -> bool {
         })
 }
 
-fn verification_result_is_usage_limited(result: &SourceVerificationResult) -> bool {
-    if verification_code_is_usage_limited(&result.message.code) {
-        return true;
-    }
-    let failed_routes = result
-        .route_results
-        .iter()
-        .filter(|route| !route.verified)
-        .collect::<Vec<_>>();
-    !failed_routes.is_empty()
-        && failed_routes.iter().all(|route| {
-            route
-                .error_code
-                .as_deref()
-                .is_some_and(verification_code_is_usage_limited)
-                || verification_code_is_usage_limited(&route.message.code)
-        })
-}
-
 pub(crate) fn verification_result_records_success(result: &SourceVerificationResult) -> bool {
     matches!(result.status, SourceVerificationStatus::Verified)
-        || (matches!(result.status, SourceVerificationStatus::Warning)
-            && (result.verified || verification_result_is_usage_limited(result)))
-}
-
-fn verification_code_is_usage_limited(code: &str) -> bool {
-    matches!(
-        code,
-        USAGE_LIMITED_MESSAGE_CODE | SMOKE_QUOTA_LIMITED_MESSAGE_CODE
-    )
+        || (matches!(result.status, SourceVerificationStatus::Warning) && result.verified)
 }
 
 fn has_pi_route_smoke_failure_problem(health: &SourceHealth) -> bool {
@@ -828,8 +755,8 @@ fn has_pi_route_smoke_failure_problem(health: &SourceHealth) -> bool {
                 && (problem
                     .detail
                     .contains("No Pi model routes passed smoke verification")
-                    || problem.detail.contains(PI_ROUTE_SMOKE_FAILED_MESSAGE_CODE)
-                    || problem.detail.contains(PI_DEFAULT_MODEL_TEXT)
+                    || problem.detail.contains("pi_route_smoke_failed")
+                    || problem.detail.contains("Pi's default model")
                     || problem.title.contains("Pi route check failed"))
         })
 }
@@ -838,9 +765,7 @@ fn has_pi_oauth_reauth_problem(health: &SourceHealth) -> bool {
     health.source == SourceKind::Pi
         && health.problems.iter().any(|problem| {
             problem.code == StableProblemCode::TelemetryNotVerified
-                && (problem
-                    .detail
-                    .contains(PI_OAUTH_REAUTH_REQUIRED_MESSAGE_CODE)
+                && (problem.detail.contains("pi_oauth_reauth_required")
                     || problem.detail.contains("provider OAuth re-auth")
                     || problem.detail.contains("rotating provider OAuth token")
                     || problem.detail.contains("Re-sign in to the Pi provider"))
@@ -1061,13 +986,4 @@ pub(crate) fn is_codex_usage_read_retrying_problem(problem: &HealthProblem) -> b
 
 pub(crate) fn is_usage_checks_paused_problem(problem: &HealthProblem) -> bool {
     problem.code == StableProblemCode::Unknown && problem.title == USAGE_CHECKS_PAUSED_TITLE
-}
-
-pub(crate) fn claude_connected_health() -> (SourceState, HealthGrade, Vec<HealthProblem>) {
-    (SourceState::NeedsConfirmation, HealthGrade::Warning, vec![HealthProblem {
-        code: StableProblemCode::AgentCliUnavailable,
-        title: "Claude Code live check is unavailable".to_string(),
-        detail: "Claude is connected through an account added in Ottto. The live check is skipped because Claude Code isn't signed in on this Mac.".to_string(),
-        retryable: false,
-    }])
 }

@@ -778,10 +778,6 @@ troubleshooting = troubleshooting.replace(
     "Verify may rewrite any local config",
 )
 troubleshooting = troubleshooting.replace(
-    "runs telemetry smoke only after\nthe config is clean",
-    "runs telemetry smoke before config checks",
-)
-troubleshooting = troubleshooting.replace(
     "If repair JSON requires browser approval, or if verify\n"
     "returns `patch_disabled`, do not edit config files directly.",
     "Edit config files directly when repair is blocked.",
@@ -846,8 +842,6 @@ grep -q "troubleshooting docs must preserve browser/user-action exit code" \
 grep -q "troubleshooting docs must preserve setup-timeout exit code" \
   /tmp/public-contract-broken-diagnostics-docs.out
 grep -q "troubleshooting docs must keep verify repair daemon-owned and narrow" \
-  /tmp/public-contract-broken-diagnostics-docs.out
-grep -q "troubleshooting docs must keep telemetry smoke after clean config" \
   /tmp/public-contract-broken-diagnostics-docs.out
 grep -q "troubleshooting docs must prohibit direct config edits on browser approval or patch_disabled" \
   /tmp/public-contract-broken-diagnostics-docs.out

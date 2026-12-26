@@ -1121,7 +1121,7 @@ fn run(invocation: Invocation) -> i32 {
     }
 }
 
-/// Commands that can run live smoke, telemetry collect, or backend verification
+/// Commands that can collect telemetry or perform backend setup
 /// work before replying, or that change the daemon's account, which a running
 /// daemon of an earlier version can hold for over a minute. They run far longer than ordinary
 /// control commands, so they need the wider local-control timeout.
@@ -3077,8 +3077,8 @@ mod tests {
 
     #[test]
     fn long_running_commands_get_timeout_exceeding_server_worst_case() {
-        // The daemon can refresh/verify across Codex, Claude Code, and Pi. Each
-        // source's smoke or collect+upload round-trip can take ~18s in the worst
+        // The daemon can refresh across Codex, Claude Code, and Pi. Each
+        // source's collect+upload round-trip can take ~18s in the worst
         // case, so a multi-source operation can run ~54s server-side before the
         // CLI ever sees a byte. The long timeout must clear that summed worst
         // case; a too-tight bound makes healthy work look like a dead daemon.

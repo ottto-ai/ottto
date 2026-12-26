@@ -5,7 +5,6 @@ pub(crate) mod loopback_base;
 use crate::control::backend_error_indicates_account_gone;
 use crate::control::json;
 use crate::control::redact_inline;
-use crate::control::truncate_diagnostic;
 use crate::control::BTreeMap;
 use crate::control::BackendErrorDetails;
 use crate::control::BackendErrorKind;
@@ -979,4 +978,14 @@ pub(super) fn safe_backend_body_excerpt(body: &str) -> Option<String> {
         return None;
     }
     Some(truncate_diagnostic(&redact_inline(&compact)))
+}
+
+fn truncate_diagnostic(value: &str) -> String {
+    const MAX_DIAGNOSTIC_CHARS: usize = 280;
+    if value.chars().count() <= MAX_DIAGNOSTIC_CHARS {
+        return value.to_string();
+    }
+    let mut truncated = value.chars().take(MAX_DIAGNOSTIC_CHARS).collect::<String>();
+    truncated.push_str("...");
+    truncated
 }

@@ -1634,8 +1634,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex daily
-usage totals, and Verify smoke prompts. Use it to count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, and Codex daily
+usage totals. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests
@@ -1650,9 +1650,10 @@ the Ottto support directory, readable only by the user:
 ```
 
 - `provider` is `openai`, `anthropic`, or `unknown` for a model request whose
-  provider the daemon cannot tell (the Pi smoke prompt on Pi's default route).
+  provider the daemon cannot tell. Retained logs can include
+  `pi_smoke_prompt` and `claude_smoke_prompt`.
 - `trigger` is `schedule`, `explicit_refresh`, `setup`, `startup` or `other`.
-  A person's Verify is `setup`; the first status pass after the daemon starts
+  The first status pass after the daemon starts
   is `startup`, and the first pass after the Mac wakes is `schedule`. Older
   retained lines may still show `older_app_compat`.
 - `account` is the first 8 hex characters of the account identifier hash, or

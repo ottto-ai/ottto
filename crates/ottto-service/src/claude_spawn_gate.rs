@@ -6,8 +6,8 @@
 //! refresh token spent, and Claude Code then signs the login out
 //! (anthropics/claude-code#95822).
 //!
-//! The daemon's own short Claude runs (the `-p /context` footprint read, the
-//! Verify smoke, and an MCP inventory probe of a server that is Claude Code
+//! The daemon's own short Claude runs (the `-p /context` footprint read
+//! and an MCP inventory probe of a server that is Claude Code
 //! itself) therefore never start from 15 minutes before the access
 //! token's expiry until the background refresher (`claude_refresher`) has
 //! confirmed a new expiry, nor while the token is expired. `claude auth
@@ -59,17 +59,6 @@ impl ClaudeSpawnRefusal {
             Self::RefreshInProgress => "refresh_in_progress",
             #[cfg(unix)]
             Self::CleanupPending => "cleanup_pending",
-        }
-    }
-
-    /// This login must refresh or its admitted probe must settle first;
-    /// a later attempt can succeed without user action.
-    pub(crate) fn waits_for_claude_refresh(self) -> bool {
-        match self {
-            Self::QuietWindow | Self::RefreshInProgress => true,
-            #[cfg(unix)]
-            Self::CleanupPending => true,
-            _ => false,
         }
     }
 }
@@ -188,11 +177,12 @@ fn gate_credential(slot: &ClaudeConfigDirSlot) -> ClaudeGateCredential {
     crate::agent_status::read_claude_spawn_gate_credential(slot)
 }
 
-/// The one way a timed-out Claude Code process of `slot` is stopped. It is
+/// Stop a timed-out Claude Code process outside the Unix probe. It is
 /// killed only when that cannot cut a token refresh short; otherwise it is
 /// left to finish (its output drained) and killed only once the login is out
 /// of the refresh window and the lock is gone. Returns whether it was left
 /// running.
+#[cfg(any(not(unix), test))]
 pub(crate) fn stop_claude_child(
     mut child: std::process::Child,
     slot: &ClaudeConfigDirSlot,
@@ -621,8 +611,7 @@ fn check_fixed_empty_dir(path: &Path) -> Result<FixedEmptyDir, FixedEmptyDirRefu
     }
 }
 
-/// Ownership for the Unix MCP/context probes only. Verify retains its existing
-/// stop API above. No response-size policy or process-group kill is introduced.
+/// Ownership for the Unix MCP/context probes.
 #[cfg(unix)]
 pub(crate) mod probe {
     use super::*;

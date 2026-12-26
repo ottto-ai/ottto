@@ -3,8 +3,6 @@
 //! Called by daemon state, verification and health projections.
 
 use crate::agent_configs;
-use crate::agent_status;
-use crate::claude_connected_health;
 use crate::claude_shell_telemetry;
 use crate::detected_uses::prune_stale_detected_uses;
 use crate::detected_uses::DETECTED_USE_RETENTION_DAYS;
@@ -359,7 +357,6 @@ pub(crate) fn source_health_from_agent_status(
         .and_then(|account| account.account_id.clone().or_else(|| account.email.clone()));
     let expected_account_id = state.account.user.as_ref().map(|user| user.id.clone());
     let (source_state, grade, problems) = match snapshot.status {
-        AgentStatusState::Available if agent_status::claude_default_check_skipped(&snapshot) => claude_connected_health(),
         AgentStatusState::Available => match usage_checks_paused_problem(&snapshot) {
             // The current login works, so the source stays healthy; paused
             // usage checks for an account are an attention grade with a

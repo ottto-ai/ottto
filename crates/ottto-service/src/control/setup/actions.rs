@@ -92,8 +92,6 @@ use crate::control::OTTTO_PENDING_RELAY_DEVICE_SECRET_ACCOUNT;
 use crate::control::OTTTO_RELAY_DEVICE_SECRET_ACCOUNT;
 use crate::control::OTTTO_SERVICE_BINARY_NAME;
 use crate::control::PROTOCOL_VERSION;
-pub(in crate::control) mod pi_sessions;
-pub(in crate::control) mod smoke;
 pub(in crate::control) mod verification;
 
 pub(in crate::control) fn telemetry_control(
@@ -397,7 +395,6 @@ pub(in crate::control) fn setup_run_attach_body(machine: &MachineIdentity) -> se
             "capabilities": {
                 "deeplink": { "registered": true },
                 "setup_run": true,
-                "smoke_verification": true,
             },
         },
     })
@@ -432,14 +429,23 @@ pub(in crate::control) fn process_setup_actions_with_status(
         crate::control::app_work::check(work)?;
         let source_slug = action.source.clone();
         let source = source_slug.as_deref().and_then(source_from_slug);
-        if source.as_ref().is_some_and(setup_source_paused) {
+        let cancellation = match source.as_ref() {
+            Some(SourceKind::ClaudeCode | SourceKind::Pi)
+                if action.action_type == "verify_source" =>
+            {
+                Some("setup_test_removed")
+            }
+            Some(source) if setup_source_paused(source) => Some("source_paused"),
+            _ => None,
+        };
+        if let Some(reason) = cancellation {
             let detail = complete_setup_action(
                 api_base_url,
                 credentials,
                 &action,
                 "cancelled",
-                "source_paused",
-                json!({ "reason": "source_paused" }),
+                reason,
+                json!({ "reason": reason }),
             )?;
             results.push(SetupActionResult {
                 action_id: action.id,
@@ -495,19 +501,8 @@ pub(in crate::control) fn process_setup_actions_with_status(
                     .map(|(status, message, result)| (status, message, result, None))
             }
             "verify_source" => {
-                if let Some(source) = source.clone() {
-                    crate::provider_calls::with_trigger(
-                        crate::provider_calls::Trigger::Setup,
-                        || {
-                            run_verify_source_action(
-                                daemon,
-                                api_base_url,
-                                credentials,
-                                &action,
-                                source,
-                            )
-                        },
-                    )
+                if source == Some(SourceKind::Codex) {
+                    run_verify_source_action(daemon)
                 } else {
                     Ok((
                         "failed".to_string(),
@@ -730,15 +725,6 @@ fn heartbeat_setup_run(
     let _: serde_json::Value =
         backend_post_json(&url, &body, &[("X-Ottto-Setup-Run-Token", setup_run_token)])?;
     Ok(())
-}
-
-pub(in crate::control) fn record_setup_action_event(
-    api_base_url: &str,
-    credentials: &mut SetupRunCredentials,
-    action: &SetupRunActionApiResponse,
-    event: SetupActionEvent<'_>,
-) -> Result<(), LocalApiError> {
-    record_setup_action_event_with_work(api_base_url, credentials, action, event, None)
 }
 
 fn record_setup_action_event_with_work(
@@ -1007,7 +993,7 @@ fn run_install_source_action(
         if let Some(cleanup) = codex_cleanup {
             result["live_telemetry_required"] = json!(false);
             result["local_import_ready"] = json!(
-                snapshot_device_credentials_include_source("codex")
+                snapshot_device_credentials_include_source("codex", true)
                     && codex_config_state_at(
                         &home_path(".codex/config.toml"),
                         "~/.codex/config.toml",

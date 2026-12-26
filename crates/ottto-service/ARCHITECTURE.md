@@ -705,7 +705,7 @@ model listings remain uncached because their output depends on Pi config/auth.
 The allowlisted zsh login-shell provider environment is shared in process memory
 for 30 minutes per effective HOME, including failed imports. Concurrent callers
 share one bounded import; current process values are merged afresh and win.
-Pi verification and explicit status refresh re-import and repopulate it.
+Explicit status refresh re-imports and repopulates it.
 Environment values are never logged or persisted.
 
 The status read of each source's active-session reconciliation uses the same
@@ -1881,7 +1881,7 @@ plugin's MCP server), turns hooks off with `--settings`, and sets
 (`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
 `started_at_root: false`. Both reads ask for the OpenTelemetry
 exporters off with `--settings` (managed settings can still enforce one), pass
-`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+`--no-session-persistence`, and use a reserved `--session-id` (`internal_session`,
 dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
 routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
 metrics line.
@@ -2106,7 +2106,9 @@ never sees a key.
 
 ## Local health diagnostics
 
-Verification authorizes before source reads or result writes; setup authorizes
+Verify checks local configuration and registration. Readiness reports no usage
+and leaves Repair waiting for parsed activity. Verify authorizes before source
+reads or result writes. Setup authorizes
 before acquiring the process-wide scan lock. Telemetry controls require the
 validated user and organization to match the connected local account, under the
 identity lifecycle lock, and refuse work while an identity change is reserved.

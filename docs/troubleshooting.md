@@ -91,7 +91,7 @@ ottto verify --app claude-code --json
 ```
 
 If Verify returns `claude_oauth_reauth_required`, Ottto and the Mac connection
-are still healthy; only Claude Code's default provider login expired. Open
+are still connected. Open
 Claude Code without `CLAUDE_CONFIG_DIR`, type `/login`, complete Claude's
 sign-in, then run Verify again. Do not start a new Ottto setup or Mac claim for
 this source-scoped result.
@@ -115,8 +115,12 @@ ottto verify --app codex --json
 ```
 
 Plain verify is read-only. `verify --repair` repairs only daemon-owned
-WriteConfig config drift, re-reads config, and runs telemetry smoke only after
-the config is clean. If repair JSON requires browser approval, or if verify
+WriteConfig config drift, then re-reads config. Both save the result in this
+Mac's health status and can report it to Ottto. A connected Mac can verify
+offline. If app registration is missing, finish setup in Ottto. Usage appears
+after you next use the app.
+
+If repair JSON requires browser approval, or if verify
 returns `patch_disabled`, do not edit config files directly. Present the
 browser/setup next action or the patch-disabled fact.
 
@@ -208,8 +212,8 @@ user account or stale Ottto service already owns that port, `ottto-service`
 binds a deterministic per-user fallback port and reports the active endpoint in
 `ottto status --json`.
 
-Run the app repair flow after a fallback bind so Codex or Claude Code settings
-are rewritten to the active endpoint:
+After a fallback bind, repair Claude Code settings for the active endpoint.
+For Codex, clean up managed exporters and restart existing processes.
 
 ```bash
 ottto verify --repair --app codex --json
