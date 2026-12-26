@@ -1368,7 +1368,7 @@ fn sender_persists_erase_even_without_a_label_change() {
     let s = save(&mut s, 1, 30);
     assert_eq!(s.cache_numberless.len(), 1);
     rewrite_scope(&mut e, SCOPE, &s);
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     let (stats, _) = e.execute(false, Some(true));
     assert!(stats.session_writes.session_shards > 0);
     assert!(e.relay.bodies.is_empty());

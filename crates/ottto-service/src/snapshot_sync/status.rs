@@ -1087,16 +1087,16 @@ pub(super) fn report_status_with_fresh_relay_token(
     (request.first_read_cutoff, request.tier_ready_cutoff) = load_backfill_state(support_dir)
         .first_read_cutoffs(&destination_namespace, source.api_slug());
     small_source_upload(source, || client.report_status(&relay_token, &request))?;
-    // Content-free, after a successful send: the closed error-code slug and
-    // enabled flag, once per change per source (and once after start).
-    let line = (request.enabled, request.last_error_code);
+    // Content-free, after a successful send: the closed error-code slug, its
+    // block cause and the enabled flag, once per change per source (and once
+    // after start).
+    let line = (
+        request.enabled,
+        request.last_error_code,
+        request.last_census_block_cause,
+    );
     if rejection_log::changed(&SOURCE_STATUS_LOGS, source, line.clone()).is_some() {
-        let code = line.1.as_deref().unwrap_or("none");
-        eprintln!(
-            "ottto-service: collector status source={} enabled={} code={code}",
-            source.api_slug(),
-            line.0
-        );
+        eprintln!("{}", collector_status_line(source, &line));
     }
     Ok(receipt_window_days)
 }
@@ -1105,8 +1105,24 @@ pub(super) fn report_status_with_fresh_relay_token(
 static SOURCE_STATUS_LOGS: Mutex<PerSource<Option<StatusLogLine>>> =
     Mutex::new([const { None }; SnapshotSource::COUNT]);
 
-/// Enabled flag and closed error-code slug of one terminal status report.
-pub(super) type StatusLogLine = (bool, Option<String>);
+/// Enabled flag, closed error-code slug and block cause of one terminal status
+/// report.
+pub(super) type StatusLogLine = (bool, Option<String>, Option<CensusBlockCause>);
+
+/// The status line. `cause` follows only a report that carries one, in the
+/// words the report itself sends.
+pub(super) fn collector_status_line(source: SnapshotSource, line: &StatusLogLine) -> String {
+    let (enabled, code, cause) = line;
+    let code = code.as_deref().unwrap_or("none");
+    let cause = cause
+        .and_then(|cause| serde_json::to_value(cause).ok())
+        .and_then(|cause| Some(format!(" cause={}", cause.as_str()?)))
+        .unwrap_or_default();
+    format!(
+        "ottto-service: collector status source={} enabled={enabled} code={code}{cause}",
+        source.api_slug(),
+    )
+}
 
 /// A policy stop before scanning: withdraw this source's manifest, clear its
 /// active sessions, then report `status` with the manifest withdrawn.

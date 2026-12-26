@@ -1358,9 +1358,9 @@ and any that find no free place, are counted each time. A 2 MiB block that needs
 Unicode normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
-install record. Logout advances a destination-wide erase boundary through
-the current epoch. Both logout and account switch advance the epoch before
-replacing credentials. The daemon and its composition child process cache
+install record. Both logout and account switch advance the epoch before
+replacing credentials. The counts of earlier epochs stay and are sent only to
+their own destination. An erase boundary saved by an earlier version applies. The daemon and its composition child process cache
 handles to `window-send.lock` at the support root. Uninstall keeps this
 empty lock file alongside the service lock. Under the composition directory
 lock, each process checks the handle's device and inode against the path.
@@ -1380,8 +1380,6 @@ while still holding the directory lock. No upload is in flight once they
 acquire admission. A lock error or a wait beyond 31 seconds (two 15-second
 attempts plus one second) counts as `admission_failed`. The credential
 change proceeds and a previously admitted upload can still send afterwards.
-If both install-record writes fail at logout, there is no durable erase
-boundary. A later login to the same account can send the pending units.
 
 A reset preserves the gate under the state directory lock. Recovery after
 loss of the install record creates a random era and rejects all counts from
