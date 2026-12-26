@@ -32,8 +32,8 @@
 
 use crate::context_file_counts::{load_or_create_salt, measure_bytes, FileCounts, MAX_FILE_BYTES};
 use crate::context_footprint::{
-    request_content_hash_for_request, resolve_repository_identity, safe_text, sha256_hex,
-    utc_day_of_unix, workspace_label, CodexSkillBudgetSource, CodexSkillListInput,
+    request_content_hash_for_request, resolve_repository_identity, safe_text, saved_text,
+    sha256_hex, utc_day_of_unix, workspace_label, CodexSkillBudgetSource, CodexSkillListInput,
     ContextFootprintCategoryInput, ContextFootprintIngestRequest, ContextFootprintItemInput,
     PassAccount, RepositoryIdentity, UtcDay,
 };
@@ -966,7 +966,7 @@ fn sized_item(
         tokens: char_count(&String::from_utf8_lossy(bytes)),
         pct: None,
         source: Some(source.to_string()),
-        relative_path: relative_path.map(str::to_string),
+        relative_path: relative_path.and_then(|path| safe_text(path, 512)),
         loading_mode: "always_on".to_string(),
         file_counts: FileCounts {
             truncated_by_limit: Some(truncated),
@@ -1273,7 +1273,7 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
     let model = prelude
         .model
         .as_deref()
-        .and_then(|model| safe_text(model, 128))
+        .and_then(|model| saved_text(model, 128))
         .unwrap_or_else(|| "unknown".to_string());
     let used_tokens = prelude.first_input_tokens.unwrap_or(0);
     // The source observation is the session start, not this upload (a

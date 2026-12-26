@@ -1,7 +1,9 @@
 //! Display names for window rows and tool definitions.
 
 use super::shell::{self, Shown};
-use super::{is_provider, plain_text, provider, safe_text, split_mcp_name};
+use super::{is_provider, plain_text, provider, split_mcp_name};
+use crate::context_footprint::saved_text;
+use crate::key_shapes::holds_key;
 use std::cmp::Reverse;
 use std::path::Path;
 
@@ -171,6 +173,12 @@ pub(crate) fn visible(raw: &str, labels: bool) -> Box<str> {
         .into()
 }
 
+/// Whether a tool's saved name holds the shape of a key. A saved
+/// `<server>/<tool>` was written with a double underscore, which a key can hold.
+pub(crate) fn tool_holds_key(name: &str) -> bool {
+    holds_key(name) || (name.contains('/') && holds_key(&name.replace('/', "__")))
+}
+
 /// A saved name has already passed the raw-name guard above.
 pub(crate) fn masked(name: &str) -> Box<str> {
     if is_provider(name) {
@@ -263,7 +271,7 @@ fn label(raw: &str) -> Option<String> {
     }
     // The receiver refuses a control or direction character in a name, and
     // the whole unit with it.
-    safe_text(raw, usize::MAX)
+    saved_text(raw, usize::MAX)
         .filter(|name| plain_text(name))
         .or_else(refused)
 }

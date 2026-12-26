@@ -125,7 +125,7 @@ impl Parts {
     fn hide_names(&mut self, names: NameRules) {
         for (key, _) in &mut self.0 {
             if let Key::Start(_, kind, name) = key
-                && !names.allow(*kind)
+                && (!names.allow(*kind) || name.as_deref().is_some_and(names::tool_holds_key))
             {
                 *name = None;
             }

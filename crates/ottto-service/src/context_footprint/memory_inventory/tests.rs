@@ -2977,3 +2977,5 @@ fn an_unavailable_registration_is_skipped_beside_the_default_inventory() {
         );
     }
 }
+
+mod key_shapes;
