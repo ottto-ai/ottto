@@ -263,11 +263,11 @@ fn copy_family_emits_each_request_once() {
 }
 
 /// [money] Subagent B copies subagent A's turns. B's content birth is its
-/// first response A does not hold, so A's turns stay with A; a copied turn
-/// within the 60 s slack before B's first own one ships in both (the
-/// disclosed residual, pinned here). A file A holds entirely ships nothing.
+/// first response A does not hold, so A's turns stay with A, also a copied
+/// turn within the 60 s slack before B's first own one. B's own turn after it
+/// keeps its comparison. A file A holds entirely ships nothing.
 #[test]
-fn subagent_copy_emits_each_request_once_outside_the_slack() {
+fn subagent_copy_emits_each_request_once() {
     let dir = temp_dir("claude-cache-gate-subagent-copy");
     let now = OffsetDateTime::now_utc();
     let agents = [
@@ -286,9 +286,11 @@ fn subagent_copy_emits_each_request_once_outside_the_slack() {
         ("req_a3", -598, 90_000),
         // Within 60 s of B's first own turn.
         ("req_a4", -50, 0),
+        ("req_a5", -40, 90_000),
     ];
     let own = [
-        ("req_b1", -30, 90_000),
+        // A loss only next to the copied request before it.
+        ("req_b1", -30, 30_000),
         ("req_b2", -29, 0),
         ("req_b3", -28, 90_000),
     ];
@@ -319,7 +321,9 @@ fn subagent_copy_emits_each_request_once_outside_the_slack() {
         );
     }
     assert_eq!(affected(&items[0]), ["req_a2", "req_a4"]);
-    assert_eq!(affected(&items[1]), ["req_a4", "req_b2"]);
+    assert_eq!(affected(&items[1]), ["req_b1", "req_b2"]);
+    let list = items[1].cache_observations.as_ref().unwrap();
+    assert_eq!(list.coverage, "complete");
     assert!(!named(&items[1]).contains("req_a2"));
     assert!(items[2].cache_observations.is_none());
     let _ = fs::remove_dir_all(dir);

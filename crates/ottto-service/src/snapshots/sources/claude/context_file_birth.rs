@@ -479,19 +479,29 @@ pub(in crate::snapshots) fn apply_own_context_scalars(
         .saturating_add(id_less.after);
 }
 
-/// Cache rows only: each item's content birth, the provider time of its
-/// first own response (`e2::first_own_turn_at`). That response is at or after
-/// the first one this rule counts as own, and no earlier file of the same
-/// family on the page holds its request id: a subagent copy's prefix stays
-/// with the file it was copied from. Earlier means an earlier first
-/// response, then the lower session id: content only, so cold, Tail and
-/// restored reads agree. `None` when no own response has a readable time.
-pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<Option<i128>> {
+/// Cache rows only: where an item's own requests begin, and which of them an
+/// earlier file of its family on the page holds too.
+pub(in crate::snapshots) struct CacheOwnership {
+    pub(in crate::snapshots) birth: i128,
+    pub(in crate::snapshots) held_earlier: BTreeSet<String>,
+}
+
+/// Each item's content birth, the provider time of its first own response
+/// (`e2::first_own_turn_at`). That response is at or after the first one this
+/// rule counts as own, and no earlier file of the same family on the page
+/// holds its request id: a subagent copy's prefix stays with the file it was
+/// copied from. Earlier means the root, then an earlier first response, then
+/// the lower session id: content only, so cold, Tail and restored reads
+/// agree. `None` when no own response has a readable time.
+pub(in crate::snapshots) fn cache_ownerships(
+    items: &[SnapshotItem],
+) -> Vec<Option<CacheOwnership>> {
     use crate::snapshots::claude_request_money::e2::{earlier_holders, first_own_turn_at};
     let order = items
         .iter()
         .map(|item| {
             (
+                claude_snapshot_family_root_ref(item) != item.source_session_id,
                 first_own_turn_at(item, 0, &[]),
                 item.source_session_id.as_str(),
             )
@@ -514,7 +524,20 @@ pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<
                 &order[at],
                 |other| Some(order[other]),
             );
-            first_own_turn_at(item, item.claude_file_birth.first_own_sequence?, &earlier)
+            let birth =
+                first_own_turn_at(item, item.claude_file_birth.first_own_sequence?, &earlier)?;
+            let held_earlier = item
+                .cache_requests
+                .iter()
+                .filter(|request| cache_owns(birth, &request.slot.occurred_at))
+                .map(|request| &request.slot.request_ref)
+                .filter(|id| earlier.iter().any(|ids| ids.contains(*id)))
+                .cloned()
+                .collect();
+            Some(CacheOwnership {
+                birth,
+                held_earlier,
+            })
         })
         .collect()
 }
