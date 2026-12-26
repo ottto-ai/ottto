@@ -89,6 +89,28 @@ fn a_compressed_import_waits_for_its_day_and_an_answer_here() {
 }
 
 #[test]
+fn an_unread_import_closes_after_thirty_days() {
+    let env = Env::uninstalled("codex-unread-age");
+    let at = now();
+    let path = env.root.join("a.jsonl.zst");
+    archive(&path, &body(&turn(&env, 1)));
+    env.run(CODEX, at, None);
+    let waiting = history(&env, at + time::Duration::days(29));
+    assert_eq!(waiting.windows["compressed_waiting"], 1);
+    let late = at + time::Duration::days(31);
+    accept(&env, &path, late);
+    checkpoint::TRANSCRIPT_BYTES.set(0);
+    let closed = history(&env, late);
+    assert_eq!(
+        (closed.windows["compressed_held"], closed.bytes_head),
+        (1, 0)
+    );
+    assert_eq!(checkpoint::TRANSCRIPT_BYTES.get(), 0);
+    assert!(read_index(&env.state, CODEX).files["a.jsonl"].done);
+    env.cleanup();
+}
+
+#[test]
 fn an_old_or_future_archive_never_reaches_the_decoder() {
     for (installed, age) in [(40, 31), (5, 6), (5, -1)] {
         let env = Env::uninstalled("codex-archive-age");

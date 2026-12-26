@@ -1784,7 +1784,6 @@ fn walk(
     let stored_keys = stored_keys_by_copy_key(index);
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut archived = BTreeMap::new();
-    let mut plain = BTreeSet::new();
     let mut seen = BTreeSet::new();
     // An ordinary pass offers a file this counter never read, so a lost wake
     // or a restart leaves no gap. An older index keeps the forward-only rule.
@@ -1804,9 +1803,6 @@ fn walk(
         if compressed {
             archived.insert(key, Found::new(path.with_extension("jsonl.zst"), &metadata));
             return;
-        }
-        if source == Source::Codex {
-            plain.insert(path.to_string_lossy().into_owned());
         }
         let hash = super::aggregate::stable_hash(key.as_bytes());
         if !seen.insert(hash) {
@@ -1872,7 +1868,6 @@ fn walk(
     for root in roots {
         visit(root, &mut callback);
     }
-    archived.retain(|_, f| !crate::snapshots::shadowed_compressed_path(&f.path, &plain));
     (found, archived, seen)
 }
 

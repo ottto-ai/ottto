@@ -202,7 +202,7 @@ fn reconcile_pins(
                 continue;
             }
             pin.resume_from(&checkpoint);
-            pin.last_seen = checkpoint.last_seen;
+            pin.last_seen = pin.last_seen.max(checkpoint.last_seen);
             rebuilt += 1;
         }
         if !scope.info.workspace_path.is_empty() {
@@ -453,7 +453,10 @@ pub(super) fn run_source_inner(
         }
         let available = can_read && Instant::now() < run.deadline;
         if let Some(pin) = index.files.get_mut(&key) {
-            if pin.unread_install(index.created, file.identity) && *installed {
+            if pin.unread_install(index.created, file.identity)
+                && file.stamp.0 >= since.unix_timestamp()
+                && *installed
+            {
                 pin.last_seen = today;
                 if !available
                     || ready.is_none_or(|since| file.stamp < since)

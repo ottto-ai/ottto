@@ -161,7 +161,6 @@ pub(crate) fn compressed_rollout(file: File, end: u64) -> std::io::Result<(Box<d
     let input = OpenedInput::compressed(file, end, credit)?;
     Ok((Box::new(input), credit))
 }
-pub(crate) use codex_file_join::shadowed_compressed_path;
 pub(crate) use codex_rollout_carry::compressed_content_length;
 pub(crate) use sources::codex::sqlite_read as codex_sqlite_read;
 #[cfg(test)]
