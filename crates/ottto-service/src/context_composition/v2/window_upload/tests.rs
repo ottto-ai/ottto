@@ -25,6 +25,7 @@ fn hint(name: &str, day: i64) -> Hint {
         destination: name.to_owned(),
         at: day * DAY * 1_000_000,
         labels_on_since: Some(0),
+        names_first_day: Some(super::super::upload::ALL_DAYS),
         ..Default::default()
     }
 }
@@ -225,6 +226,7 @@ fn response(changed: &str, labels: Value) -> Hint {
         "session_titles_enabled":true, "workspace_labels_enabled":true,
         "context_composition_session_days_contract":"context_composition_session_days:v2",
         "window_counts_changed_at":changed, "window_labels_on_since":labels,
+        "names_first_day_state":"every_day", "names_first_day":null,
     }))
     .unwrap();
     FetchedHint::from_response(decoded, || Ok(Some("a".into())))
@@ -262,26 +264,27 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     );
 }
 
+const BOUNDARY: i64 = 10 * DAY * 1_000_000 + 1_000_000_001;
+
 #[test]
 fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
     // The server boundary is one nanosecond later than local confirmation.
-    deferred_read(
-        "1970-01-11T00:00:01.000000001Z",
-        10 * DAY * 1_000_000 + 1_000_000_000,
-    );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-11T00:00:01.000000001Z", BOUNDARY - 1, began);
+    }
 }
 
 #[test]
 fn five_minute_fast_clock_masks_off_period_but_keeps_names_after_confirmation() {
     // The server switches on at 23:55:01. The Mac already wrote before_tool
     // at 00:00:01, one nanosecond before seeing that change at 00:00:01.000000001.
-    deferred_read(
-        "1970-01-10T23:55:01.000000001Z",
-        10 * DAY * 1_000_000 + 1_000_000_001,
-    );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-10T23:55:01.000000001Z", BOUNDARY, began);
+    }
 }
 
-fn deferred_read(server_since: &str, confirmed: i64) {
+/// `began` is when counting began, 0 when that is not known.
+fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
     let born = 10 * DAY * 1_000_000;
@@ -307,13 +310,9 @@ fn deferred_read(server_since: &str, confirmed: i64) {
     );
     index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
     assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(born));
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
         // Each subsequent request must grow to credit the preceding call.
         for (name, at, input) in [
@@ -772,7 +771,10 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert_eq!(out.counter_labels(&state, Some(instant(now + 2))), readable);
+            assert_eq!(
+                out.counter_labels(&mut state, Some(instant(now + 2))),
+                readable
+            );
         });
     }
 }
@@ -843,7 +845,7 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert!(!out.counter_labels(&state, Some(instant(now + 3))));
+            assert!(!out.counter_labels(&mut state, Some(instant(now + 3))));
         });
     }
     let next = refresh_at(&dir, Source::Codex, now + 4, on);
@@ -956,15 +958,18 @@ fn backward_correction_before_confirmation_masks_deferred_name() {
 }
 
 fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last: &str) {
+    let began = OffsetDateTime::parse(after, &Rfc3339).unwrap();
+    for began in [0, began.unix_timestamp_nanos() as i64] {
+        names_from_after(gate.clone(), born, began, [before, after, last]);
+    }
+}
+
+fn names_from_after(gate: Gate, born: i64, began: i64, [before, after, last]: [&str; 3]) {
     let mut index = Index::new(0);
     index.gate = gate;
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(born));
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
         for (name, at, input) in [
             ("before_tool", before, 100),
@@ -1010,20 +1015,17 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(now));
+    assert!(index.gate.since_nanos > 0);
+    assert_eq!(
+        state.counts[0].names_since,
+        Some(index.gate.since_nanos.into())
+    );
+    // When counting began is not known: from the confirmation on.
+    index.gate.since_nanos = 0;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
-        let visible = |at: i64| {
-            out.counter_labels(
-                &state,
-                OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok(),
-            )
-        };
+        let mut visible = |at| out.counter_labels(&mut state, Some(instant(at)));
         assert!(!visible(tomorrow - 1));
         assert!(visible(later));
     });
@@ -1328,7 +1330,7 @@ fn clock_back_between_passes_keeps_unsent_units() {
 fn withheld_tools_merge_after_masking() {
     let (_, mut state) = enabled();
     state.counts[0].withheld = true;
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(OffsetDateTime::UNIX_EPOCH))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(OffsetDateTime::UNIX_EPOCH))));
     let mut sums = DaySums::default();
     for name in ["alpha", "beta"] {
         let mut cells = [0; 11];
@@ -1539,6 +1541,8 @@ impl Uploader for Relay {
 }
 
 struct Example {
+    /// The first day that may go.
+    start: Option<aggregate::Day>,
     _support: ScratchDir,
     dir: PathBuf,
     index: Index,
@@ -1600,6 +1604,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            start: None,
             handed: Handed::default(),
         }
     }
@@ -1634,7 +1639,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
-            start: None,
+            start: self.start,
         };
         let mut stats = SourceStats {
             cut,
@@ -2268,6 +2273,7 @@ mod answers;
 mod file_reads;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;
+mod names;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
@@ -2430,7 +2436,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
     // Even a timestamp ahead of confirmation cannot make the skipped bytes eligible.
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(instant(born + 2)))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(instant(born + 2)))));
     let mut fresh = ParseState {
         session: "new".into(),
         ..Default::default()
