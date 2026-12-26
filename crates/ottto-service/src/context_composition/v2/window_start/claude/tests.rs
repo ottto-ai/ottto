@@ -255,7 +255,10 @@ fn first_then_compacted() {
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
             .text(KEPT_MESSAGES, "Done before.")
             .add(SYSTEM, BLOCK_TOKENS)
-            .text(KEPT_MESSAGES, r#"Read{"file_path":"a.rs"}"#)
+            .text(
+                named(ConversationKept, Kind::KeptMessages, "Read"),
+                r#"Read{"file_path":"a.rs"}"#,
+            )
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
             .text(named(ConversationKept, Kind::KeptToolResults, "Read"), "ok")
             .add(SYSTEM, BLOCK_TOKENS)
@@ -292,18 +295,19 @@ fn first_then_compacted() {
     });
 }
 
-/// [behaviour] A kept result takes the tool of the call with its id, when
-/// both lines allow names. The sizes are the same either way.
+/// [behaviour] A kept call goes by its tool when its line allows names, and
+/// a kept result by the tool of the call with its id when both lines do. The
+/// sizes are the same either way.
 #[test]
-fn a_kept_result_goes_by_its_call() {
+fn kept_calls_and_results_go_by_their_tool() {
     start_token_meter::with_test_lend(|| {
         let connector = "mcp__0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f__search";
         // Two calls share the last id.
         let calls = [
-            ("t1", "Bash"),
-            ("t2", connector),
-            ("t3", "Bash"),
-            ("t3", "Read"),
+            ("t1", "Bash", "Bash"),
+            ("t2", connector, "other connector/search"),
+            ("t3", "Bash", "Bash"),
+            ("t3", "Read", "Read"),
         ];
         let results = [
             ("t2", "one two", Some("other connector/search")),
@@ -313,7 +317,7 @@ fn a_kept_result_goes_by_its_call() {
         ];
         let uses = calls
             .iter()
-            .map(|(id, name)| json!({"type":"tool_use","id":id,"name":name,"input":{}}));
+            .map(|(id, name, _)| json!({"type":"tool_use","id":id,"name":name,"input":{}}));
         let answers = results
             .iter()
             .map(|(id, text, _)| json!({"type":"tool_result","tool_use_id":id,"content":text}));
@@ -332,9 +336,11 @@ fn a_kept_result_goes_by_its_call() {
             let mut expected = Expected::default()
                 .text(SYSTEM, "Fixed.")
                 .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS);
-            for (_, name) in calls {
+            for (_, name, tool) in calls {
+                let tool = call_labels.then(|| tool.into());
+                let key = Key::Start(ConversationKept, Kind::KeptMessages, tool);
                 expected = expected
-                    .text(KEPT_MESSAGES, &format!("{name}{{}}"))
+                    .text(key, &format!("{name}{{}}"))
                     .add(SYSTEM, BLOCK_TOKENS);
             }
             expected = expected.add(SYSTEM, MESSAGE_TOKENS);

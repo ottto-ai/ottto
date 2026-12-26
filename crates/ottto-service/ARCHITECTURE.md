@@ -1319,9 +1319,9 @@ is counted without a name. A checked path is kept for the scan, up to 4,096
 of them before the cache starts again, and nothing is saved. A checkout that
 appears while a scan runs can be seen only by the next one.
 
-A tool result kept after a compaction takes the tool name of the call with
-its id in the same request, when both lines allow names. The walk holds the
-ids only until it ends.
+A tool call kept after a compaction goes by its tool's name. Its result takes
+the name of the call with its id in the same request, when both lines allow
+names. The walk holds the ids only until it ends.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session

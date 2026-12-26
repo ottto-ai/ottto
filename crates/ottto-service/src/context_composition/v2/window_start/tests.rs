@@ -76,6 +76,7 @@ fn names_need_readable_labels() {
             Kind::ToolFull,
             Kind::ToolListed,
             Kind::KeptToolResults,
+            Kind::KeptMessages,
             Kind::Skill,
             Kind::ServerListed,
             Kind::ServerInstructions,
@@ -94,7 +95,7 @@ fn names_need_readable_labels() {
 /// holds its copy to the same digest, so the list changes on both sides or
 /// on neither.
 const START_PART_NAMES_SHA256: &str =
-    "424401c8b0a54bb10a46a5e0ab10b2c9f519021047e59c0829ec678f78ecc353";
+    "a8e4796065b3f8c80145f8958acfa1211b4959d1b68e1a169e33c01660a25b00";
 
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
@@ -119,7 +120,9 @@ fn part_names_follow_the_shared_list() {
             let sent: Option<Box<str>> = match kind.as_str().unwrap() {
                 "server_listed" | "server_instructions" | "agent" => owner_name(raw, true),
                 // A loaded or kept tool without this name goes by a general label.
-                "tool_listed" | "tool_full" | "kept_tool_results" => checked_name(raw, true),
+                "tool_listed" | "tool_full" | "kept_tool_results" | "kept_messages" => {
+                    checked_name(raw, true)
+                }
                 "skill" => names::skill_name(raw, true)
                     .as_deref()
                     .and_then(|name| name.strip_prefix("Skill/"))
