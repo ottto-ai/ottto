@@ -54,6 +54,9 @@ pub(super) struct Hint {
     // Only a live response can let the files read go out.
     #[serde(skip)]
     file_reads: bool,
+    // Only a live response can let the large results go out.
+    #[serde(skip)]
+    large_outputs: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -128,6 +131,7 @@ impl FetchedHint {
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             instruction_paths: h.workspace_labels_explicit == Some(true),
             file_reads: h.session_days_file_reads_ok,
+            large_outputs: h.session_days_large_outputs_ok,
         });
         Ok(fetched)
     }
@@ -1540,6 +1544,8 @@ pub(super) struct Receipt {
     #[serde(skip)]
     file_reads: bool,
     #[serde(skip)]
+    large_outputs: bool,
+    #[serde(skip)]
     claude: bool,
     #[serde(skip)]
     charge_left_waiting: bool,
@@ -1847,7 +1853,7 @@ impl Receipt {
             base["config_root_id"] = json!(id);
         }
         let rows = if self.by_column {
-            s.column_rows()
+            s.column_rows(self.large_outputs)
         } else {
             s.wire_rows()
         };
@@ -2228,6 +2234,7 @@ impl Projections {
                 by_column,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 file_reads: by_column && gate.current.file_reads,
+                large_outputs: by_column && gate.current.large_outputs,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 no_names_day: gate.current.names_first_day.is_none(),
