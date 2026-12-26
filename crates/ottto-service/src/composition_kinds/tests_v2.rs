@@ -1079,6 +1079,18 @@ fn a_message_behind_a_reminder_keeps_its_own_part() {
     );
 }
 
+/// [behaviour] A message another session sent arrives marked as an
+/// addition and is written by an agent.
+#[test]
+fn a_message_from_another_session_is_by_an_agent() {
+    let mut line = sent(Some("peer"), json!("status?"));
+    line["isMeta"] = json!(true);
+    assert_eq!(
+        ids(claude_user_text(&claude(), &line)),
+        "your_prompts/by_agent"
+    );
+}
+
 /// [behaviour] Without a reminder, only the app's own two marks move a
 /// message out of what the person typed.
 #[test]
