@@ -1219,6 +1219,13 @@ earlier build goes without the table. The daily list of files read
 (`top_files`) uses the same check, and there a file outside the repository goes
 by its file name.
 
+When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
+22-column day carry two more columns, the last: how many of the row's tool
+results were above 5,000 tokens, and their tokens. A result divided over
+several commands is tested per command. A size is the reader's estimate when
+the result arrives, and it is credited to the request that carries the result.
+A day partly counted by an earlier build goes without the two columns.
+
 For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
 version never goes into a name. There is no name when that folder is not known,
@@ -1330,6 +1337,10 @@ plain: real folders from the checkout root down, no link at any step, no
 is counted without a name. A checked path is kept for the scan, up to 4,096
 of them before the cache starts again, and nothing is saved. A checkout that
 appears while a scan runs can be seen only by the next one.
+
+A tool result kept after a compaction takes the tool name of the call with
+its id in the same request, when both lines allow names. The walk holds the
+ids only until it ends.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
