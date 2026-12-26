@@ -271,7 +271,7 @@ impl GrantStore {
         excluded: bool,
         expected: Option<&BackendGrantBinding>,
     ) -> Result<bool> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         if !is_fingerprint(account_fingerprint) {
             return Err(anyhow!("account fingerprint is invalid"));
         }
@@ -299,7 +299,7 @@ impl GrantStore {
     /// Record local consent. The grant is not live until the backend binds it:
     /// `backend_create_pending` is set, so [`grant_runtime_ready`] refuses it.
     pub fn enable(&self, setup: &GrantSetup, now: OffsetDateTime) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         if !is_uuid(&setup.installation_id) {
             return Err(anyhow!("installation id is not a device uuid"));
         }
@@ -445,7 +445,7 @@ impl GrantStore {
         expected_installation_id: &str,
         rebind: Option<&RebindProposal<DailyReferenceGrant>>,
     ) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let mut state = self
             .read()?
             .ok_or_else(|| anyhow!("codex daily aggregates consent is absent"))?;
@@ -567,7 +567,7 @@ impl GrantStore {
         expected: Option<&BackendGrantBinding>,
         now: OffsetDateTime,
     ) -> Result<bool> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let Some(mut state) = self.read()? else {
             return Ok(false);
         };
@@ -613,7 +613,7 @@ impl GrantStore {
         response: &GrantResponse,
         expected_installation_id: &str,
     ) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let mut state = self
             .read()?
             .ok_or_else(|| anyhow!("codex daily aggregates consent is absent"))?;
@@ -680,7 +680,7 @@ impl GrantStore {
         success_at: Option<&str>,
         error_category: Option<&str>,
     ) -> Result<bool> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let Some(mut state) = self.read()? else {
             return Ok(false);
         };

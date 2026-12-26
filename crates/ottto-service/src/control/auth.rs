@@ -323,7 +323,7 @@ pub(super) fn provider_daily_reference_control_with_stores(
     accounts: &FileAccountStore,
     devices: &FileDeviceStore,
     grants: &crate::provider_daily_reference::GrantStore,
-    token_uses: &crate::cloud_sessions::CloudSessionControlTokenUseStore,
+    token_uses: &crate::provider_daily_reference::token_uses::CloudSessionControlTokenUseStore,
     // Read lazily: only Prepare (`true`, which may fall back to the first
     // live login) and the account privacy controls (`false`, the default
     // home's login) call it, after the token is consumed.
