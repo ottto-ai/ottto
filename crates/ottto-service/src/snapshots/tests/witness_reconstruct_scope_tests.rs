@@ -48,13 +48,15 @@ fn context_posture(item: &SnapshotItem) -> [Option<u64>; 4] {
 }
 
 /// The page as the strict (pre-binding) gate leaves it: posture cleared and
-/// withheld as unknown birth. Everything else must already be equal.
+/// withheld as unknown birth, without cache rows. Everything else must already
+/// be equal.
 fn posture_withheld(items: &[SnapshotItem]) -> serde_json::Value {
     let items = items
         .iter()
         .cloned()
         .map(|mut item| {
             clear_claude_context_posture(&mut item);
+            item.cache_observations = None;
             item.claude_file_birth_verdict = Some(ClaudeFileBirthVerdict::UnknownBirth);
             item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
             item
@@ -153,6 +155,6 @@ fn idle_verified_member_keeps_family_context_posture() {
         let _ = fs::remove_dir_all(dir);
     }
     // Same index fingerprints, only the entry's sealed-prefix tag differs:
-    // the bodies are equal except the posture fields.
+    // the bodies are equal except the posture and the cache rows.
     assert_eq!(withheld["verified"], withheld["tagged"]);
 }
