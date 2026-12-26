@@ -225,6 +225,11 @@ impl Weight {
         Some(split_weight(0, Some(tokens), held.images, false))
     }
 
+    /// The weight in tokens.
+    fn tokens(&self) -> u64 {
+        self.0.saturating_mul(TEXT_HUNDREDTHS) / 100
+    }
+
     /// The final weight, for an item that lands on several rows by itself.
     fn now(self) -> u64 {
         self.1.as_ref().and_then(Self::weigh).unwrap_or(self.0)
@@ -238,11 +243,13 @@ impl Weight {
 }
 
 // Estimated tokens per text length unit. Refit after format or model changes.
+const TEXT_HUNDREDTHS: u64 = 165;
+
 // `counted` text needs no rate: only its unit changes.
 fn split_weight(text: u64, counted: Option<u64>, images: u64, tool_search: bool) -> u64 {
-    const TEXT_HUNDREDTHS: u128 = 165;
     const TOOL_SEARCH: u128 = 67;
-    let scale = |tokens: u128| (tokens * 100 + TEXT_HUNDREDTHS / 2) / TEXT_HUNDREDTHS;
+    let rate = u128::from(TEXT_HUNDREDTHS);
+    let scale = |tokens: u128| (tokens * 100 + rate / 2) / rate;
     let text_weight = match counted {
         _ if tool_search => scale(u128::from(text) * TOOL_SEARCH),
         Some(tokens) => scale(u128::from(tokens)),
@@ -845,7 +852,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     if let Some(w) = out.counter(state, copied) {
                         w.tool_result_weighted(
                             named,
-                            [(key.clone(), length, weight.0)],
+                            [(key.clone(), length, weight.0, weight.tokens())],
                             status,
                             hidden,
                             false,
