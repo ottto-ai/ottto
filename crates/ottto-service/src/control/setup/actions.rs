@@ -4,7 +4,6 @@ use super::claims::credentials::setup_run_request_with_app_work;
 use super::claims::reserve_identity_mutation_for_app_work;
 use crate::control::api_url_with_base;
 use crate::control::append_nonce_to_claim_url;
-use crate::control::apply_telemetry_config;
 use crate::control::auth_claim_is_expired;
 use crate::control::backend_get_json;
 use crate::control::backend_post_json;
@@ -14,7 +13,6 @@ use crate::control::compiled_release_version;
 use crate::control::confirm_device_credential_preparation;
 use crate::control::control_token_validation_base_url;
 use crate::control::detect_agent_installation;
-use crate::control::emit_api_key_verification_marker;
 use crate::control::history_load;
 use crate::control::history_stores;
 use crate::control::home_path;
@@ -43,7 +41,6 @@ use crate::control::request_snapshot_sync_after_device_registration;
 use crate::control::require_authorized_local_client;
 use crate::control::require_identity_mutation_reservation;
 use crate::control::require_local_control_account;
-use crate::control::require_non_empty_field;
 use crate::control::require_request_base_matches_binding;
 use crate::control::run_verify_source_action;
 use crate::control::set_source_marker;
@@ -78,7 +75,6 @@ use crate::control::LocalConnectionBinding;
 use crate::control::LocalDaemon;
 use crate::control::MachineIdentity;
 use crate::control::RequestAuthorization;
-use crate::control::SecretString;
 use crate::control::SetupActionEvent;
 use crate::control::SetupActionResult;
 use crate::control::SetupRunActionApiResponse;
@@ -100,7 +96,6 @@ pub(in crate::control) mod pi_sessions;
 pub(in crate::control) mod smoke;
 pub(in crate::control) mod verification;
 
-#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
 pub(in crate::control) fn telemetry_control(
     daemon: &LocalDaemon,
     action: TelemetryControlAction,
@@ -109,8 +104,6 @@ pub(in crate::control) fn telemetry_control(
     api_base_url: Option<String>,
     key_id: Option<String>,
     organization_id: Option<String>,
-    otlp_endpoint: Option<String>,
-    ingest_key: Option<SecretString>,
 ) -> Result<ControlResult, LocalApiError> {
     telemetry_control_with_detector(
         daemon,
@@ -120,13 +113,11 @@ pub(in crate::control) fn telemetry_control(
         api_base_url,
         key_id,
         organization_id,
-        otlp_endpoint,
-        ingest_key,
         &detect_agent_installation,
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "12 args; no options struct yet")]
+#[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
 pub(in crate::control) fn telemetry_control_with_detector(
     daemon: &LocalDaemon,
     action: TelemetryControlAction,
@@ -142,17 +133,9 @@ pub(in crate::control) fn telemetry_control_with_detector(
     api_base_url: Option<String>,
     key_id: Option<String>,
     organization_id: Option<String>,
-    otlp_endpoint: Option<String>,
-    ingest_key: Option<SecretString>,
     detector: &dyn Fn(&SourceKind) -> AgentInstallationDetection,
 ) -> Result<ControlResult, LocalApiError> {
     let mut key_id = key_id;
-    if source == SourceKind::Codex && matches!(action, TelemetryControlAction::EnableTelemetry) {
-        return Err(LocalApiError::InvalidRequest(
-            "Ottto Codex live telemetry is disabled; local session import remains available"
-                .to_string(),
-        ));
-    }
     if !matches!(source, SourceKind::Codex | SourceKind::ClaudeCode) {
         return Err(LocalApiError::InvalidRequest(
             "telemetry control supports codex and claude_code only".to_string(),
@@ -162,35 +145,19 @@ pub(in crate::control) fn telemetry_control_with_detector(
     let token_validation_base_url = control_token_validation_base_url(api_base_url.as_deref())?;
     validate_control_token_fresh(&control_token, &action, &source)?;
 
-    match &action {
-        TelemetryControlAction::EnableTelemetry => {
-            require_non_empty_field(key_id.as_deref(), "key_id")?;
-            require_non_empty_field(organization_id.as_deref(), "organization_id")?;
-            require_non_empty_field(otlp_endpoint.as_deref(), "otlp_endpoint")?;
-            let Some(secret) = ingest_key.as_ref() else {
-                return Err(LocalApiError::InvalidRequest(
-                    "enable_telemetry requires ingest_key".to_string(),
-                ));
-            };
-            require_non_empty_field(Some(secret.expose_secret()), "ingest_key")?;
-        }
-        TelemetryControlAction::DisableTelemetry => {
-            // Older installs, manually repaired installs, or installs that lost the
-            // key index can still have local agent config patched to the Ottto
-            // relay even though there is no indexed ingest key id to revoke.
-            // Disabling live telemetry must still remove that local config; key
-            // deletion is best-effort and only possible when the caller knows the
-            // key id.
-            if key_id
-                .as_deref()
-                .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(LocalApiError::InvalidRequest(
-                    "key_id must not be empty when provided".to_string(),
-                ));
-            }
-        }
-        TelemetryControlAction::Status => {}
+    // Older installs, manually repaired installs, or installs that lost the
+    // key index can still have local agent config patched to the Ottto relay
+    // even though there is no indexed ingest key id to revoke. Disabling live
+    // telemetry must still remove that local config; key deletion is
+    // best-effort and only possible when the caller knows the key id.
+    if action == TelemetryControlAction::DisableTelemetry
+        && key_id
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(LocalApiError::InvalidRequest(
+            "key_id must not be empty when provided".to_string(),
+        ));
     }
 
     let claims = validate_control_token_with_backend(
@@ -202,20 +169,15 @@ pub(in crate::control) fn telemetry_control_with_detector(
     let _binding_lock = lock_setup_run_binding();
     require_identity_mutation_reservation(None)?;
     require_local_control_account(&claims, &FileAccountStore::default(), "telemetry control")?;
-    if matches!(
-        action,
-        TelemetryControlAction::Status | TelemetryControlAction::DisableTelemetry
-    ) {
-        let device = FileDeviceStore::default()
-            .load()
-            .map_err(|_| LocalApiError::LocalClientNotTrusted)?
-            .ok_or(LocalApiError::LocalClientNotTrusted)?;
-        if device.device_id.trim().is_empty()
-            || claims.device_id.as_deref() != Some(device.device_id.as_str())
-            || key_id != claims.key_id
-        {
-            return Err(LocalApiError::LocalClientNotTrusted);
-        }
+    let device = FileDeviceStore::default()
+        .load()
+        .map_err(|_| LocalApiError::LocalClientNotTrusted)?
+        .ok_or(LocalApiError::LocalClientNotTrusted)?;
+    if device.device_id.trim().is_empty()
+        || claims.device_id.as_deref() != Some(device.device_id.as_str())
+        || key_id != claims.key_id
+    {
+        return Err(LocalApiError::LocalClientNotTrusted);
     }
     if let (Some(expected), Some(observed)) = (
         claims.organization_id.as_deref(),
@@ -231,80 +193,21 @@ pub(in crate::control) fn telemetry_control_with_detector(
     }
 
     let installation = match action {
-        TelemetryControlAction::EnableTelemetry | TelemetryControlAction::Status => {
-            Some(detector(&source))
-        }
+        TelemetryControlAction::Status => Some(detector(&source)),
         TelemetryControlAction::DisableTelemetry => None,
     };
-    if matches!(action, TelemetryControlAction::EnableTelemetry)
-        && installation
-            .as_ref()
-            .is_some_and(|detected| !detected.installed)
-    {
-        return Ok(ControlResult {
-            requires_restart: false,
-            key_id,
-            action,
-            source: source.clone(),
-            status: ControlResultStatus::NeedsAttention,
-            message: StableMessage {
-                code: "agent_not_installed".to_string(),
-                text: format!(
-                    "Install {} first - we'll wait.",
-                    source_display_name(&source)
-                ),
-            },
-            config_preview: None,
-            installation,
-        });
-    }
 
-    match &action {
-        TelemetryControlAction::EnableTelemetry => {
-            let key_id = key_id
-                .as_deref()
-                .expect("enable key_id validated before backend call");
-            let secret = ingest_key
-                .as_ref()
-                .expect("enable ingest_key validated before backend call");
+    if action == TelemetryControlAction::DisableTelemetry {
+        remove_telemetry_config(daemon, &source)?;
+        if let Some(key_id) = key_id.as_deref() {
             TelemetryKeyStore::production()
-                .save(&source, key_id, secret.expose_secret())
+                .delete(&source, key_id)
                 .map_err(|error| {
                     LocalApiError::LocalOperationFailed(format!(
-                        "telemetry key storage failed: {error}"
+                        "telemetry key removal failed: {error}"
                     ))
                 })?;
-            if let Err(error) = apply_telemetry_config(daemon, &source) {
-                let _ = TelemetryKeyStore::production().delete(&source, key_id);
-                return Err(error);
-            }
-            let otlp_endpoint = otlp_endpoint
-                .as_deref()
-                .expect("enable otlp_endpoint validated before backend call");
-            if let Err(error) = emit_api_key_verification_marker(
-                otlp_endpoint,
-                secret.expose_secret(),
-                &source,
-                key_id,
-                organization_id.as_deref(),
-            ) {
-                let _ = remove_telemetry_config(daemon, &source);
-                return Err(error);
-            }
         }
-        TelemetryControlAction::DisableTelemetry => {
-            remove_telemetry_config(daemon, &source)?;
-            if let Some(key_id) = key_id.as_deref() {
-                TelemetryKeyStore::production()
-                    .delete(&source, key_id)
-                    .map_err(|error| {
-                        LocalApiError::LocalOperationFailed(format!(
-                            "telemetry key removal failed: {error}"
-                        ))
-                    })?;
-            }
-        }
-        TelemetryControlAction::Status => {}
     }
 
     if matches!(action, TelemetryControlAction::Status) && key_id.is_none() {
@@ -315,9 +218,8 @@ pub(in crate::control) fn telemetry_control_with_detector(
             })?;
     }
 
-    let requires_restart = matches!(action, TelemetryControlAction::EnableTelemetry)
-        || (source == SourceKind::Codex
-            && matches!(action, TelemetryControlAction::DisableTelemetry));
+    let requires_restart =
+        source == SourceKind::Codex && action == TelemetryControlAction::DisableTelemetry;
     Ok(ControlResult {
         requires_restart,
         key_id,
@@ -761,10 +663,6 @@ pub(in crate::control) fn setup_action_execution_error_detail(
             "manual_fence_review_required",
             "Setup needs manual config review before it can continue.".to_string(),
         ),
-        LocalApiError::CloudSessionCleanupRequired => (
-            "cloud_session_cleanup_required",
-            error.to_string(),
-        ),
         LocalApiError::IdentityMutationInProgress => (
             "identity_mutation_in_progress",
             error.to_string(),
@@ -1172,7 +1070,7 @@ fn run_install_source_action(
     let patch = match source_kind {
         SourceKind::Codex => reconcile_codex_source_off()?,
         SourceKind::ClaudeCode => {
-            patch_claude_code_settings_with_relay_base(machine, &relay_base_url, false)?
+            patch_claude_code_settings_with_relay_base(machine, &relay_base_url)?
         }
         SourceKind::Pi => unreachable!("Pi install actions do not patch OTLP config"),
     };

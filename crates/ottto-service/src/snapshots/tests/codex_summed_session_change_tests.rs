@@ -186,66 +186,10 @@ impl Drop for Later {
     }
 }
 
-/// A settled summed session changes after its sum was sent, by `change`, and
-/// the counts of that sum are not saved. The walk completes and counts each of its `losses` files as not fully counted.
-/// The earlier files stay accepted, and no usage is replayed or sent, now or on
-/// the next walk.
-fn assert_change_is_disclosed(losses: usize, change: impl FnOnce(&Corpus, &[PathBuf; 2])) {
-    let _lock = DECODER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = Corpus::new();
-    let (paths, session, index) = settled_reverted_session(&c);
-    let mut index = without_sent_counts(&session, index);
-    let files = serde_json::to_value(&index.files).unwrap();
-    let accepted = index.accepted_snapshot_fingerprints.clone();
-    change(&c, &paths);
-    let _later = Later::read_is_due();
-    for walk in 1..=2 {
-        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
-        let before = joined_count("changed_after_sent");
-        let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
-        assert!(posts.is_empty(), "walk {walk}: nothing is sent");
-        assert_eq!(consumed, 0, "walk {walk}: no usage is replayed");
-        assert_eq!(
-            (
-                scan.census_complete,
-                scan.unreadable_path_count,
-                scan.ownership_incomplete_file_count,
-                scan.terminal_ownership_incomplete_file_count
-            ),
-            (true, 0, losses, losses),
-            "walk {walk}"
-        );
-        assert_eq!(joined_count("changed_after_sent"), before + 1, "walk {walk}");
-        assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
-        assert_eq!(next.accepted_snapshot_fingerprints, accepted);
-        index = ScanIndex::load(session.path()).unwrap();
-    }
-}
-
 /// `path`'s rollout with one more request, as the provider would archive it.
 fn grown_archive(path: &Path) -> Vec<u8> {
     let plain = zstd::stream::decode_all(fs::File::open(path).unwrap()).unwrap();
     codex_rollout_carry::codex_archive_bytes(&[plain, turn(4).into_bytes()].concat())
-}
-
-/// [regress] [money] One file grew after the session's sum was sent.
-#[test]
-fn grown_summed_session_is_disclosed_and_the_walk_completes() {
-    assert_change_is_disclosed(2, |_, paths| {
-        fs::write(&paths[1], grown_archive(&paths[1])).unwrap();
-    });
-}
-
-/// [regress] [money] The person went back again after the session's sum was
-/// sent, so a file the sum never read joined it.
-#[test]
-fn summed_session_with_a_new_file_is_disclosed_and_the_walk_completes() {
-    assert_change_is_disclosed(3, |c, paths| {
-        let name = format!("rollout-2026-10-07T09-02-00-{MAIN}_{SIDE}.jsonl.zst");
-        fs::write(c.sessions.join(name), grown_archive(&paths[1])).unwrap();
-    });
 }
 
 /// [money] A settled summed session lost one file and another one grew. That
@@ -857,20 +801,28 @@ fn assert_summed_once_more(c: &Corpus, session: &StateV2ColdSession, requests: u
 
 /// [regress] [money] A summed session goes on, and all its files are compressed
 /// again: it is summed again from every file's first line and replaces its own
-/// body. While a file is plain the session is held as before.
+/// body. While a file is plain the session is held as before. A session summed
+/// by an earlier version, which saved no counts, does the same, and its new sum
+/// saves them.
 #[test]
 fn continued_summed_session_is_summed_again_once_compressed() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (case, requests) in [
-        ("first file", 6),
-        ("second file", 6),
-        ("a third file", 7),
-        ("a line without usage", 5),
+    for (case, requests, older) in [
+        ("first file", 6, false),
+        ("second file", 6, false),
+        ("a third file", 7, false),
+        ("a line without usage", 5, false),
+        ("first file", 6, true),
+        ("second file", 6, true),
+        ("a third file", 7, true),
     ] {
         let c = Corpus::new();
-        let (paths, session, index) = settled_reverted_session(&c);
+        let (paths, session, mut index) = settled_reverted_session(&c);
+        if older {
+            index = without_sent_counts(&session, index);
+        }
         let last = if case == "first file" { 3 } else { 4 };
         let more = turn(last).replace("T10:00:00Z", "T10:03:00Z");
         match case {
@@ -912,19 +864,112 @@ fn continued_summed_session_is_summed_again_once_compressed() {
             );
         }
         assert_eq!(joined_count("summed_again"), again + 1, "{case}");
+        let saved = ScanIndex::load(session.path()).unwrap();
+        assert!(
+            saved.files.values().all(|entry| entry.codex_sent_counts.is_some()),
+            "{case}: the counts are saved"
+        );
     }
+}
+
+/// [money] A session summed by an earlier version is not read because of its
+/// age: nothing is read or sent while its files are as that sum read them.
+#[test]
+fn older_summed_session_that_did_not_go_on_is_not_read() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (_, session, index) = settled_reverted_session(&c);
+    without_sent_counts(&session, index);
+    let _later = Later::read_is_due();
+    for walk in 1..=2 {
+        let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+        assert_eq!(
+            (
+                posts.len(),
+                consumed,
+                scan.census_complete,
+                scan.ownership_incomplete_file_count
+            ),
+            (0, 0, true, 0),
+            "walk {walk}"
+        );
+    }
+}
+
+/// [money] A file with requests the session already has joins an earlier
+/// version's sum. The session is read once and refused: nothing is sent, the
+/// saved records stay, and the refusal is counted.
+#[test]
+fn older_session_with_a_repeated_request_is_refused_and_counted() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, index) = settled_reverted_session(&c);
+    let index = without_sent_counts(&session, index);
+    let name = format!("rollout-2026-10-07T09-02-00-{MAIN}_{SIDE}.jsonl.zst");
+    fs::write(c.sessions.join(name), grown_archive(&paths[1])).unwrap();
+    let _later = Later::read_is_due();
+    let refused = joined_count("sum_refused");
+    let (next, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert!(posts.is_empty() && consumed > 0);
+    assert!(scan.census_complete && scan.ownership_incomplete_file_count >= 3);
+    assert_eq!(joined_count("sum_refused"), refused + 1);
+    assert_eq!(
+        serde_json::to_value(&next.files).unwrap(),
+        serde_json::to_value(&index.files).unwrap()
+    );
+    assert_eq!(
+        next.accepted_snapshot_fingerprints,
+        index.accepted_snapshot_fingerprints
+    );
+}
+
+/// [money] An earlier version's sum has no counts to compare with, so the new
+/// sum of a session that went on replaces it also when it counts less. That
+/// happens once: the new sum saved its counts, so a lower one after it is held.
+#[test]
+fn older_sum_is_replaced_once_and_then_protected() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, index) = settled_reverted_session(&c);
+    without_sent_counts(&session, index);
+    larger_with_less_usage(&paths[1], 2);
+    let first = Later::read_is_due();
+    assert_summed_once_more(&c, &session, 4, "older");
+    drop(first);
+    larger_with_less_usage(&paths[0], 1);
+    let _later = Later::by(3 * sampled_audit::GROWTH_FULL_INTERVAL);
+    let lower = joined_count("lower_sum_held");
+    let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert_eq!((posts.len(), scan.census_complete), (0, true));
+    assert!(consumed > 0 && scan.ownership_incomplete_file_count >= 2);
+    assert_eq!(joined_count("lower_sum_held"), lower + 1);
 }
 
 /// [money] No read, and the session stays held as not fully counted: a file was
 /// only touched, or one grew while another one is smaller than its sum read it.
+/// The same holds for the sum of an earlier version, which saved no counts.
 #[test]
 fn touched_or_shortened_summed_session_is_not_read() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for case in ["touched", "one file smaller"] {
+    for (case, older) in [
+        ("touched", false),
+        ("one file smaller", false),
+        ("touched", true),
+        ("one file smaller", true),
+    ] {
         let c = Corpus::new();
-        let (paths, session, _) = settled_reverted_session(&c);
+        let (paths, session, index) = settled_reverted_session(&c);
+        if older {
+            without_sent_counts(&session, index);
+        }
         if case == "touched" {
             let file = fs::File::options().write(true).open(&paths[1]).unwrap();
             let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
@@ -974,17 +1019,24 @@ fn larger_with_less_usage(path: &Path, keep: usize) {
 
 /// [money] Larger files that count less than the last sum sent are read once
 /// and not sent: the last file lost a request, the first file lost all its
-/// usage, every file did, or the sum is above the accepted one and below one
-/// whose answer was lost. The saved records stay, the count says so, and the
+/// usage, every file did, also when an earlier version made the last sum and
+/// saved no counts, or the sum is above the accepted one and below one whose
+/// answer was lost. The saved records stay, the count says so, and the
 /// files are not read again within six hours, also not after a restart.
 #[test]
 fn lower_sum_of_a_continued_session_is_held() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for case in ["last file", "first file", "every file", "lost answer"] {
+    for case in [
+        "last file",
+        "first file",
+        "every file",
+        "every file, older sum",
+        "lost answer",
+    ] {
         let c = Corpus::new();
-        let (paths, session, _) = settled_reverted_session(&c);
+        let (paths, session, index) = settled_reverted_session(&c);
         let _later = Later::read_is_due();
         match case {
             "last file" => larger_with_less_usage(&paths[1], 2),
@@ -993,7 +1045,10 @@ fn lower_sum_of_a_continued_session_is_held() {
                 let more = turn(4).replace("T10:00:00Z", "T10:03:00Z");
                 compress_again(&resume_compressed(&paths[1], &more));
             }
-            "every file" => {
+            "every file" | "every file, older sum" => {
+                if case != "every file" {
+                    without_sent_counts(&session, index);
+                }
                 larger_with_less_usage(&paths[0], 0);
                 larger_with_less_usage(&paths[1], 0);
             }
