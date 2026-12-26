@@ -96,6 +96,9 @@ pub(super) fn page_under(
 /// a first prompt (a keyed template and its label) and a skill (a keyed id, its
 /// label and the activity summary).
 fn write_root_material(c: &mut Corpus, prompt: &str) -> PathBuf {
+    write_root_titled(c, prompt, "Synthetic title")
+}
+fn write_root_titled(c: &mut Corpus, prompt: &str, title: &str) -> PathBuf {
     let repository = c.base.join("synthetic-repo");
     std::fs::create_dir_all(&repository).unwrap();
     let status = std::process::Command::new("git")
@@ -115,7 +118,7 @@ fn write_root_material(c: &mut Corpus, prompt: &str) -> PathBuf {
     let text = [
         json!({"type":"user","sessionId":ROOT,"timestamp":AT,"cwd":cwd,
             "message":{"role":"user","content":prompt}}),
-        json!({"timestamp":AT,"sessionId":ROOT,"summary":"Synthetic title","cwd":cwd}),
+        json!({"timestamp":AT,"sessionId":ROOT,"summary":title,"cwd":cwd}),
         link(ROOT, AT, 0),
         response,
     ]
@@ -431,6 +434,72 @@ fn flipped_policy_tail_places_money_like_a_full() {
                 );
             }
         }
+    });
+}
+
+/// [money] A title with the shape of a key, on the corpus of the test above
+/// (two accounts placed, a side call, an evidence gap). The Full without the
+/// title equals in usage, cost and placement a Full with the rule off, and a
+/// Tail after a parse with the rule off equals the Full.
+#[cfg(unix)]
+#[test]
+fn a_title_with_a_key_shape_moves_no_usage_cost_or_placement() {
+    if !crate::heap_layout_bound::layout_supported() {
+        println!("KEY_SHAPE_MONEY UNEXECUTED: native retained layout unavailable");
+        return;
+    }
+    with_e2(|| {
+        let mode = start_of("", true);
+        // Made here, so that the repository holds no such text.
+        let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
+        let page = |c: &Corpus, rule: bool| {
+            let scanner = E2ScanFixture::with_identity_capture(true);
+            let index = scanner.routed(ScanIndex::default(), &c.base);
+            crate::snapshots::state_v2::seed_job_fixture_cutoff(&index);
+            let build = || {
+                let mut page = page_under(c, &scanner, index, mode);
+                settle(c, &mut page, mode);
+                page
+            };
+            let page = if rule {
+                build()
+            } else {
+                crate::key_shapes::without_the_rule(build)
+            };
+            (scanner, page)
+        };
+        let (mut c, _) = claude_corpus("progressive_response");
+        let path = write_root_titled(&mut c, JOB_PROMPT, &title);
+        evidence_gap(&mut c, false);
+        resumed_session(&mut c, false);
+        cold_session(&mut c, false);
+        let (scanner, warm) = page(&c, false);
+        claude_change(&c, &path, "progressive_response");
+        second_account(&c, &path);
+        side_call(&c);
+        evidence_gap(&mut c, true);
+        resumed_session(&mut c, true);
+        cold_session(&mut c, true);
+        input_clock(&path);
+
+        let mut tail = page_under(&c, &scanner, warm.index.clone(), mode);
+        settle(&c, &mut tail, mode);
+        assert_eq!(tail.modes, (0, 4, 0));
+        let tail = routed(&tail, mode.policy);
+        let full = routed(&page(&c, true).1, mode.policy);
+        let rule_off = routed(&page(&c, false).1, mode.policy);
+        assert_eq!(
+            rule_off.snapshots[ROOT]["session_display_name"],
+            json!(title)
+        );
+        for route in [&full, &tail] {
+            assert!(!route.snapshots[ROOT].to_string().contains("api_key"));
+        }
+        assert_placement_equivalent(&rule_off, &full);
+        let mut differences = Vec::new();
+        entity_differences(&rule_off, &full, &mut differences);
+        assert!(differences.is_empty(), "{differences:?}");
+        assert_equivalent(&full, &tail);
     });
 }
 
