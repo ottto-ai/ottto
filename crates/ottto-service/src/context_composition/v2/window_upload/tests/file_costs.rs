@@ -3,6 +3,7 @@ use super::*;
 use crate::context_counter::files::{tests::previous, Costs, Name, Parent, Place, ResultFiles};
 use crate::context_counter::{Charge, Usage};
 use columns::tests::decode;
+use serial_test::serial;
 
 fn named(path: &str) -> Name {
     Name(None, Some(path.into()), Some("rs".into()))
@@ -245,6 +246,59 @@ fn both_forms_hold_every_read_and_its_size_by_type() {
         super::super::file_costs::cut(&costs, false, PIECE_BYTES, EXPANDED_BYTES, 80).unwrap();
     assert!(!bare.to_string().contains("told.rs"));
     assert_eq!(bare[0], 4);
+}
+
+#[test]
+#[serial]
+fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
+    use crate::context_composition::v2::file::plain_name;
+    // Made here, so that the repository holds no such text.
+    let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let home = crate::snapshot_sync::home_dir().unwrap();
+    let user = home.file_name().unwrap().to_str().unwrap();
+    let home = home.to_str().unwrap();
+    let refused = [
+        format!("keys/{key}.rs"),
+        format!("teams/{user}/notes.rs"),
+        // No part equals the user's name: these hold the home folder's path.
+        format!("copy{home}2/notes.rs"),
+        format!("logs/{}2/notes.rs", home.replace('/', "-")),
+    ];
+    for path in [&refused[0], &refused[1], &refused[3]] {
+        assert!(plain_name(path).is_some(), "only the last check refuses it");
+    }
+    let mut day = rows(1, 1);
+    let mut costs = Costs::default();
+    costs.add(named("told.rs"), parent(), [1, 400, 0, 0, 0, 9]);
+    for path in &refused {
+        // Large enough to be named in both forms.
+        costs.add(named(path), parent(), [1, 350, 0, 0, 0, 5]);
+    }
+    let costs: Costs = serde_json::from_value(json!(costs)).unwrap();
+    for path in &refused {
+        assert!(costs.entries.contains_key(&named(path)));
+    }
+    day.file_costs = Some(costs);
+    let (_, state) = counted();
+    for wide in [true, false] {
+        let body = send(&state.counts[0], &day, wide, true, false);
+        let text = body.to_string();
+        for hidden in refused.iter().chain([&key]) {
+            assert!(!text.contains(hidden.as_str()), "{wide}");
+        }
+        assert!(text.contains("told.rs"));
+        let row = if wide {
+            json!([
+                "file", "unknown", null, null, null, "rs", null, null, null, null, 4, 1400, 0, 0,
+                0, 0
+            ])
+        } else {
+            json!([null, "rs", 4, 1400])
+        };
+        let table = body[0]["file_reads"].as_array().unwrap();
+        assert!(table.contains(&row), "{wide}");
+        assert_eq!(table.len(), 2);
+    }
 }
 
 #[test]
