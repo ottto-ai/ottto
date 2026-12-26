@@ -67,7 +67,6 @@ impl Pin {
         self.tail = checkpoint.tail;
         self.waiting = false;
         self.done = checkpoint.status == Status::Done;
-        self.mismatch = false;
     }
 }
 
@@ -179,7 +178,6 @@ fn reconcile_pins(
                         mtime: checkpoint.mtime,
                         waiting: false,
                         done: checkpoint.status == Status::Done,
-                        mismatch: false,
                         last_seen: checkpoint.last_seen,
                         first_seen: checkpoint.created,
                         unscoped: false,
@@ -481,9 +479,6 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 if pin.settled(&file) {
-                    if pin.mismatch {
-                        stats.count("compressed_mismatch", 1);
-                    }
                     continue;
                 }
             }
@@ -636,7 +631,6 @@ pub(super) fn run_source_inner(
                         mtime: file.stamp,
                         waiting: false,
                         done: false,
-                        mismatch: false,
                         last_seen: today,
                         // First seen by the install run when it found it.
                         first_seen: now_secs,
@@ -1798,7 +1792,7 @@ fn read_file(
     {
         stats.count("compressed_mismatch", 1);
         if let Some(pin) = index.files.get_mut(&item.key) {
-            pin.settle(&item.found, true);
+            pin.settle(&item.found);
         }
         return Ok(None);
     }
@@ -1899,7 +1893,7 @@ fn read_file(
         {
             stats.count("compressed_held", 1);
             if let Some(pin) = index.files.get_mut(&item.key) {
-                pin.settle(&item.found, false);
+                pin.settle(&item.found);
             }
             return Ok(None);
         }

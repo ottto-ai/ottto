@@ -1713,11 +1713,10 @@ impl Pin {
         self.done && (self.dev, self.ino) == file.identity && self.mtime == file.stamp
     }
 
-    fn settle(&mut self, file: &Found, mismatch: bool) {
+    fn settle(&mut self, file: &Found) {
         (self.dev, self.ino) = file.identity;
         self.mtime = file.stamp;
         self.done = true;
-        self.mismatch = mismatch;
     }
 
     fn blocked(&self) -> bool {

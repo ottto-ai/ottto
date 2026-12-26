@@ -326,14 +326,11 @@ fn a_compressed_tail_must_keep_the_committed_start_and_end() {
         assert_eq!(run().windows["compressed_mismatch"], 1);
         assert_eq!(env.scope(CODEX).files["a.jsonl"].offset, old);
         assert_not_opened_again(run);
-        assert_eq!(run().windows["compressed_mismatch"], 1);
     }
     archive(&path, &(body(&lines) + &tail));
     let read = run();
     assert_eq!((read.bytes_new, read.bytes_repair), (tail.len() as u64, 0));
-    let quiet = run();
-    assert_eq!(quiet.files_read, 0);
-    assert!(!quiet.windows.contains_key("compressed_mismatch"));
+    assert_eq!(run().files_read, 0);
     env.cleanup();
 }
 
