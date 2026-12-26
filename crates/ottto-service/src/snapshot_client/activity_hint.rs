@@ -60,6 +60,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
     hint.session_days_file_reads_ok = flag("session_days_file_reads_ok") == Some(true);
+    hint.session_days_file_costs_ok = flag("session_days_file_costs_ok") == Some(true);
     hint.session_days_large_outputs_ok = flag("session_days_large_outputs_ok") == Some(true);
     hint.session_days_token_types_ok = value
         .get("session_days_token_types_ok")
@@ -188,11 +189,13 @@ mod tests {
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             value["session_days_file_reads_ok"] = flag.clone();
+            value["session_days_file_costs_ok"] = flag.clone();
             value["session_days_large_outputs_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
             assert_eq!(hint.session_days_file_reads_ok, flag == true);
+            assert_eq!(hint.session_days_file_costs_ok, flag == true);
             assert_eq!(hint.session_days_large_outputs_ok, flag == true);
         }
         value["session_days_skills_cache_ok"] = json!(false);

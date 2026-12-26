@@ -52,14 +52,7 @@ pub(super) fn projected_sums(sums: &DaySums, claude: bool, withheld: bool, rich:
         },
     );
     if withheld {
-        sums.fold_files(0, 0);
-    } else {
-        // Without its path a file counts under its type when the rows are folded.
-        for (path, ..) in sums.files.iter_mut().flatten() {
-            *path = path
-                .take()
-                .filter(|path| !crate::key_shapes::holds_key(path));
-        }
+        sums.mask_files();
     }
     sums
 }

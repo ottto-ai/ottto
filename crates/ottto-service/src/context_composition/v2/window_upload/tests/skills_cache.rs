@@ -1492,7 +1492,18 @@ fn names_with_a_key_shape_are_hidden_and_every_amount_stays() {
     // As a request is made: what has no path is folded by type.
     let sent = |sums: &DaySums| {
         let mut sums = projected_sums(sums, true, false, true);
-        sums.fold_files(200, 300);
+        let mut piece = Piece {
+            envelope: json!({"rows":[]}),
+            rows: Vec::new(),
+            growth: 0,
+            expanded: 0,
+        };
+        Receipt {
+            file_reads: true,
+            instruction_paths: true,
+            ..Default::default()
+        }
+        .fit_files(&mut piece, &mut sums, true);
         sums
     };
     let file = |path: Option<String>, reads, tokens| {

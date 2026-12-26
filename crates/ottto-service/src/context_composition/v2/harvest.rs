@@ -944,7 +944,13 @@ pub(super) fn run_for_device(
         let cutoff = history.and(ready);
         // Refusals from before this source's pass belong to no pass.
         crate::composition_kinds::names::take_refused();
+        let _ = crate::context_counter::files::take_limits();
         let mut stats = run_with_import(&mut run, source, &roots, target, cutoff, ready);
+        for (key, n) in crate::context_counter::files::take_limits() {
+            if n > 0 {
+                stats.count(key, n);
+            }
+        }
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
         if no_target {
@@ -1590,8 +1596,8 @@ pub(super) struct SourceStats {
     /// reported written for them.
     pub(super) upload_payload_bytes: u64,
     pub(super) upload_rows_written: u64,
-    /// File paths looked up on disk for their repository (a path met again
-    /// is not, while the cache holds it).
+    /// File paths looked up on disk: for their repository, and outside it for
+    /// being there (a path met again is not, while the cache holds it).
     pub(super) name_paths_checked: u64,
     /// Lookups of a file's checkout not made because the scan was at its
     /// limit of checkouts (such a file keeps at most its bare name, for good).
