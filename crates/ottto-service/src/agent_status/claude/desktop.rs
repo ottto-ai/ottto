@@ -285,16 +285,16 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         }
     }
 
-    note_copied_sessions_left_out(nameable.count());
+    let left_out_by_account = nameable
+        .map(|(session_id, builder, _)| (session_id, builder.account_uuid.clone()))
+        .collect();
     ClaudeDesktopScan {
         observations,
-        pairs: claude_desktop_qualified_pairs(pair_builders),
+        pairs: ClaudeDesktopPairs {
+            left_out_by_account,
+            ..claude_desktop_qualified_pairs(pair_builders)
+        },
     }
-}
-
-/// Every reading of a copied session names its account.
-fn note_copied_sessions_left_out(count: usize) {
-    crate::agent_status::collect::note_plan_readings_left_out(count, count);
 }
 
 /// Returns only duplicated Desktop session IDs. A session is attributed when
@@ -704,11 +704,11 @@ pub(in crate::agent_status) fn claude_desktop_qualified_pairs(
     owned_duplicates.retain(|(session_id, index, _)| {
         pairs[*index].observation.source_session_id.as_deref() != Some(session_id.as_str())
     });
-    note_copied_sessions_left_out(
-        owned_duplicates
-            .len()
-            .saturating_sub(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX),
-    );
+    let left_out_by_pair = owned_duplicates
+        .iter()
+        .skip(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+        .map(|(session_id, index, _)| (session_id.clone(), pairs[*index].binding.clone()))
+        .collect();
     let duplicate_sessions = owned_duplicates
         .into_iter()
         .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
@@ -724,6 +724,8 @@ pub(in crate::agent_status) fn claude_desktop_qualified_pairs(
     ClaudeDesktopPairs {
         pairs,
         duplicate_sessions,
+        left_out_by_account: Vec::new(),
+        left_out_by_pair,
     }
 }
 
@@ -794,6 +796,96 @@ pub(in crate::agent_status) fn claude_desktop_pair_observation(
     })
 }
 
+/// The account/organization pairs and the sessions these uploads name.
+fn claude_uploaded_pairs_and_sessions(
+    uploads: &[AgentStatusSnapshot],
+) -> (BTreeSet<ClaudeStrongBinding>, BTreeSet<&str>) {
+    let exact_binding = |account: Option<&String>, organization: Option<&String>| {
+        ClaudeStrongBinding::new(account?.as_str(), organization?.as_str())
+    };
+    let mut pairs = BTreeSet::new();
+    let mut sessions = BTreeSet::new();
+    for snapshot in uploads {
+        if let Some(account) = snapshot.account.as_ref() {
+            pairs.extend(exact_binding(
+                account.account_identifier_hash.as_ref(),
+                account.organization_identifier_hash.as_ref(),
+            ));
+        }
+        for observation in &snapshot.plan_observations {
+            pairs.extend(exact_binding(
+                observation.account_identifier_hash.as_ref(),
+                observation.organization_identifier_hash.as_ref(),
+            ));
+            sessions.extend(observation.source_session_id.as_deref());
+        }
+    }
+    (pairs, sessions)
+}
+
+/// How many Desktop sessions have a reading that a limit kept out of this
+/// pass's uploads, each once. `uploads` are the rows before the pair status,
+/// `pair_status` the one sent, if any.
+///
+/// - By account: a copied session above the limit, when its account's own
+///   Desktop reading is uploaded; its reading would have gone beside it.
+/// - By pair: a copied session of a pair `uploads` do not cover, above the
+///   limit or without room in the pair status.
+/// - A pair `uploads` do not cover and the pair status does not carry.
+///
+/// A copied session that is sent by the other way does not count. A pair does,
+/// also when its session is sent: that reading does not name the pair.
+fn claude_desktop_sessions_left_out(
+    desktop: &ClaudeDesktopPairs,
+    uploads: &[AgentStatusSnapshot],
+    pair_status: Option<&AgentStatusSnapshot>,
+) -> usize {
+    let (covered, mut sent) = claude_uploaded_pairs_and_sessions(uploads);
+    let (sent_pairs, pair_status_sessions) =
+        claude_uploaded_pairs_and_sessions(pair_status.map_or(&[], std::slice::from_ref));
+    sent.extend(pair_status_sessions);
+    let accounts = uploads
+        .iter()
+        .flat_map(|snapshot| &snapshot.plan_observations)
+        .filter(|reading| {
+            reading.evidence_method.as_deref() == Some("claude_desktop_session_bucket")
+        })
+        .filter_map(|reading| reading.account_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    let by_account = desktop
+        .left_out_by_account
+        .iter()
+        .filter(|(_, account_id)| accounts.contains(account_id.as_str()))
+        .map(|(session_id, _)| session_id.as_str());
+    let by_pair = desktop
+        .duplicate_sessions
+        .iter()
+        .filter_map(|copied| {
+            let session_id = copied.observation.source_session_id.as_deref()?;
+            Some((session_id, &copied.binding))
+        })
+        .chain(
+            desktop
+                .left_out_by_pair
+                .iter()
+                .map(|(session_id, binding)| (session_id.as_str(), binding)),
+        )
+        .filter(|(_, binding)| !covered.contains(*binding))
+        .map(|(session_id, _)| session_id);
+    let mut left_out = by_account
+        .chain(by_pair)
+        .filter(|session_id| !sent.contains(session_id))
+        .collect::<BTreeSet<_>>();
+    left_out.extend(
+        desktop
+            .pairs
+            .iter()
+            .filter(|pair| !covered.contains(&pair.binding) && !sent_pairs.contains(&pair.binding))
+            .filter_map(|pair| pair.observation.source_session_id.as_deref()),
+    );
+    left_out.len()
+}
+
 /// The Claude Desktop pair status for this pass: one `claude_code` snapshot
 /// whose plan observations are the exact Desktop folder pairs that no other
 /// upload of this pass already carries (its strong account binding, or a plan
@@ -810,26 +902,7 @@ pub(in crate::agent_status) fn claude_desktop_pairs_snapshot(
     captured_at: &str,
     expires_at: &str,
 ) -> Option<AgentStatusSnapshot> {
-    let exact_binding = |account: Option<&String>, organization: Option<&String>| {
-        ClaudeStrongBinding::new(account?.as_str(), organization?.as_str())
-    };
-    let mut covered = BTreeSet::new();
-    let mut uploaded_sessions = BTreeSet::new();
-    for snapshot in uploads {
-        if let Some(account) = snapshot.account.as_ref() {
-            covered.extend(exact_binding(
-                account.account_identifier_hash.as_ref(),
-                account.organization_identifier_hash.as_ref(),
-            ));
-        }
-        for observation in &snapshot.plan_observations {
-            covered.extend(exact_binding(
-                observation.account_identifier_hash.as_ref(),
-                observation.organization_identifier_hash.as_ref(),
-            ));
-            uploaded_sessions.extend(observation.source_session_id.clone());
-        }
-    }
+    let (covered, uploaded_sessions) = claude_uploaded_pairs_and_sessions(uploads);
     let uncovered = desktop
         .pairs
         .iter()
@@ -854,7 +927,7 @@ pub(in crate::agent_status) fn claude_desktop_pairs_snapshot(
                     .observation
                     .source_session_id
                     .as_ref()
-                    .is_some_and(|session_id| !uploaded_sessions.contains(session_id))
+                    .is_some_and(|session_id| !uploaded_sessions.contains(session_id.as_str()))
         })
         .collect::<Vec<_>>();
     let room = CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX - plan_observations.len();
@@ -930,17 +1003,17 @@ pub(in crate::agent_status) fn append_claude_desktop_pairs_snapshot(
     captured_at: &str,
     expires_at: &str,
 ) {
-    let Some(snapshot) = claude_desktop_pairs_snapshot(desktop, snapshots, captured_at, expires_at)
-    else {
-        return;
-    };
+    let mut snapshot = claude_desktop_pairs_snapshot(desktop, snapshots, captured_at, expires_at);
     // One more snapshot past the backend's per-upload limit would refuse every
     // Claude upload of the pass, the metered ones included.
-    if snapshots.len() < AGENT_STATUS_UPLOAD_SNAPSHOT_MAX {
-        snapshots.push(snapshot);
-    } else {
+    if snapshot.is_some() && snapshots.len() >= AGENT_STATUS_UPLOAD_SNAPSHOT_MAX {
         eprintln!("claude_status desktop_pairs=withheld reason=upload_snapshot_limit");
+        snapshot = None;
     }
+    let left_out = claude_desktop_sessions_left_out(desktop, snapshots, snapshot.as_ref());
+    // Each of these readings names its account.
+    crate::agent_status::collect::note_plan_readings_left_out(left_out, left_out);
+    snapshots.extend(snapshot);
 }
 
 impl ClaudeDesktopPairBuilder {

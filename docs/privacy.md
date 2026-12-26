@@ -20,9 +20,10 @@ diagnostics flow sends a redacted payload.
 Agents, the CLI, the macOS app, and the web app are clients. They should not
 duplicate local setup or repair logic.
 
-`ottto uninstall --confirm --backup-state <directory>` copies the local sync
-state before uninstalling. That state contains local session titles, prompts and workspace paths. Keep the
-backup private; the CLI writes its files as 0600 and its folders as 0700. The
+`ottto uninstall --confirm --backup-state <directory>` stops Ottto, copies the
+local sync state and then uninstalls. If there is nothing to copy or the copy
+fails, nothing is removed. That state contains local session titles, prompts and
+workspace paths. Keep the backup private; the CLI writes its files as 0600 and its folders as 0700. The
 local state folder is not excluded from Time Machine or iCloud backups.
 
 The loopback `/control` endpoint requires an allowlisted Origin and a loopback
@@ -486,9 +487,9 @@ confirmed settings. Before uploading these counts, Ottto checks the settings aga
 If that check fails, it sends none of them in that pass.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
-counts using the latest settings. Logout discards the account's
-pending counts from future uploads unless a storage error prevents the device
-from recording which counts to discard. An upload already approved can
+counts using the latest settings. Logging out or disconnecting this Mac keeps
+counts that were not sent yet on the Mac. A new upload of them starts only if
+the same account connects this Mac again. An upload already approved can
 still go out after logout or an account switch if the upload lock fails or
 takes longer than 31 seconds.
 
@@ -590,7 +591,7 @@ by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
 inside its repository. For a connector added through claude.ai, the name is
 the one the Claude app wrote beside the connector's own id in the session
-log. That id never leaves the Mac. An instruction file outside the
+log. An instruction file outside the
 repository is counted without a name. With readable labels off, parts have
 no names. The text of a part never leaves the Mac.
 
@@ -1030,8 +1031,7 @@ already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
-They are hidden on Ottto's pages while labels are off, except the names of custom
-agent types, which can still show there and in answers from the Ottto connector.
+They are hidden on Ottto's pages while labels are off.
 Names that are still stored can show again when you turn labels back on. The
 uploads differ: a later upload without names can replace the names of MCP servers,
 tools and custom agents and the paths of opening files in a session, the stored

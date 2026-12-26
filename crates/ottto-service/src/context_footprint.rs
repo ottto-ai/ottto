@@ -47,7 +47,9 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
-use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules, NamesWithheld};
+use crate::upload_policy::{
+    filter_footprint, harvest_allowed, leave_out_ids, FootprintRules, NamesWithheld,
+};
 use anyhow::{anyhow, Result};
 use ottto_core::{compiled_release_version, default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -606,7 +608,7 @@ fn harvest_recent_workspaces(
         pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
     if workspaces.is_empty() {
         eprintln!(
-            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {} {}",
+            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 rows_left_out=0 discovery_path_scopes={path_scopes} {} {}",
             account.log_fields("footprint", 0, left),
             projection.metrics()
         );
@@ -640,6 +642,7 @@ fn harvest_recent_workspaces(
     let mut failed = 0usize;
     let mut refused = 0usize;
     let mut managed_mcp_blocked = 0usize;
+    let mut rows_left_out = 0usize;
     // Why the fixed working folder stopped this cycle, if it did.
     let mut probe_folder = "ok";
     // Whether this cycle's one run with MCP servers was already given out.
@@ -682,6 +685,7 @@ fn harvest_recent_workspaces(
             salt.as_ref(),
         ) {
             Ok(mut request) => {
+                rows_left_out += leave_out_ids(&mut request, rules.policy);
                 match upload_if_changed(
                     client,
                     mint_relay_token,
@@ -737,7 +741,7 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} rows_left_out={} {} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
@@ -750,6 +754,7 @@ fn harvest_recent_workspaces(
         trust.files_skipped,
         trusted_workspaces,
         empty_folder_workspaces,
+        rows_left_out,
         account.log_fields("footprint", uploaded, left),
         projection.metrics()
     );

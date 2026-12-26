@@ -1217,6 +1217,7 @@ mod money_equivalence_tests {
                 desktop_pair("account-b", "org-y"),
             ],
             duplicate_sessions: vec![],
+            ..ClaudeDesktopPairs::default()
         };
         let only = claude_desktop_pairs_snapshot(&desktop, &[], CAPTURED, EXPIRES).unwrap();
         let uncovered = claude_desktop_pairs_snapshot(&desktop, &[a], CAPTURED, EXPIRES).unwrap();
@@ -1280,6 +1281,7 @@ mod money_equivalence_tests {
                 .map(|n| desktop_pair(&format!("account-{n:02}"), "org-x"))
                 .collect(),
             duplicate_sessions: vec![],
+            ..ClaudeDesktopPairs::default()
         };
         let only = claude_desktop_pairs_snapshot(&desktop, &[], CAPTURED, EXPIRES).unwrap();
         let expected_observations = (0..20)
@@ -1308,6 +1310,7 @@ mod money_equivalence_tests {
                 .chain([desktop_pair("account-a", "org-x")])
                 .collect(),
             duplicate_sessions: vec![duplicate_a, duplicate_b],
+            ..ClaudeDesktopPairs::default()
         };
         // Nineteen pairs leave one duplicate cell, preserving session order.
         let duplicate_row =

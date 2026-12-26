@@ -26,9 +26,9 @@ pub(in crate::snapshot_sync) fn backoff_sample_for_test(span: Duration) -> Optio
     BACKOFF_MIDPOINT.with(|slot| slot.get().then_some(span / 2))
 }
 
-struct BackoffMidpoint(bool);
+pub(in crate::snapshot_sync) struct BackoffMidpoint(bool);
 impl BackoffMidpoint {
-    fn start() -> Self {
+    pub(in crate::snapshot_sync) fn start() -> Self {
         Self(BACKOFF_MIDPOINT.with(|slot| slot.replace(true)))
     }
 }
@@ -2776,6 +2776,10 @@ fn install_created_thread(home: &OracleHome, fork: bool, session: &str, priority
             ],
         )
         .unwrap();
+}
+
+mod codex_archived_created_thread {
+    include!("tests/codex_archived_created_thread.rs");
 }
 
 #[test]

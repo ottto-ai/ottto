@@ -15,7 +15,9 @@ use super::super::upload::{
     upload_checked, DailyNames, UploadOutcome, UploadResult, UploadTarget, DAILY_WAITED,
 };
 use super::super::window_upload::{self, Gate};
-use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
+use super::super::{
+    COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, PARSER_VERSION, STATE_SCHEMA,
+};
 #[cfg(test)]
 use super::tests;
 use super::{
@@ -527,9 +529,8 @@ pub(super) fn run_source_inner(
             }
             Some(pin) => {
                 pin.last_seen = today;
-                if pin.done {
-                    continue;
-                }
+                // The plain file is back. Check for new bytes as usual.
+                pin.done = false;
                 let same = file.identity == (pin.dev, pin.ino);
                 if !same && pin.quarantined {
                     // Another file took the quarantined one's place.
@@ -609,7 +610,7 @@ pub(super) fn run_source_inner(
         }
         if let Some(pin) = index.files.get_mut(key) {
             if !pin.done {
-                // Codex compressed the rollout: it is finished.
+                // Only the compressed copy is present.
                 pin.done = true;
                 stats.archived += 1;
             }
@@ -617,9 +618,14 @@ pub(super) fn run_source_inner(
             stats.archived_unpinned += 1;
         }
     }
-    index
-        .files
-        .retain(|_, pin| pin.last_seen >= today - FORGET_MISSING_DAYS);
+    index.files.retain(|_, pin| {
+        let days = if pin.done {
+            KEEP_DAYS
+        } else {
+            FORGET_MISSING_DAYS
+        };
+        pin.last_seen >= today - days
+    });
 
     // Scope every file that will be read.
     let mut scoped = Vec::with_capacity(work.len());
@@ -1468,9 +1474,6 @@ fn read_file(
     }
     if mode == Mode::Forward {
         if let Some(checkpoint) = &existing {
-            if checkpoint.status == Status::Done {
-                return Ok(None);
-            }
             let rewritten = size < checkpoint.offset || !fingerprints_match(&file, checkpoint);
             if rewritten && checkpoint.cold.is_some() {
                 stats.cold_restarted += 1;
@@ -1722,6 +1725,7 @@ fn read_file(
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }
+    checkpoint.status = Status::Live;
     checkpoint.offset = end.offset;
     checkpoint.head = head;
     checkpoint.tail = tail;

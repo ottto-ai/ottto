@@ -246,6 +246,8 @@ pub(in crate::snapshots) struct GroupBoot {
     probes: Vec<Option<Tokens>>,
     probed: usize,
     ordered: bool,
+    /// The session went on after its sum was sent and is summed again.
+    again: bool,
     /// The unchanged and receipt checks passed: the boot reads from here.
     admitted: bool,
     pub(in crate::snapshots) probe_bound: bool,
@@ -263,7 +265,7 @@ pub(in crate::snapshots) struct GroupBoot {
     independent: bool,
 }
 crate::heap_layout_bound::fields!(GroupBoot; group, key, identified, stamps, wake_identities, headers, plan,
-    probes, probed, ordered, admitted, probe_bound, probe_limit_bound, own_page, probe_allowance,
+    probes, probed, ordered, again, admitted, probe_bound, probe_limit_bound, own_page, probe_allowance,
     charge, previous_receipts, receipt_scope, independent);
 
 impl GroupBoot {
@@ -292,6 +294,7 @@ impl GroupBoot {
             probes: Vec::new(),
             probed: 0,
             ordered: false,
+            again: false,
             admitted: false,
             probe_bound: false,
             probe_limit_bound: false,
@@ -347,35 +350,44 @@ impl GroupBoot {
         )
     }
 
-    /// Every file of the settled fold is still here and accepted, and one has
-    /// another listing stamp or the session has a file the fold never read.
-    /// The stamp alone cannot tell a touch from new usage, so both count.
-    /// Anything less certain stays strict.
-    fn changed_after_sent(&self, index: &ScanIndex) -> bool {
+    /// How a session went on after its sum was sent: `None` when that is not
+    /// proven, else whether it is summed again. It is proven when every file
+    /// of the settled fold is still here and accepted, and one has another
+    /// listing stamp or the session has a file the fold never read. It is
+    /// summed again when the sum's counts are saved, every file is compressed,
+    /// none is smaller than the fold read it, and one is larger or new: a
+    /// touched file is no reason to read. A sum that waits for its answer with
+    /// its counts saved changes neither.
+    fn changed_after_sent(&self, index: &ScanIndex) -> Option<bool> {
         let keys = self.group.members.iter().map(|m| local_index_key(&m.path));
-        let Some(fold) = keys.clone().find_map(|key| settled_fold(index, &key)) else {
-            return false;
-        };
-        let (mut known, mut changed) = (0, false);
+        let fold = keys.clone().find_map(|key| settled_fold(index, &key))?;
+        let (mut known, mut changed, mut grown) = (0, false, false);
+        let (mut counted, mut sealed) = (false, true);
         for key in keys {
-            let stat = match fs::symlink_metadata(&key) {
-                Ok(stat) if stat.is_file() => stat,
-                _ => return false,
-            };
-            changed |= match index.files.get(&key) {
-                None => true,
+            let stat = fs::symlink_metadata(&key).ok().filter(|s| s.is_file())?;
+            sealed &= codex_archive_path(Path::new(&key));
+            let entry = index.files.get(&key);
+            let waiting = entry.is_some_and(|entry| {
+                entry.codex_captured_joined_member_set.is_some()
+                    && entry.codex_sent_counts.is_some()
+            });
+            match entry {
                 Some(entry)
                     if fold.contains(&key)
-                        && !entry.codex_recovery_is_pending()
+                        && (waiting || !entry.codex_recovery_is_pending())
                         && codex_index_file_body_accepted(index, &key, entry) =>
                 {
                     known += 1;
-                    !entry.same_listing_stamp_as(&stat)
+                    counted |= entry.codex_sent_counts.is_some();
+                    changed |= !entry.same_listing_stamp_as(&stat);
+                    grown |= stat.len() > entry.size_bytes;
+                    sealed &= stat.len() >= entry.size_bytes;
                 }
-                Some(_) => return false,
-            };
+                Some(entry) if !waiting || !entry.codex_captured_uncommitted => return None,
+                _ => (changed, grown) = (true, true),
+            }
         }
-        changed && known == fold.len()
+        (changed && known == fold.len()).then_some(counted && sealed && grown)
     }
 
     pub(in crate::snapshots) fn step_with_cache(
@@ -437,11 +449,13 @@ impl GroupBoot {
                 }
             }
         }
-        // A settled independent fold has no durable admitted-key ledger.
-        // A changed member is disclosed rather than rereading sealed accepted
-        // history or publishing a survivor-only replacement; an unproven
-        // change stays strict.
+        // A settled independent fold has no durable admitted-key ledger, so a
+        // session that went on is summed again from every file's first line,
+        // also when that sum still waits for its answer. Any other change is
+        // disclosed rather than rereading sealed accepted history or
+        // publishing a survivor-only replacement; an unproven one stays strict.
         if self.independent
+            && !self.again
             && !self.group.members.iter().any(|member| {
                 sources::codex::counting::version::proven_legacy(
                     index,
@@ -456,11 +470,11 @@ impl GroupBoot {
                 })
             })
         {
-            return if self.changed_after_sent(index) {
-                Boot::Refused(JoinRefusal::ChangedAfterSent)
-            } else {
-                Boot::Strict
-            };
+            match self.changed_after_sent(index) {
+                Some(true) => self.again = true,
+                Some(false) => return Boot::Refused(JoinRefusal::ChangedAfterSent),
+                None => return Boot::Strict,
+            }
         }
         // Settled contributions have no durable occurrence proof for a later
         // tail. The first independent offer must wait for sealed members.
@@ -479,17 +493,19 @@ impl GroupBoot {
                     // A member that was counted alone keeps the reading of that
                     // count, also under its compressed name. The first sum
                     // counts every member from its first line, so it needs no
-                    // clean store. A session already summed does not start
+                    // clean store, and so does the sum of a session that went
+                    // on. Any other session already summed does not start
                     // over, also when a history replay or owed cache details
                     // cleared its other proof. A sum that still waits for its
                     // answer is offered again.
-                    let summed = self.group.members.iter().any(|member| {
-                        let entry = index.files.get(&local_index_key(&member.path));
-                        entry.is_some_and(|entry| {
-                            entry.codex_joined_member_set.is_some()
-                                && entry.codex_captured_joined_member_set.is_none()
-                        })
-                    });
+                    let summed = !self.again
+                        && self.group.members.iter().any(|member| {
+                            let entry = index.files.get(&local_index_key(&member.path));
+                            entry.is_some_and(|entry| {
+                                entry.codex_joined_member_set.is_some()
+                                    && entry.codex_captured_joined_member_set.is_none()
+                            })
+                        });
                     for member in &self.group.members {
                         match state_v2::load_head(index, &local_index_key(&member.path),
                         <tail_source::codex::Codex as tail_source::TailSource>::REDUCTION_REVISION) {
@@ -659,6 +675,19 @@ impl GroupBoot {
                                 &local_index_key(&member.path),
                             )
                     })
+        })
+    }
+
+    /// The sum of exactly these file revisions is saved and waits for its
+    /// answer. The retry of its upload paces the next read.
+    pub(in crate::snapshots) fn awaits_answer(&self, index: &ScanIndex) -> bool {
+        let mark = captured_join(&member_set_witness(&self.group.members));
+        self.group.members.iter().all(|member| {
+            index
+                .files
+                .get(&local_index_key(&member.path))
+                .and_then(|entry| entry.codex_captured_joined_member_set.as_deref())
+                == Some(mark.as_str())
         })
     }
 

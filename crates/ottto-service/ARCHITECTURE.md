@@ -207,8 +207,19 @@ file-system hint / periodic listing → select file → read new bytes from save
   Captured or settled groups never re-arm. Exact acknowledgement settles only the captured member revisions through
   the existing entity incidence and member-set witness. Accepted unchanged members
   reuse their existing inventory stamps and read no transcript bytes after restart.
-  Changed or missing accepted members remain owed when the saved state cannot prove
-  a complete replacement without rereading sealed history. Member activity/tool and
+  An accepted group that goes on is summed again from every member's first line and
+  replaces its own body, once every accepted member is present and compressed, none is
+  smaller than the sum read it, and one is larger or new. The counts of each sum are
+  saved with its pending mark before the upload; a later sum that is lower in requests,
+  input, cached input, uncached input or output is not sent and the group stays held.
+  A group without saved counts, a touched file, and any other change stay held and are
+  shown as not fully counted. Reading a group takes the durable six-hour growth claim,
+  first sums included; a sum of the same file revisions that waits for its answer follows
+  the retry of its upload instead. A file left of a summed session is never counted alone.
+  `durable_tail_alarm` counts these as `codex_joined_session` rows: `first_sum`,
+  `summed_again`, `lower_sum_held`, `read_waits` and `changed_after_sent`.
+  Missing accepted members remain owed when the saved state cannot prove
+  a complete replacement. Member activity/tool and
   provider-skill facts merge before their existing projection; changed files stay distinct and artifacts
   use the existing union. Continuous plain groups
   retain their existing replay path; no admitted-key ledger is persisted.
@@ -385,6 +396,11 @@ Ordinary quarantine retries use the saved failure count, deadline and witness.
 Eligible superseded quarantines that become current again resume their remaining
 retry budget. Preparation saves progress before leasing an indexed owning file,
 and an exact ACK in progress supersedes older index retry debt.
+After `ingest_busy` a held body that was sent again waits the backend's own
+`Retry-After` instead of the ordinary 6 to 12 hours, because the backend refused
+before it started on the body. A longer wait set by another answer stays, and the
+growing pause of the whole source stays the brake. A cache-head probe does not
+start that pause, so it keeps the ordinary wait.
 Older quarantine records open with their refusal evidence intact. An ordinary
 save omits the retired reconstruction version and acquisition budget.
 
@@ -1189,6 +1205,12 @@ earlier build goes without the table. The daily list of files read
 (`top_files`) uses the same check, and there a file outside the repository goes
 by its file name.
 
+For `git show <version>:<path>` the path is checked below the root of the
+checkout that holds the folder git ran in, and `~/` is the home folder. The
+version never goes into a name. There is no name when that folder is not known,
+or when the command leaves open which folder applies: a `cd` after `||`, in a
+branch or a loop, or in brackets that ended before git.
+
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
 days old without an answer, when their shard is next committed, and
@@ -1334,9 +1356,9 @@ and any that find no free place, are counted each time. A 2 MiB block that needs
 Unicode normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
-install record. Logout advances a destination-wide erase boundary through
-the current epoch. Both logout and account switch advance the epoch before
-replacing credentials. The daemon and its composition child process cache
+install record. Both logout and account switch advance the epoch before
+replacing credentials. The counts of earlier epochs stay and are sent only to
+their own destination. An erase boundary saved by an earlier version applies. The daemon and its composition child process cache
 handles to `window-send.lock` at the support root. Uninstall keeps this
 empty lock file alongside the service lock. Under the composition directory
 lock, each process checks the handle's device and inode against the path.
@@ -1356,8 +1378,6 @@ while still holding the directory lock. No upload is in flight once they
 acquire admission. A lock error or a wait beyond 31 seconds (two 15-second
 attempts plus one second) counts as `admission_failed`. The credential
 change proceeds and a previously admitted upload can still send afterwards.
-If both install-record writes fail at logout, there is no durable erase
-boundary. A later login to the same account can send the pending units.
 
 A reset preserves the gate under the state directory lock. Recovery after
 loss of the install record creates a random era and rejects all counts from

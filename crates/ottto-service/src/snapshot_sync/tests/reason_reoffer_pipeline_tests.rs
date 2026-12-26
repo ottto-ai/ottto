@@ -60,6 +60,8 @@ enum Answer {
     Shed,
     ServerError,
     Dropped,
+    /// `503 ingest_busy` with `Retry-After: 60`.
+    Busy,
 }
 
 struct ReofferServer {
@@ -226,6 +228,14 @@ impl ReofferServer {
                         }
                         _ => None,
                     };
+                    if *current.lock().unwrap() == Answer::Busy {
+                        loopback_response(
+                            &mut stream,
+                            "503 Service Unavailable\r\nRetry-After: 60",
+                            r#"{"error":"IngestBusy","error_code":"ingest_busy","retry_after":60}"#,
+                        );
+                        continue;
+                    }
                     if let Some(status) = outage {
                         loopback_response(&mut stream, status, "{}");
                         continue;
@@ -341,7 +351,8 @@ impl ReofferServer {
                         Answer::MixedReceivers
                         | Answer::Shed
                         | Answer::ServerError
-                        | Answer::Dropped => {
+                        | Answer::Dropped
+                        | Answer::Busy => {
                             unreachable!("answered above")
                         }
                     }
@@ -479,9 +490,14 @@ impl ReofferPipeline {
     /// Prepare without collecting, so refusal fixtures can inspect the real
     /// load boundary without unwrapping away its error.
     fn prepare_cycle(&mut self, now: u64) -> Result<Option<SourcePreparation>> {
+        self.cadence.next_due_cycle();
+        self.prepare_as_paced(now)
+    }
+
+    /// Prepare under the cadence and the upload pause the last cycle left.
+    fn prepare_as_paced(&mut self, now: u64) -> Result<Option<SourcePreparation>> {
         self.clock.set(now);
         assert_eq!(clock(), Some(now));
-        self.cadence.next_due_cycle();
         crate::agent_status_refresh::with_test_collection(Self::collection(), || {
             prepare_sync_source(
                 &self.client,
@@ -2898,6 +2914,11 @@ fn upload_outage_keeps_the_read_and_resends_from_the_head() {
             );
         }
     }
+}
+
+// A backend that is busy several times in a row for the same body.
+mod busy_backend_tests {
+    include!("busy_backend_tests.rs");
 }
 
 // The re-armed legacy file reached by a kept generation's due re-listing.

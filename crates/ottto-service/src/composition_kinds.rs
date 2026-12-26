@@ -25,7 +25,8 @@ pub(crate) use v2::{claude_behind_reminders, message_texts, split_reminders};
 use crate::context_footprint::{plain_text, safe_text};
 pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 // -------------------------------------------------------------------------
 // Kinds and parts.
@@ -566,8 +567,7 @@ pub(crate) enum InnerItem<'a> {
 }
 
 /// The script of a Codex command array: the last element of
-/// `[shell, -lc, script]`, else the words joined by spaces.
-#[cfg(test)] // The reader calls `v2::command_words_script` directly.
+/// `[shell, -lc, script]`, else the words as one command, quoted where needed.
 pub(crate) fn command_words_script(words: &[Value]) -> String {
     v2::command_words_script(words)
 }
@@ -718,6 +718,8 @@ pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
 /// has its path there.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
+    /// The folder `~/` stands for.
+    pub(crate) home: Option<PathBuf>,
     /// Checkout root -> repository hash.
     hashes: std::collections::HashMap<String, Option<String>>,
     /// Checkouts not looked up because `hashes` was full.
@@ -788,6 +790,7 @@ pub(crate) fn repository_hash(root: &Path) -> Option<String> {
 impl GitRootCache {
     pub(crate) fn v2() -> Self {
         Self {
+            home: crate::snapshot_sync::home_dir().ok(),
             hashes: Default::default(),
             skipped: 0,
             checked: 0,
@@ -817,6 +820,29 @@ impl GitRootCache {
         let hash = (self.repository_hash)(Path::new(root));
         self.hashes.insert(root.to_string(), hash.clone());
         hash
+    }
+
+    /// The full path to check for a file a call named: `~/` is the home
+    /// folder, and a path after `FROM_ROOT` is below the root of the checkout
+    /// that holds the folder, `None` without one.
+    pub(crate) fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
+        let below_home = |raw: &'a str| match raw.strip_prefix('~') {
+            Some(path) if path.is_empty() || path.starts_with('/') => {
+                let full = format!("{}{path}", self.home.as_ref()?.to_str()?);
+                Some(Cow::from(shell::normalize_lexically(&full)))
+            }
+            _ => Some(raw.into()),
+        };
+        let Some((folder, path)) = raw.split_once(shell::FROM_ROOT) else {
+            return below_home(raw);
+        };
+        let folder = below_home(folder)?;
+        // Git looks for the root from the real folder, not from a link to it.
+        let folder = folder.starts_with('/').then_some(Path::new(&*folder))?;
+        let folder = folder.canonicalize().ok()?;
+        let is_root = |folder: &&Path| folder.join(".git").symlink_metadata().is_ok();
+        let full = folder.ancestors().find(is_root)?.join(path);
+        Some(full.to_str()?.to_string().into())
     }
 
     /// A file's path in the checkout of this repository that

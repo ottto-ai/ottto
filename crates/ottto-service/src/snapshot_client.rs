@@ -258,6 +258,9 @@ impl std::error::Error for RefusedSnapshotIndexes {}
 /// session identity cannot be evaluated.
 pub const SNAPSHOT_ORIGINAL_IDENTITY_UNAVAILABLE: &str = "snapshot_original_identity_unavailable";
 
+/// The backend's `error_code` when it is too busy to start on a request.
+const INGEST_BUSY: &str = "ingest_busy";
+
 /// A shed's backend error code, kept only when it is one of these fixed names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadShedCode {
@@ -265,12 +268,16 @@ pub enum UploadShedCode {
     /// identity, not for the request, so it keeps its own backoff whatever
     /// `Retry-After` accompanies it and is never resent in place.
     OriginalIdentityUnavailable,
+    /// `ingest_busy`: refused before the backend started on the bodies, so
+    /// the answer says nothing about them.
+    IngestBusy,
 }
 
 impl UploadShedCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OriginalIdentityUnavailable => SNAPSHOT_ORIGINAL_IDENTITY_UNAVAILABLE,
+            Self::IngestBusy => INGEST_BUSY,
         }
     }
 
@@ -396,8 +403,9 @@ fn shed_from_response(status: u16, response: ureq::Response, count: usize) -> an
     }
 }
 
-/// The recognized top-level `code` of a backend error envelope, which must be
-/// a JSON object, and the items an identity deferral names (see
+/// The recognized top-level `code` of a backend error envelope, or its
+/// `error_code` for a busy backend. The envelope must be a JSON object. Also
+/// the items an identity deferral names (see
 /// `snapshot_error_indexes`). Any other code, a malformed or truncated body,
 /// a non-object body or a non-string code is `None`, as are the items of any
 /// other shed; no body text outlives this call.
@@ -408,7 +416,11 @@ fn shed_body(excerpt: &[u8], count: usize) -> (Option<UploadShedCode>, Option<Ve
     let code = envelope
         .get("code")
         .and_then(Value::as_str)
-        .and_then(UploadShedCode::recognize);
+        .and_then(UploadShedCode::recognize)
+        .or_else(|| {
+            let busy = envelope.get("error_code").and_then(Value::as_str) == Some(INGEST_BUSY);
+            busy.then_some(UploadShedCode::IngestBusy)
+        });
     let named = if code == Some(UploadShedCode::OriginalIdentityUnavailable) {
         snapshot_error_indexes(&envelope, count)
     } else {
@@ -534,6 +546,8 @@ impl std::error::Error for ProviderDailyReferenceUploadRejected {}
 pub enum ProviderDailyReferenceContractRejection {
     AccountExcluded,
     GrantEpochConflict,
+    /// The owner withdrew the approval, possibly in another browser.
+    GrantRevoked,
     Other,
 }
 
@@ -2304,29 +2318,30 @@ impl SnapshotApiClient {
             )?
             .into_json()
             .map_err(|error| anyhow!("parse provider daily reference response failed: {error}")),
-            Err(ureq::Error::Status(code @ (401 | 403), _response)) => {
-                Err(anyhow::Error::new(ProviderDailyReferenceUploadRejected {
-                    status: code,
-                }))
-            }
-            Err(ureq::Error::Status(code @ (400 | 404 | 409 | 422), response)) => {
-                let reason = if code == 409 {
-                    let body = response.into_json::<serde_json::Value>().ok();
-                    match body
-                        .as_ref()
-                        .and_then(|value| value.pointer("/detail/code"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        Some("provider_daily_reference_account_excluded") => {
-                            ProviderDailyReferenceContractRejection::AccountExcluded
-                        }
-                        Some("provider_daily_reference_grant_epoch_mismatch") => {
-                            ProviderDailyReferenceContractRejection::GrantEpochConflict
-                        }
-                        _ => ProviderDailyReferenceContractRejection::Other,
+            Err(ureq::Error::Status(code @ (400 | 401 | 403 | 404 | 409 | 422), response)) => {
+                let body = matches!(code, 403 | 409)
+                    .then(|| response.into_json::<Value>().ok())
+                    .flatten();
+                let named = body
+                    .as_ref()
+                    .and_then(|value| value.pointer("/detail/code"))
+                    .and_then(Value::as_str);
+                let reason = match (code, named) {
+                    (403, Some("provider_daily_reference_grant_revoked")) => {
+                        ProviderDailyReferenceContractRejection::GrantRevoked
                     }
-                } else {
-                    ProviderDailyReferenceContractRejection::Other
+                    (401 | 403, _) => {
+                        return Err(anyhow::Error::new(ProviderDailyReferenceUploadRejected {
+                            status: code,
+                        }))
+                    }
+                    (409, Some("provider_daily_reference_account_excluded")) => {
+                        ProviderDailyReferenceContractRejection::AccountExcluded
+                    }
+                    (409, Some("provider_daily_reference_grant_epoch_mismatch")) => {
+                        ProviderDailyReferenceContractRejection::GrantEpochConflict
+                    }
+                    _ => ProviderDailyReferenceContractRejection::Other,
                 };
                 Err(anyhow::Error::new(ProviderDailyReferenceContractRejected {
                     status: code,
@@ -3037,7 +3052,12 @@ mod tests {
             "x".repeat(SHED_BODY_EXCERPT_BYTES as usize)
         );
         let truncated = &oversized.as_bytes()[..SHED_BODY_EXCERPT_BYTES as usize];
-        let bodies: [&[u8]; 11] = [
+        let busy = br#"{"error":"IngestBusy","error_code":"ingest_busy","retry_after":45,"request_id":"synthetic"}"#;
+        assert_eq!(shed_body(busy, 2), (Some(UploadShedCode::IngestBusy), None));
+        let bodies: [&[u8]; 14] = [
+            br#"{"code":"ingest_busy"}"#,
+            br#"{"error":"IngestBusy","detail":"ingest_busy"}"#,
+            br#"{"error_code":"rate_limited"}"#,
             br#"{"code":"cursor_allocation_timeout"}"#,
             br#"{"code":"accept_discovery_shared_lock_timeout"}"#,
             br#"{"detail":"snapshot_original_identity_unavailable"}"#,

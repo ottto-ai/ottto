@@ -5,16 +5,18 @@ mod busy_server;
 mod files_table;
 mod forked_agents;
 mod marker;
+mod returned_files;
 
 #[derive(Default)]
 pub(super) struct Flip {
+    at: Option<OffsetDateTime>,
     pub(super) hints: usize,
     payloads: Vec<Value>,
     accept: bool,
     pub(super) session_days: Vec<Vec<u8>>,
 }
 
-pub(super) fn enabled() -> impl Uploader {
+pub(super) fn enabled() -> Flip {
     Flip {
         hints: 4,
         ..Default::default()
@@ -26,9 +28,10 @@ impl Uploader for Flip {
         self.hints += 1;
         // After the warmup, the server changes labels twice between GETs.
         let stamp = if self.hints <= 3 { 0 } else { 1 };
+        let at = self.at.unwrap_or_else(OffsetDateTime::now_utc);
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "destination":"a", "at":at.unix_timestamp_nanos() as i64,
                 "labels_on_since":stamp, "folders":false
             }))
             .unwrap(),
@@ -496,27 +499,80 @@ fn an_index_older_than_thirty_days_keeps_the_forward_only_rule() {
 
 #[test]
 fn imported_prefix_cannot_cross_a_counting_epoch() {
-    let env = Env::uninstalled("counting-import-switch");
+    use window_upload::tests::{discarding_logout, logout};
+    for leave in [logout as fn(&Path), discarding_logout] {
+        let env = Env::uninstalled("counting-import-switch");
+        let source = Source::Claude;
+        let now = base_now();
+        let path = env.root.join("p/session.jsonl");
+        write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+        let mut uploader = enabled();
+        env.run(source, now, Some(&mut uploader));
+        leave(&env.state);
+        env.run(source, now, Some(&mut uploader));
+        record_opening_verdict(&env, source, &path, now, false);
+        // A later account never has an ordinary pass read the file from its start.
+        assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            env.history(source, now, "synthetic-destination", (0, 0))
+                .bytes_new,
+            size
+        );
+        let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
+        assert_eq!(counts[0]["start"], size);
+        assert_eq!(counts[0]["from_zero"], false);
+        for record in counts.as_array().unwrap() {
+            assert_eq!(record["units"], json!({}), "the old lines count nothing");
+        }
+        env.cleanup();
+    }
+}
+
+/// Days counted before a sign-out stay beside the new count, which starts at
+/// the file's end. The settings are asked for anew, so their names are hidden.
+#[test]
+fn days_counted_before_a_sign_out_stay_beside_the_new_count() {
+    let env = Env::new("counting-kept");
     let source = Source::Claude;
     let now = base_now();
     let path = env.root.join("p/session.jsonl");
-    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     let mut uploader = enabled();
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     env.run(source, now, Some(&mut uploader));
+    let mut lines = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"})];
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    append_records(&path, &lines);
+    env.run(source, now, Some(&mut uploader));
+    let counts = || {
+        let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
+        counts.as_array().unwrap().clone()
+    };
+    let days = |record: &Value| -> Vec<String> {
+        let units = record["units"].as_object().unwrap();
+        units.keys().cloned().collect()
+    };
+    let before = counts().pop().unwrap();
+    assert_eq!(days(&before).len(), 1);
+
     window_upload::tests::logout(&env.state);
     env.run(source, now, Some(&mut uploader));
-    record_opening_verdict(&env, source, &path, now, false);
-    // A later account never has an ordinary pass read the file from its start.
-    assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
     let size = fs::metadata(&path).unwrap().len();
-    assert_eq!(
-        env.history(source, now, "synthetic-destination", (0, 0))
-            .bytes_new,
-        size
-    );
-    let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
-    assert_eq!(counts[0]["start"], size);
-    assert_eq!(counts[0]["from_zero"], false);
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
+    env.run(source, now, Some(&mut uploader));
+
+    let after = counts();
+    let kept = after
+        .iter()
+        .find(|record| record["generation"] == before["generation"])
+        .expect("the days from before are still here");
+    assert_eq!(days(kept), days(&before));
+    assert_eq!(kept["withheld"], true);
+    let next = after.last().unwrap();
+    assert_ne!(next["generation"], before["generation"]);
+    assert!(next["start"].as_u64().unwrap() >= size);
+    assert_eq!(next["from_zero"], false);
+    assert_eq!(next["units"], json!({}));
     env.cleanup();
 }
 
@@ -851,6 +907,148 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
     env.cleanup();
 }
 
+fn closed_codex_turn(cwd: &str, day: Date) -> Vec<Value> {
+    let (_, mut turn) = every_family(cwd, day);
+    // Close each window so later requests do not add residency to older days.
+    let stamp = ts(day, 9);
+    let usage = json!({"input_tokens":100,"output_tokens":1});
+    turn.push(json!({"timestamp":stamp,"type":"token_usage_record","payload":{"usage":usage}}));
+    turn.push(json!({"timestamp":stamp,"type":"compacted","payload":{
+        "replacement_history":[]}}));
+    turn
+}
+
+#[test]
+fn codex_resumes_after_compression_and_sends_only_the_new_day() {
+    use checkpoint::{Status, FINGERPRINT_BYTES, TRANSCRIPT_BYTES};
+
+    let env = Env::uninstalled("codex-after-compression");
+    let source = Source::Codex;
+    let first = base_now();
+    let now = first + time::Duration::days(4);
+    let mut uploader = enabled();
+    uploader.accept = true;
+    let key = "a.jsonl";
+    let path = env.root.join(key);
+    let archive = path.with_extension("jsonl.zst");
+    let mut lines = Vec::new();
+    for n in 0..=2 {
+        let day = (first + time::Duration::days(n)).date();
+        let mut turn = closed_codex_turn(&env.cwd(), day);
+        if n == 0 {
+            turn[0]["padding"] = json!("x".repeat(32768));
+        } else {
+            turn.remove(0);
+            // Keep the original inode occupied while the plain copy returns.
+            fs::rename(&path, &archive).unwrap();
+            TRANSCRIPT_BYTES.set(0);
+            let archived = env.run(source, now, Some(&mut uploader));
+            assert_eq!((archived.archived, TRANSCRIPT_BYTES.get()), (1, 0));
+            assert!(read_index(&env.state, source).files[key].done);
+            if n == 2 {
+                // Touch the same shard so the checkpoint also becomes Done.
+                let other = env.root.join(&same_shard_names(1)[0]);
+                write_records(
+                    &other,
+                    &[json!({"type":"session_meta","payload":{"id":"other","cwd":env.cwd()}})],
+                );
+                env.run(source, now, Some(&mut uploader));
+                let scope = env.scope(source);
+                assert_eq!(scope.files[key].status, Status::Done);
+                assert!(scope.files[key].cold.is_some());
+            }
+            assert!(uploader.session_days.is_empty() && uploader.payloads.is_empty());
+        }
+        let new = body(&turn).len() as u64;
+        lines.extend(turn);
+        write_records(&path, &lines);
+        if n == 0 {
+            env.run(source, first, Some(&mut uploader));
+            record_opening_verdict(&env, source, &path, now, false);
+        } else if n == 1 {
+            // Leave both copies on the second return only.
+            fs::remove_file(&archive).unwrap();
+            let age = Duration::from_secs(first.unix_timestamp() as u64);
+            File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + age)
+                .unwrap();
+        }
+        TRANSCRIPT_BYTES.set(0);
+        let stats = env.run(source, now, Some(&mut uploader));
+        let read = (stats.files_read, stats.bytes_new, stats.bytes_repair);
+        assert_eq!(read, (1, new, 0));
+        if n > 0 {
+            assert_eq!(stats.bytes_head, 0);
+            assert_eq!(TRANSCRIPT_BYTES.get(), new + 4 * FINGERPRINT_BYTES);
+        }
+        assert!(!read_index(&env.state, source).files[key].done);
+        assert_eq!(env.scope(source).files[key].status, Status::Live);
+        assert_eq!(uploader.session_days.len(), 1);
+        let bytes = uploader.session_days.pop().unwrap();
+        let posted: Value = serde_json::from_slice(&bytes).unwrap();
+        let units = posted["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0]["day"], day.to_string());
+        assert_eq!(units[0]["requests"], 1);
+        assert_eq!(uploader.payloads.len(), 1);
+        let daily = uploader.payloads.pop().unwrap();
+        let rows = daily["daily_aggregates"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row["date"] == day.to_string()));
+
+        TRANSCRIPT_BYTES.set(0);
+        let quiet = env.run(source, now, Some(&mut uploader));
+        assert_eq!((quiet.files_read, TRANSCRIPT_BYTES.get()), (0, 0));
+        assert!(uploader.session_days.is_empty() && uploader.payloads.is_empty());
+    }
+    env.cleanup();
+}
+
+#[test]
+fn codex_after_compression_changes_no_day_before_its_limits() {
+    let now = base_now();
+    let day = |ago| now.date() - time::Duration::days(ago);
+    let days = [92, 91, 14, 13, 12, 0].map(day);
+    let expected = |age| BTreeSet::from_iter(days.into_iter().filter(|&d| d >= day(age)));
+    let posted = |rows: &Value, key: &str| {
+        let date = |r: &Value| ymd_date(r[key].as_str().unwrap()).unwrap();
+        BTreeSet::from_iter(rows.as_array().unwrap().iter().map(date))
+    };
+    for (start, daily, sessions) in [(None, 91, 13), (Some(day_of(day(12))), 12, 12)] {
+        let mut env = Env::uninstalled("codex-compression-limits");
+        env.start = start;
+        let path = env.root.join("a.jsonl");
+        let mut uploader = enabled();
+        uploader.at = Some(now);
+        uploader.accept = true;
+        let pass = |u: &mut Flip| env.run(Source::Codex, now, Some(u));
+        pass(&mut uploader);
+        let mut lines = closed_codex_turn(&env.cwd(), days[0]);
+        write_records(&path, &lines[..1]);
+        let header = pass(&mut uploader);
+        assert_eq!(header.bytes_new, body(&lines[..1]).len() as u64);
+        uploader.payloads.clear();
+        fs::rename(&path, path.with_extension("jsonl.zst")).unwrap();
+        assert_eq!(pass(&mut uploader).archived, 1);
+
+        for date in &days[1..] {
+            lines.extend(closed_codex_turn(&env.cwd(), *date).into_iter().skip(1));
+        }
+        write_records(&path, &lines);
+        let stats = pass(&mut uploader);
+        assert_eq!(stats.bytes_new, body(&lines[1..]).len() as u64);
+        assert_eq!((stats.bytes_head, stats.bytes_repair), (0, 0));
+        let totals = uploader.payloads.pop().unwrap();
+        let post: Value = serde_json::from_slice(&uploader.session_days.pop().unwrap()).unwrap();
+        assert_eq!(posted(&totals["daily_aggregates"], "date"), expected(daily));
+        assert_eq!(posted(&post["units"], "day"), expected(sessions));
+        pass(&mut uploader);
+        assert!(uploader.payloads.is_empty() && uploader.session_days.is_empty());
+        env.cleanup();
+    }
+}
+
 #[test]
 fn codex_meter_ends_before_checkpoint_and_upload_even_after_a_failed_read() {
     use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
@@ -914,7 +1112,7 @@ fn harvest_erases_unread_file_in_a_touched_shard() {
     assert_eq!(cp.parse.cache_counted.len(), 1);
     assert!(!cp.parse.counts.is_empty());
 
-    window_upload::tests::logout(&env.state);
+    window_upload::tests::discarding_logout(&env.state);
     append_records(&active, &claude_turn(&env.cwd(), now.date(), 3));
     // No sender runs here. Only harvest can erase the sibling checkpoint.
     let stats = env.run(Source::Claude, now, None);
