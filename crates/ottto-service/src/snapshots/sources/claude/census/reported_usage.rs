@@ -121,13 +121,11 @@ fn apply_claude_reported_usage_with_index_and_rows(
         .map(|entry| entry.source_file_fingerprint.as_str())
         .filter(|revision| !revision.is_empty())
         .collect::<BTreeSet<_>>();
-    // `own_entry` gates context posture and, through its verdict, the pause and
-    // size counts: a record also binds to its own index entry at the record's
+    // A record outside this batch binds to its own index entry at the record's
     // revision, including an ordinary unverified Tail read, so an idle member
-    // outside this batch keeps its family's posture and counts. The record must
-    // still be complete and current, and its fingerprint must match. Cache rows
-    // keep the in-batch rule.
-    let census_roots = |own_entry: bool| {
+    // keeps its family's posture, counts and cache rows. The record must still
+    // be complete and current, and its fingerprint must match.
+    let mut posture_uncertified_roots = {
         index
             .claude_request_census
             .records()
@@ -140,10 +138,10 @@ fn apply_claude_reported_usage_with_index_and_rows(
                     && !(record.can_bind_recomposed_body()
                         && (snapshots.iter().any(|item| {
                             item.source_file_fingerprint.as_deref().is_some_and(bound)
-                        }) || own_entry
-                            && index.files.get(key.as_str()).is_some_and(|entry| {
-                                bound(entry.source_file_fingerprint.as_str())
-                            })))
+                        }) || index
+                            .files
+                            .get(key.as_str())
+                            .is_some_and(|entry| bound(entry.source_file_fingerprint.as_str()))))
             })
             .map(|(key, _)| key)
             .chain(
@@ -157,8 +155,6 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .map(|(root, _)| root)
             .collect::<BTreeSet<_>>()
     };
-    let mut uncertified_roots = census_roots(false);
-    let mut posture_uncertified_roots = census_roots(true);
     let mut prefix_excluded_bodies = 0u64;
     let prefix_roots = snapshots
         .iter()
@@ -172,8 +168,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
         })
         .map(claude_snapshot_family_root)
         .collect::<Vec<_>>();
-    posture_uncertified_roots.extend(prefix_roots.iter().cloned());
-    uncertified_roots.extend(prefix_roots);
+    posture_uncertified_roots.extend(prefix_roots);
     crate::local_resource_diagnostics::cache_lifecycle::add(
         crate::local_resource_diagnostics::cache_lifecycle::Event::PrefixExcludedBody,
         prefix_excluded_bodies,
@@ -208,6 +203,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
     #[cfg(test)]
     let mut posture_admissions = BTreeMap::new();
     let cache_births = sources::claude::context_file_birth::cache_content_births(snapshots);
+    let outside = sources::claude::context_file_birth::OutsideFamilyRecords::new(snapshots, index);
     for (item, cache_birth) in snapshots.iter_mut().zip(cache_births) {
         let root_session_id = claude_snapshot_family_root(item);
         if posture_uncertified_roots.contains(&root_session_id) {
@@ -243,18 +239,28 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .and_then(|birth| claude_request_counts(item, birth))
             .map(|(pauses, sizes)| (Some(pauses), sizes))
             .unwrap_or_default();
-        let cache_birth = owned_birth.filter(|_| !uncertified_roots.contains(&root_session_id));
-        item.cache_observations = cache_birth.map(|birth| {
-            cache_wire(
+        // A request a family file outside the page holds too would be listed
+        // under both. It is the root's when the root holds it; between two
+        // subagent files neither lists it and the list says partial.
+        item.cache_observations = owned_birth.map(|birth| {
+            let mut undecided = false;
+            let mut wire = cache_wire(
                 &item.source_session_id,
                 item.cache_requests.iter().filter(|request| {
-                    sources::claude::context_file_birth::cache_owns(
-                        birth,
-                        &request.slot.occurred_at,
-                    )
+                    let holder = outside.holder(item, &request.slot.request_ref);
+                    undecided |= holder == Some(false);
+                    holder.is_none()
+                        && sources::claude::context_file_birth::cache_owns(
+                            birth,
+                            &request.slot.occurred_at,
+                        )
                 }),
                 item.cache_requests_complete,
-            )
+            );
+            if undecided {
+                wire.coverage = "partial".into();
+            }
+            wire
         });
         // Context posture participates in semantic identity. Recompute after
         // the ownership fold.

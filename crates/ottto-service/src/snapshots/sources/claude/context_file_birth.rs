@@ -16,6 +16,8 @@
 //! Everything here is local. Nothing is uploaded except the existing scalar
 //! fields and the content-free local counters; the content-free scalars are
 //! persisted only in the local durable-tail store.
+use crate::snapshots::claude_request_census::{claude_request_hash, ClaudeRequestCensusRecord};
+use crate::snapshots::sources::claude::census::reported_usage::claude_snapshot_family_root;
 use crate::snapshots::*;
 use std::hash::{Hash, Hasher};
 
@@ -515,6 +517,59 @@ pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<
             first_own_turn_at(item, item.claude_file_birth.first_own_sequence?, &earlier)
         })
         .collect()
+}
+
+/// The census records of the family files outside the page, by family root,
+/// for the families with a subagent file on it; true marks the root's record.
+pub(in crate::snapshots) struct OutsideFamilyRecords<'a>(
+    BTreeMap<String, Vec<(bool, &'a ClaudeRequestCensusRecord)>>,
+);
+
+impl<'a> OutsideFamilyRecords<'a> {
+    pub(in crate::snapshots) fn new(items: &[SnapshotItem], index: &'a ScanIndex) -> Self {
+        let mut families = items
+            .iter()
+            .filter(|item| claude_snapshot_family_root_ref(item) != item.source_session_id)
+            .map(|item| (claude_snapshot_family_root(item), Vec::new()))
+            .collect::<BTreeMap<_, _>>();
+        if families.is_empty() {
+            return Self(families);
+        }
+        let here = items
+            .iter()
+            .map(|item| item.source_session_id.as_str())
+            .collect::<BTreeSet<_>>();
+        for (key, record) in index.claude_request_census.records() {
+            let Some((root, member)) = claude_index_path_family_member(Path::new(key)) else {
+                continue;
+            };
+            if !here.contains(member.as_str()) {
+                if let Some(records) = families.get_mut(&root) {
+                    records.push((member == root, record));
+                }
+            }
+        }
+        Self(families)
+    }
+
+    /// Whether another file of the family, outside the page, holds a request
+    /// of the subagent file `item`: `Some(true)` when the root does, whose
+    /// request it then is, `Some(false)` when only another subagent file
+    /// does. A record does not say which of two subagent files was first. The
+    /// root's file is never a copy of its subagents'.
+    pub(in crate::snapshots) fn holder(&self, item: &SnapshotItem, request: &str) -> Option<bool> {
+        let root = claude_snapshot_family_root_ref(item);
+        if root == item.source_session_id {
+            return None;
+        }
+        let records = self.0.get(root).filter(|records| !records.is_empty())?;
+        let hash = claude_request_hash(request);
+        records
+            .iter()
+            .filter(|(_, record)| record.holds_hash(hash))
+            .map(|(is_root, _)| *is_root)
+            .max()
+    }
 }
 
 /// A cache request is the file's own unless its provider time is more than

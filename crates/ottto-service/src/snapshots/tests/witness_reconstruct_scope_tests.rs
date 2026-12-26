@@ -65,8 +65,8 @@ fn posture_withheld(items: &[SnapshotItem]) -> serde_json::Value {
 
 /// [money] An idle subagent whose own index entry is verified at its census
 /// revision no longer clears its family's context posture. A sealed-prefix
-/// tag, a fingerprint mismatch or no entry still clears it, and the cache rows
-/// stay on the strict in-batch rule.
+/// tag, a fingerprint mismatch or no entry still clears it. The cache rows
+/// follow the posture.
 #[test]
 fn idle_verified_member_keeps_family_context_posture() {
     let mut withheld = BTreeMap::new();
@@ -142,8 +142,7 @@ fn idle_verified_member_keeps_family_context_posture() {
             }),
             "{case}"
         );
-        // Cache rows keep the strict rule: only the unpoisoned family ships them.
-        assert_eq!(child.cache_observations.is_some(), case == "none", "{case}");
+        assert_eq!(child.cache_observations.is_some(), kept, "{case}");
         assert!(
             disposition.quarantined_source_session_ids.is_empty(),
             "{case}"
