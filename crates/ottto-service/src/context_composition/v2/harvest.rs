@@ -1788,7 +1788,8 @@ fn walk(
     let stored_keys = stored_keys_by_copy_key(index);
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut archived = BTreeMap::new();
-    // Archives no pass opens keep only their hashed key, not their path.
+    // Archives no pass opens keep only their hashed key, not their path. Of the
+    // archives under one key the last visited stands, whatever its age.
     let mut old = BTreeSet::new();
     let oldest = aggregate::date_of(today - ARCHIVE_DAYS as i32)
         .map(|day| day.midnight().assume_utc().unix_timestamp());
@@ -1812,8 +1813,10 @@ fn walk(
         if compressed {
             if oldest.is_some_and(|day| stamp(&metadata).0 < day) && !index.files.contains_key(&key)
             {
+                archived.remove(&key);
                 old.insert(hash);
             } else {
+                old.remove(&hash);
                 archived.insert(key, Found::new(path.with_extension("jsonl.zst"), &metadata));
             }
             return;

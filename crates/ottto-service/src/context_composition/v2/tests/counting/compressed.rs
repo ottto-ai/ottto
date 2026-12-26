@@ -161,7 +161,7 @@ fn an_archive_without_a_length_names_its_cause() {
 }
 
 #[test]
-fn an_old_archive_beside_its_plain_file_or_a_saved_place_is_not_counted_as_new() {
+fn an_old_archive_beside_its_plain_file_is_not_counted_as_new() {
     let env = Env::uninstalled("codex-old-siblings");
     let at = now();
     for name in ["beside", "alone"] {
@@ -177,6 +177,44 @@ fn an_old_archive_beside_its_plain_file_or_a_saved_place_is_not_counted_as_new()
     assert_eq!(stats.windows["compressed_not_opened"], 1);
     assert_eq!(stats.archived_unpinned, 1);
     env.cleanup();
+}
+
+#[test]
+fn of_two_archives_with_one_name_the_last_visited_stands() {
+    for (ages, noted) in [([1, 40], 0), ([40, 1], 1)] {
+        let env = Env::uninstalled("codex-two-homes");
+        let at = now();
+        let roots = ["first", "second"].map(|name| env.root.join(name));
+        for (root, ago) in roots.iter().zip(ages) {
+            let path = root.join("a.jsonl.zst");
+            archive(&path, &body(&turn(&env, ago)));
+            File::open(&path)
+                .unwrap()
+                .set_modified((at - time::Duration::days(ago)).into())
+                .unwrap();
+        }
+        let mut run = Run {
+            clock: &env.clock,
+            roster: None,
+            start_verdicts: Default::default(),
+            state_dir: env.state.clone(),
+            now: at,
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+            resolver: &mut FolderResolver::default(),
+            repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
+        };
+        let stats = run_source(&mut run, CODEX, &roots, None, None);
+        let count = |word| stats.windows.get(word).copied().unwrap_or(0);
+        assert_eq!(count("compressed_noted"), noted);
+        assert_eq!(count("compressed_not_opened"), 1 - noted);
+        assert_eq!(stats.archived_unpinned, 1);
+        let index = read_index(&env.state, CODEX);
+        assert_eq!(index.files.contains_key("a.jsonl"), noted == 1);
+        env.cleanup();
+    }
 }
 
 #[test]
