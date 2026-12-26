@@ -727,6 +727,36 @@ fn names_off_sends_only_listed_tool_names_for_opening_files() {
     }
 }
 
+/// [privacy] Of the skills a command lists in braces, one with the shape of a
+/// key is left out and the others stay, also when it was invoked as well.
+#[test]
+fn a_skill_in_braces_with_a_key_shape_is_left_out() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let policy = every_policy().last().unwrap();
+    for invoked in [false, true] {
+        let mut read = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+        if invoked {
+            read.note_provider_skill(Some(shaped.clone()));
+        }
+        read.note_activity_skills(&format!("cat skills/{{first,{shaped}}}/SKILL.md"));
+        let mut item = seeded();
+        item.activity_summary = read.activity_summary();
+        assert_eq!(item.activity_summary.as_ref().unwrap().skills.len(), 2);
+        apply_upload_policy(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            policy,
+        );
+        let summary = item.activity_summary.unwrap();
+        assert_eq!(summary.skills, ["first"], "{invoked}");
+        assert_eq!(
+            summary.capability_collection_version.as_deref(),
+            Some("agent_capability_usage:v1")
+        );
+    }
+}
+
 /// [privacy] An agent's kind and role, the tool of an opening file and a link
 /// that hold the shape of a key: the first three go by their shared name, the
 /// link is left out, and so is the label of a folder. Under each policy the
