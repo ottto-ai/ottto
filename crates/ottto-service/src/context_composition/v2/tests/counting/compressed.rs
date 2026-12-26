@@ -482,6 +482,55 @@ fn compressed_history_sends_only_days_since_the_account_start() {
 }
 
 #[test]
+fn a_session_sent_as_plain_keeps_its_file_key_and_days_once_compressed() {
+    let env = Env::uninstalled("codex-file-key");
+    let at = now();
+    let plain = env.root.join("a.jsonl");
+    let mut text = body(&turn(&env, 2));
+    write_records(&plain, &turn(&env, 2));
+    let mut uploader = enabled();
+    uploader.at = Some(at);
+    uploader.accept = true;
+    env.run(CODEX, at, Some(&mut uploader));
+    accept(&env, &plain, at);
+    assert_eq!(env.run(CODEX, at, Some(&mut uploader)).files_read, 1);
+    assert_eq!(uploader.session_days.len(), 1);
+
+    fs::remove_file(&plain).unwrap();
+    let path = plain.with_extension("jsonl.zst");
+    archive(&path, &text);
+    assert_eq!(env.run(CODEX, at, Some(&mut uploader)).files_read, 0);
+    assert_eq!(uploader.session_days.len(), 1);
+
+    text.push_str(&body(&turn(&env, 1)[1..]));
+    archive(&path, &text);
+    assert_eq!(env.run(CODEX, at, Some(&mut uploader)).files_read, 1);
+    let sent: Vec<Value> = uploader
+        .session_days
+        .iter()
+        .map(|post| serde_json::from_slice(post).unwrap())
+        .collect();
+    let days = |post: &Value| -> BTreeMap<String, Value> {
+        let units = post["units"].as_array().unwrap().iter();
+        units
+            .filter(|unit| unit["piece"] == 0)
+            .map(|unit| {
+                assert_eq!(unit["file_key"], sent[0]["units"][0]["file_key"]);
+                (unit["day"].to_string(), unit["requests"].clone())
+            })
+            .collect()
+    };
+    let (first, second) = (days(&sent[0]), days(&sent[1]));
+    assert_eq!((sent.len(), first.len()), (2, 1));
+    assert!(second.keys().any(|day| !first.contains_key(day)));
+    // A day sent before is absent or repeats its own total.
+    for (day, requests) in &first {
+        assert!(second.get(day).is_none_or(|again| again == requests));
+    }
+    env.cleanup();
+}
+
+#[test]
 fn completing_the_last_line_counts_it_once_from_its_start() {
     let env = Env::uninstalled("codex-partial");
     let at = now();
