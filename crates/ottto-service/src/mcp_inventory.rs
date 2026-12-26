@@ -2546,9 +2546,9 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// [privacy] A list that was accepted with a name of the shape of a key goes
-    /// up once more without it, then stays quiet. Each harvest reads the last
-    /// upload from disk, as after a restart.
+    /// [privacy] A list with a name of the shape of a key goes up once without
+    /// it, then stays quiet. Each harvest reads the last upload from disk, as
+    /// after a restart.
     #[test]
     fn a_connector_name_with_a_key_shape_is_hidden_and_sent_once() {
         let (home, support_dir) = mock_cc_home("harvest-name-shape");

@@ -188,8 +188,8 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
     );
 }
 
-/// [privacy] A day with a name of the shape of a key goes once, without it. A
-/// day that was accepted before is not sent again.
+/// [privacy] A day with a name of the shape of a key goes once, without it. An
+/// accepted day is not sent again.
 #[test]
 fn a_day_with_a_key_shape_is_sent_once_and_an_accepted_one_stays() {
     // Made here, so that the repository holds no such text.

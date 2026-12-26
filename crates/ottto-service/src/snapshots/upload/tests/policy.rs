@@ -729,8 +729,9 @@ fn names_off_sends_only_listed_tool_names_for_opening_files() {
 
 /// [privacy] An agent's kind and role, the tool of an opening file and a link
 /// that hold the shape of a key: the first three go by their shared name, the
-/// link is left out, and so is the label of a folder. Under each policy the body equals the one of a session
-/// that had it so already, and a second pass changes nothing.
+/// link is left out, and so is the label of a folder. Under each policy the
+/// body equals the one of a session with the shared names, and a second pass
+/// changes nothing.
 #[test]
 fn a_kind_role_opening_tool_or_link_with_a_key_shape_is_hidden() {
     // Made here, so that the repository holds no such text.
@@ -741,7 +742,7 @@ fn a_kind_role_opening_tool_or_link_with_a_key_shape_is_hidden() {
     };
     let item = |name: &str, tools: [&str; 2], links: Vec<SessionArtifact>| {
         let mut item = seeded();
-        // As an older version saved them. "custom" stands for a hidden name.
+        // "custom" stands for a hidden name, which has no label.
         let label = Some(name).filter(|name| *name != "custom");
         item.workspace_display_label = label.map(str::to_string);
         item.workspace_label_source = label.map(|_| "fixture".to_string());

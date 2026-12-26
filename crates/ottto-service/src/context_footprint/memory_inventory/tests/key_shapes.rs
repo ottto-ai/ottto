@@ -2,7 +2,7 @@
 use super::*;
 
 /// [privacy] A note whose texts hold the shape of a key goes up once without
-/// them and is then quiet, also when it was accepted with them before.
+/// them and is then quiet.
 #[test]
 fn a_note_with_a_key_shape_is_sent_once_without_it() {
     let tree = Tree::new("name-shape");
