@@ -16,7 +16,7 @@
 //! Everything here is local. Nothing is uploaded except the existing scalar
 //! fields and the content-free local counters; the content-free scalars are
 //! persisted only in the local durable-tail store.
-use crate::snapshots::claude_request_census::{claude_request_hash, ClaudeRequestCensusRecord};
+use crate::snapshots::claude_request_census::claude_request_hash;
 use crate::snapshots::sources::claude::census::reported_usage::claude_snapshot_family_root;
 use crate::snapshots::*;
 use std::hash::{Hash, Hasher};
@@ -519,18 +519,18 @@ pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<
         .collect()
 }
 
-/// The census records of the family files outside the page, by family root,
-/// for the families with a subagent file on it; true marks the root's record.
-pub(in crate::snapshots) struct OutsideFamilyRecords<'a>(
-    BTreeMap<String, Vec<(bool, &'a ClaudeRequestCensusRecord)>>,
+/// The requests that family files outside the page hold, by family root, for
+/// the families with a subagent file on it; true when the root's file does.
+pub(in crate::snapshots) struct OutsideFamilyRequests(
+    BTreeMap<String, std::collections::HashMap<u64, bool>>,
 );
 
-impl<'a> OutsideFamilyRecords<'a> {
-    pub(in crate::snapshots) fn new(items: &[SnapshotItem], index: &'a ScanIndex) -> Self {
+impl OutsideFamilyRequests {
+    pub(in crate::snapshots) fn new(items: &[SnapshotItem], index: &ScanIndex) -> Self {
         let mut families = items
             .iter()
             .filter(|item| claude_snapshot_family_root_ref(item) != item.source_session_id)
-            .map(|item| (claude_snapshot_family_root(item), Vec::new()))
+            .map(|item| (claude_snapshot_family_root(item), Default::default()))
             .collect::<BTreeMap<_, _>>();
         if families.is_empty() {
             return Self(families);
@@ -544,8 +544,10 @@ impl<'a> OutsideFamilyRecords<'a> {
                 continue;
             };
             if !here.contains(member.as_str()) {
-                if let Some(records) = families.get_mut(&root) {
-                    records.push((member == root, record));
+                if let Some(requests) = families.get_mut(&root) {
+                    for hash in record.request_hashes() {
+                        *requests.entry(*hash).or_default() |= member == root;
+                    }
                 }
             }
         }
@@ -562,13 +564,8 @@ impl<'a> OutsideFamilyRecords<'a> {
         if root == item.source_session_id {
             return None;
         }
-        let records = self.0.get(root).filter(|records| !records.is_empty())?;
-        let hash = claude_request_hash(request);
-        records
-            .iter()
-            .filter(|(_, record)| record.holds_hash(hash))
-            .map(|(is_root, _)| *is_root)
-            .max()
+        let requests = self.0.get(root).filter(|requests| !requests.is_empty())?;
+        requests.get(&claude_request_hash(request)).copied()
     }
 }
 

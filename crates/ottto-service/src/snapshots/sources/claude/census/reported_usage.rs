@@ -203,7 +203,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
     #[cfg(test)]
     let mut posture_admissions = BTreeMap::new();
     let cache_births = sources::claude::context_file_birth::cache_content_births(snapshots);
-    let outside = sources::claude::context_file_birth::OutsideFamilyRecords::new(snapshots, index);
+    let outside = sources::claude::context_file_birth::OutsideFamilyRequests::new(snapshots, index);
     for (item, cache_birth) in snapshots.iter_mut().zip(cache_births) {
         let root_session_id = claude_snapshot_family_root(item);
         if posture_uncertified_roots.contains(&root_session_id) {
