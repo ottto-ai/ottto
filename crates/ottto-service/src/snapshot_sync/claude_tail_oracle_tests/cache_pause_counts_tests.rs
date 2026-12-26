@@ -797,7 +797,8 @@ enum Outside {
     Unverified,
     Verified,
     Twin,
-    CopiedPrefix,
+    /// Read only up to a sealed prefix.
+    SealedPrefix,
     /// Its census record is of another revision.
     Stale,
 }
@@ -843,7 +844,7 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
     );
     let entry = page.index.files.get_mut(key).unwrap();
     match case {
-        Outside::CopiedPrefix => {
+        Outside::SealedPrefix => {
             entry.scan_identity_version = Some("semantic_sync:v2+sampled_unverified:v2:0:p".into())
         }
         Outside::Stale => entry.source_file_fingerprint = "f".repeat(64),
@@ -855,7 +856,7 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
 
 /// [regress] A subagent file read on from its saved place and outside the page
 /// withholds the root's cache rows, not its pause and size counts. They equal a
-/// cold read's, also once that file is verified. A path twin, a copied prefix or
+/// cold read's, also once that file is verified. A path twin, a sealed prefix or
 /// a record of another revision still withholds them.
 #[test]
 fn a_family_file_outside_the_page_keeps_the_counts() {
@@ -884,7 +885,7 @@ fn a_family_file_outside_the_page_keeps_the_counts() {
                 case == Outside::Verified
             );
         }
-        for case in [Outside::Twin, Outside::CopiedPrefix, Outside::Stale] {
+        for case in [Outside::Twin, Outside::SealedPrefix, Outside::Stale] {
             let page = alone(case);
             let item = body(&page, ROOT).unwrap();
             assert!(item.cache_pause_counts.is_none(), "{case:?}");
@@ -916,8 +917,8 @@ fn a_family_file_outside_the_page_keeps_the_counts() {
 }
 
 /// [money] A subagent file repeats the root's last response. With the root read
-/// on from its saved place and outside the page, the response still counts once,
-/// at the root, in money and in the counts.
+/// on from its saved place and outside the page, the subagent's money and counts
+/// both leave the response out.
 #[test]
 fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
     with_e2(|| {
@@ -950,9 +951,9 @@ fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
     });
 }
 
-/// [money] Money counts a request that two subagent files hold in both. With the
-/// older file outside the page the counts do the same, whether that file was
-/// read on from its saved place or verified.
+/// [money] A subagent file shares a request with an older one outside the page.
+/// Its counts equal its own money, whether the older file was read on from its
+/// saved place or verified.
 #[test]
 fn a_request_two_subagents_hold_is_counted_as_money_counts_it() {
     with_e2(|| {
