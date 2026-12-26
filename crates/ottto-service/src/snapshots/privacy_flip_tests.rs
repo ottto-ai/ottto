@@ -536,6 +536,76 @@ fn upgrade_from_delivery_bound_state_reads_and_holds_nothing() {
     }
 }
 
+/// [money] A session whose title holds the shape of a key, first read with the
+/// rule off: the unchanged file is not read and nothing is
+/// sent, also after a restart. A read of the same bytes sends one body that
+/// differs in the title only, and then it is quiet.
+#[test]
+fn a_sent_title_with_a_key_shape_is_left_out_from_the_next_read_on() {
+    // Reopens a store it just published; see `test_isolation`.
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    let on = mode(true);
+    // Made here, so that the repository holds no such text.
+    let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
+    let mut f = crate::key_shapes::without_the_rule(|| {
+        let mut f = Fixture::new(source);
+        f.append(&[
+            json!({"timestamp":"2026-10-29T10:00:00Z","sessionId":SESSION,"summary":title,"cwd":"/synthetic/repo","gitBranch":"main"}),
+        ]);
+        f.flip_to(on);
+        assert_eq!(f.adopt().files, 1);
+        f
+    });
+    let first = f.uploader.posts.concat();
+    assert_eq!(first[0]["session_display_name"], json!(title));
+    e2_pipeline_scan_fixture::retain_indexed_walk_for_test(
+        &mut f.index,
+        source,
+        std::slice::from_ref(&f.root),
+        COLLECTED_AT,
+        BACKFILL_WINDOW_DAYS,
+    );
+    let saved = f.index.clone();
+    f.assert_flip_quiet(on, "unchanged");
+    f.assert_quiet();
+    f.index = saved;
+    f.restart(on);
+    f.assert_flip_quiet(on, "unchanged after a restart");
+    f.assert_quiet();
+
+    let posts = f.uploader.posts.len();
+    f.rearm_for_read();
+    // The settings are the same, so the file owes no new receipt; its new
+    // body goes up as an ordinary page.
+    let previous = f.index.clone();
+    let (scan, _) = f.walk(true);
+    f.uploader
+        .send(source, &mut f.index, &previous, &scan.snapshots)
+        .unwrap();
+    assert_eq!(f.uploader.posts.len(), posts + 1, "one upload");
+    let sent = f.uploader.posts.last().unwrap();
+    assert_eq!(sent.len(), 1, "one body");
+    assert!(!sent[0].to_string().contains("api_key"));
+    assert!(sent[0]["session_display_name"].is_null());
+    for same in [
+        "source_session_id",
+        "status",
+        "request_count",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_5m_tokens",
+        "cache_creation_1h_tokens",
+        "workspace_display_label",
+    ] {
+        assert_eq!(sent[0][same], first[0][same], "{same}");
+    }
+    f.assert_quiet();
+}
+
 /// [behaviour] Links are collected whatever the toggle says, and the toggle
 /// decides the wire.
 #[test]

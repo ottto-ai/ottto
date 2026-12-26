@@ -314,7 +314,10 @@ pub(crate) fn checked_home_label(
     let named = relative.components().any(|part| {
         let part = part.as_os_str().to_str().unwrap_or_default();
         part.split(' ').any(|word| {
-            email_shaped(word) || credential_prefix(word) || (opaque_token(word) && !is_slot(word))
+            email_shaped(word)
+                || credential_prefix(word)
+                || crate::key_shapes::holds_key(word)
+                || (opaque_token(word) && !is_slot(word))
         })
     }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
@@ -978,6 +981,7 @@ pub(super) fn sensitive_text(value: &str) -> bool {
     // Addresses are found in the whole value: a local part may end in a
     // sign the word split below cuts at (`jane=@example.com`).
     email_shaped(value)
+        || crate::key_shapes::holds_key(value)
         || value
             .split(|c: char| {
                 c.is_whitespace()

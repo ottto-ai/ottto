@@ -1,0 +1,370 @@
+{
+  "note": "Shared by the server and the Mac app, byte for byte. Made-up texts only. A key is made when the test runs, as `start` + `fixed` + `length` random signs of `alphabet` (+ `then`: a dot and a second part). `shortest` counts the signs after `start`. Where `digit_or_capital` is set, the first `shortest` signs must hold a digit or a capital letter; if not, make the key again. Each key is found in every place, at every length from `shortest` up to the whole, and not found one sign below it.",
+  "alphabets": {
+    "hex": "0123456789abcdef",
+    "digit": "0123456789",
+    "upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+    "letter": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "alnum": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "url": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  },
+  "kinds": [
+    {
+      "name": "ingest",
+      "start": "otel_",
+      "alphabet": "hex",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otdev",
+      "start": "otdev_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otsi",
+      "start": "otsi_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otsr",
+      "start": "otsr_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otrelay",
+      "start": "otrelay_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otsc",
+      "start": "otsc_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otsct",
+      "start": "otsct_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "otrr",
+      "start": "otrr_",
+      "alphabet": "url",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "occ",
+      "start": "occ_",
+      "alphabet": "alnum",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "ocs",
+      "start": "ocs_",
+      "alphabet": "alnum",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "aws",
+      "start": "AKIA",
+      "alphabet": "upper",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "aws session",
+      "start": "ASIA",
+      "alphabet": "upper",
+      "length": 16,
+      "shortest": 16
+    },
+    {
+      "name": "signed token",
+      "start": "eyJ",
+      "alphabet": "alnum",
+      "length": 33,
+      "shortest": 16,
+      "then": {
+        "alphabet": "url",
+        "length": 90
+      }
+    },
+    {
+      "name": "github p",
+      "start": "ghp_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16
+    },
+    {
+      "name": "github o",
+      "start": "gho_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16
+    },
+    {
+      "name": "github u",
+      "start": "ghu_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16
+    },
+    {
+      "name": "github s",
+      "start": "ghs_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16
+    },
+    {
+      "name": "github r",
+      "start": "ghr_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16
+    },
+    {
+      "name": "github fine",
+      "start": "github_pat_",
+      "alphabet": "alnum",
+      "length": 82,
+      "shortest": 16
+    },
+    {
+      "name": "slack a",
+      "start": "xoxa-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack b",
+      "start": "xoxb-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack e",
+      "start": "xoxe-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack o",
+      "start": "xoxo-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack p",
+      "start": "xoxp-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack r",
+      "start": "xoxr-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "slack s",
+      "start": "xoxs-",
+      "alphabet": "alnum",
+      "length": 40,
+      "shortest": 10
+    },
+    {
+      "name": "google",
+      "start": "AIza",
+      "alphabet": "url",
+      "length": 35,
+      "shortest": 16
+    },
+    {
+      "name": "openai",
+      "start": "sk-",
+      "alphabet": "alnum",
+      "length": 48,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "openai project",
+      "start": "sk-",
+      "alphabet": "url",
+      "length": 60,
+      "shortest": 16,
+      "digit_or_capital": true,
+      "fixed": "proj-"
+    },
+    {
+      "name": "anthropic",
+      "start": "sk-",
+      "alphabet": "url",
+      "length": 95,
+      "shortest": 16,
+      "digit_or_capital": true,
+      "fixed": "ant-api03-"
+    },
+    {
+      "name": "sk_live_",
+      "start": "sk_live_",
+      "alphabet": "alnum",
+      "length": 24,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "sk_test_",
+      "start": "sk_test_",
+      "alphabet": "alnum",
+      "length": 24,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "rk_live_",
+      "start": "rk_live_",
+      "alphabet": "alnum",
+      "length": 24,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "rk_test_",
+      "start": "rk_test_",
+      "alphabet": "alnum",
+      "length": 24,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "gitlab",
+      "start": "glpat-",
+      "alphabet": "url",
+      "length": 20,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "npm",
+      "start": "npm_",
+      "alphabet": "alnum",
+      "length": 36,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "hugging face",
+      "start": "hf_",
+      "alphabet": "letter",
+      "length": 34,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "google login",
+      "start": "ya29.",
+      "alphabet": "url",
+      "length": 60,
+      "shortest": 16,
+      "digit_or_capital": true
+    },
+    {
+      "name": "bearer",
+      "start": "Bearer ",
+      "alphabet": "url",
+      "length": 20,
+      "shortest": 20
+    }
+  ],
+  "places": [
+    "{}",
+    "my-{}",
+    "my_{}",
+    "a/{}/b",
+    "KEY={}",
+    "push with {} please",
+    "notes/{}.md",
+    "'{}'",
+    "({})",
+    "key:{}",
+    "push%20{}",
+    "{}’s"
+  ],
+  "found": [
+    "password: hunter2abc",
+    "api_key=abc123def456",
+    "--password s3cretvalue",
+    "{\"api_key\": \"abcdef123\"}",
+    "fix%20password=abc123",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "sk-learn-classifier-v2",
+    "sk-2026-12-26-learning-plan",
+    "ghp_cli_wrapper_docs",
+    "xoxb-test-bot-names",
+    "hf_transformers_cache_v2",
+    "occ_internationalization",
+    "password=ignore,api_key: 123456"
+  ],
+  "kept": [
+    "task-list",
+    "desk-setup",
+    "sk-learn-pipeline-tools",
+    "risk-management-dashboard",
+    "npm_dependency_audit",
+    "hf_datasets_download",
+    "hotel_booking",
+    "otel_collector",
+    "otel_exporter_settings",
+    "bearer token rotation",
+    "password reset",
+    "fix password: reset flow",
+    "mcp__github__create_pull_request",
+    "release-notes-v1.2.3",
+    "linux-arm64-notarized",
+    "ASIAPACIFICREGIONS",
+    "AKIA_setup_guide",
+    "ASIA-pacific-region-report",
+    "otel_0123abcd",
+    "eyJ-notes",
+    "occ_settings_page",
+    "Fix password: validation fails on signup",
+    "Explain api_key: rotation in the docs",
+    "password=required in the form schema",
+    "Set api-key=header for the gateway tests",
+    "Use --password changeme in the example",
+    "Remove --password prompt from the installer",
+    "Check password=<redacted> masking",
+    "Bearer token handling in the proxy",
+    "Password: Update the signup flow",
+    "api_key: TypeError in settings",
+    "Client_Secret: Rotation Runbook",
+    "Add --password Prompt to the installer",
+    "access_token: Expired after one hour",
+    "src/upload_policy.rs",
+    "paſſword=abc123"
+  ]
+}
