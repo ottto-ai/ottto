@@ -600,8 +600,6 @@ const ROWS: &[Row] = &[
             api_base_url: None,
             key_id: None,
             organization_id: None,
-            otlp_endpoint: None,
-            ingest_key: None,
         },
         cells: [I, N, N, N, N, N, N, N, N, N, N, N],
     },
@@ -1385,8 +1383,6 @@ impl BackendFamily {
                 api_base_url: Some(ATTACKER_LOOPBACK_API_BASE_URL.into()),
                 key_id: key_id.map(str::to_owned),
                 organization_id: Some(organization.into()),
-                otlp_endpoint: None,
-                ingest_key: None,
             },
             Self::DailyReference | Self::DailyReferenceRevoke => {
                 LocalControlCommand::ProviderDailyReferenceControl {
@@ -1648,8 +1644,6 @@ fn backend_branch_points_reservation_and_binding_order() {
         api_base_url: None,
         key_id: Some(" ".into()),
         organization_id: None,
-        otlp_endpoint: None,
-        ingest_key: None,
     };
     let request = request_for(command, Column::NoCaller);
     assert_boundary(&fixture, &daemon, &pending, request, I, true, "blank key");

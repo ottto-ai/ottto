@@ -7504,8 +7504,6 @@ fn telemetry_control_ignores_request_supplied_localhost_base() {
                 api_base_url: Some(attacker_approving_backend),
                 key_id: None,
                 organization_id: None,
-                otlp_endpoint: None,
-                ingest_key: None,
             },
         ),
     );
@@ -8475,84 +8473,6 @@ fn diagnostics_upload_no_backend_returns_retryable_backend_error() {
 
 #[test]
 #[serial]
-fn telemetry_control_accepts_fresh_enable_request_without_leaking_key() {
-    let _guard = lock_backend_test_env();
-    let _binding = bind_telemetry_control_account();
-    let store_root = telemetry_key_store_root("enable");
-    let _env_guard = EnvVarGuard::set_path(TELEMETRY_KEY_FILE_STORE_ENV, &store_root);
-    let install_root = telemetry_key_store_root("enable-install");
-    let fake_claude = fake_binary_path(&install_root, "claude");
-    let _home_guard = EnvVarGuard::set_path("HOME", &install_root);
-    let _path_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_claude
-            .parent()
-            .expect("fake binary parent")
-            .as_os_str()
-            .to_os_string(),
-    );
-    // The mock backend serves both the control-token validation (resolved
-    // via the trusted OTTTO_API_BASE_URL env) and the OTLP verification
-    // marker (via otlp_endpoint). The request `api_base_url` carries a dead
-    // loopback URL: if it were still honored for token validation the
-    // request would fail, proving the resolver ignores it.
-    let api_base_url = control_token_validation_server_with_marker(200);
-    let _api_base_guard = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &api_base_url);
-    let response = handle_request(
-        &daemon(),
-        web_ui_request(
-            "req_telemetry_enable",
-            LocalControlCommand::TelemetryControl {
-                action: TelemetryControlAction::EnableTelemetry,
-                source: SourceKind::ClaudeCode,
-                control_token: test_control_token("enable_telemetry", "claude_code", 300),
-                api_base_url: Some(ATTACKER_LOOPBACK_API_BASE_URL.to_string()),
-                key_id: Some("key_123".to_string()),
-                organization_id: Some("org_123".to_string()),
-                otlp_endpoint: Some(api_base_url),
-                ingest_key: Some(SecretString::new("transit_secret_for_tests")),
-            },
-        ),
-    );
-
-    assert!(response.ok, "{response:?}");
-    let payload = response.payload.expect("payload");
-    assert_eq!(
-        payload.get("status").and_then(|value| value.as_str()),
-        Some("accepted")
-    );
-    assert_eq!(
-        payload
-            .get("requires_restart")
-            .and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert!(!payload.to_string().contains("transit_secret_for_tests"));
-    assert_eq!(
-        payload
-            .get("installation")
-            .and_then(|value| value.get("installed"))
-            .and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        TelemetryKeyStore::file_only(&store_root)
-            .load(&SourceKind::ClaudeCode, "key_123")
-            .expect("stored key"),
-        "transit_secret_for_tests"
-    );
-    let config =
-        fs::read_to_string(install_root.join(".claude/settings.json")).expect("Claude settings");
-    assert!(config.contains("CLAUDE_CODE_ENABLE_TELEMETRY"));
-    assert!(config.contains("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
-    assert!(!config.contains("transit_secret_for_tests"));
-    // Telemetry lives in settings.json only: no shell env file or line.
-    assert!(!install_root.join(".ottto/claude-telemetry.env").exists());
-    assert!(!install_root.join(".zshrc").exists());
-}
-
-#[test]
-#[serial]
 fn claim_completion_reservation_blocks_identity_writers_until_install() {
     let _guard = lock_backend_test_env();
     let files = ControlFilesFixture::new();
@@ -8626,8 +8546,6 @@ fn claim_completion_reservation_blocks_identity_writers_until_install() {
                 test_control_token("disable_telemetry", "codex", 300),
                 None,
                 Some("key_local".into()),
-                None,
-                None,
                 None,
             )
         });
@@ -9314,58 +9232,6 @@ fn provider_daily_reference_control_refuses_to_create_consent_without_authority(
 }
 
 #[test]
-fn verification_marker_body_has_single_magic_metric() {
-    let marker = verification_marker_body(
-        &SourceKind::Codex,
-        Some("77f0dbdf-3b05-47e2-a9cc-23f8d94ffdc4"),
-        None,
-        "marker_test",
-        None,
-        None,
-    );
-    let metrics = marker["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
-        .as_array()
-        .expect("metrics array");
-    assert_eq!(metrics.len(), 1);
-    assert_eq!(
-        metrics[0]["name"].as_str(),
-        Some(VERIFICATION_MARKER_METRIC_NAME)
-    );
-    let data_points = metrics[0]["sum"]["dataPoints"]
-        .as_array()
-        .expect("data points array");
-    assert_eq!(data_points.len(), 1);
-    let attrs = data_points[0]["attributes"]
-        .as_array()
-        .expect("attributes array");
-    assert!(attrs.iter().any(|attr| {
-        attr["key"].as_str() == Some(VERIFICATION_MARKER_ATTRIBUTE)
-            && attr["value"]["boolValue"].as_bool() == Some(true)
-    }));
-    assert!(!marker.to_string().contains("input_tokens"));
-    assert!(!marker.to_string().contains("output_tokens"));
-}
-
-#[test]
-fn otlp_metrics_url_normalizes_base_or_signal_endpoint() {
-    assert_eq!(
-        otlp_metrics_url("https://api.ottto.net").expect("base url"),
-        "https://api.ottto.net/v1/metrics"
-    );
-    assert_eq!(
-        otlp_metrics_url("https://api.ottto.net/v1").expect("v1 url"),
-        "https://api.ottto.net/v1/metrics"
-    );
-    assert_eq!(
-        otlp_metrics_url("https://api.ottto.net/v1/metrics").expect("metrics url"),
-        "https://api.ottto.net/v1/metrics"
-    );
-    assert!(otlp_metrics_url("https://api.ottto.net.evil").is_err());
-    assert!(otlp_metrics_url("http://127.0.0.1.evil/v1/metrics").is_err());
-    assert!(otlp_metrics_url("https://api.ottto.net@evil.example/v1/metrics").is_err());
-}
-
-#[test]
 #[serial]
 fn telemetry_control_disable_removes_stored_key() {
     let _guard = lock_backend_test_env();
@@ -9410,8 +9276,6 @@ fn telemetry_control_disable_removes_stored_key() {
                 api_base_url: Some(ATTACKER_LOOPBACK_API_BASE_URL.to_string()),
                 key_id: Some("key_disable".to_string()),
                 organization_id: None,
-                otlp_endpoint: None,
-                ingest_key: None,
             },
         ),
     );
@@ -9452,10 +9316,6 @@ fn assert_telemetry_control_requires_local_binding() {
             (SourceKind::Codex, TelemetryControlAction::Status),
             (
                 SourceKind::ClaudeCode,
-                TelemetryControlAction::EnableTelemetry,
-            ),
-            (
-                SourceKind::ClaudeCode,
                 TelemetryControlAction::DisableTelemetry,
             ),
             (SourceKind::ClaudeCode, TelemetryControlAction::Status),
@@ -9480,17 +9340,12 @@ fn assert_telemetry_control_requires_local_binding() {
                     .unwrap();
                 let _reservation = reserved.then(|| reserve_identity_mutation().unwrap());
                 let allowed = matches_binding && !reserved;
-                let enable = action == TelemetryControlAction::EnableTelemetry;
-                let base = if allowed && enable {
-                    control_token_validation_server_with_marker(200)
-                } else {
-                    control_token_validation_server_with_claims(
-                        200,
-                        json!({"user_id":user,"organization_id":organization,
-                            "device_id":"device_local","key_id":"key_local"})
-                        .to_string(),
-                    )
-                };
+                let base = control_token_validation_server_with_claims(
+                    200,
+                    json!({"user_id":user,"organization_id":organization,
+                        "device_id":"device_local","key_id":"key_local"})
+                    .to_string(),
+                );
                 let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &base);
                 let detections = std::cell::Cell::new(0);
                 let detector = |source: &SourceKind| {
@@ -9514,9 +9369,7 @@ fn assert_telemetry_control_requires_local_binding() {
                         test_control_token(action_slug(&action), source_slug(&source), 300),
                         None,
                         Some("key_local".into()),
-                        enable.then(|| "org_123".into()),
-                        enable.then(|| base.clone()),
-                        enable.then(|| SecretString::new("synthetic-key")),
+                        None,
                         &detector,
                     )
                 };
@@ -9634,8 +9487,6 @@ fn assert_telemetry_control_requires_matching_device_and_key() {
                         None,
                         request_key.map(str::to_string),
                         None,
-                        None,
-                        None,
                         &detector,
                     )
                 };
@@ -9706,8 +9557,6 @@ fn telemetry_control_disable_preserves_key_when_fence_needs_review() {
                 api_base_url: Some(ATTACKER_LOOPBACK_API_BASE_URL.to_string()),
                 key_id: Some("key_manual_fence".to_string()),
                 organization_id: None,
-                otlp_endpoint: None,
-                ingest_key: None,
             },
         ),
     );
@@ -9777,8 +9626,6 @@ fn telemetry_control_rejects_stale_token() {
                 api_base_url: None,
                 key_id: None,
                 organization_id: None,
-                otlp_endpoint: None,
-                ingest_key: None,
             },
         ),
     );
@@ -9799,12 +9646,10 @@ fn telemetry_control_rejects_mismatched_action_token() {
             LocalControlCommand::TelemetryControl {
                 action: TelemetryControlAction::DisableTelemetry,
                 source: SourceKind::Codex,
-                control_token: test_control_token("enable_telemetry", "codex", 300),
+                control_token: test_control_token("status", "codex", 300),
                 api_base_url: None,
                 key_id: Some("key_123".to_string()),
                 organization_id: None,
-                otlp_endpoint: None,
-                ingest_key: None,
             },
         ),
     );
@@ -10813,10 +10658,11 @@ fn managed_claude_relay_disable_survives_automatic_repair_and_preserves_root_opt
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     settings["env"]["USER_FLAG"] = json!("keep");
     fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let default = root.join(".claude/settings.json");
+    let approved_default = fs::read(&default).unwrap();
     assert!(disable_managed_claude_relay_settings().unwrap());
     let disabled: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(disabled["env"], json!({"USER_FLAG":"keep"}));
-    let default = root.join(".claude/settings.json");
     let default_body = fs::read(&default).unwrap();
     assert!(!claude_statusline_refresh_repair_needed(
         &default,
@@ -10826,17 +10672,27 @@ fn managed_claude_relay_disable_survives_automatic_repair_and_preserves_root_opt
     assert!(!repair_registered_managed_claude_relay_settings().unwrap());
     assert_eq!(fs::read(&default).unwrap(), default_body);
     assert!(!disable_managed_claude_relay_settings().unwrap());
-    // Explicit source enable restores approval; root-specific off remains.
-    patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123", true)
-        .unwrap();
+    // Setup and repair keep the off Disable wrote.
+    let kept =
+        patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123")
+            .unwrap()
+            .kept;
+    assert_eq!(
+        kept,
+        Some(crate::agent_configs::claude_managed_settings::Outcome::OptedOut)
+    );
+    let settings: serde_json::Value = serde_json::from_slice(&fs::read(&default).unwrap()).unwrap();
+    assert_eq!(settings["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "0");
     assert!(!repair_registered_managed_claude_relay_settings().unwrap());
     let mut settings: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     settings["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"] = json!("0");
     fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
     disable_managed_claude_relay_settings().unwrap();
-    patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123", true)
-        .unwrap();
+    // A root's own off remains while the default settings are approved.
+    fs::write(&default, approved_default).unwrap();
+    assert!(approved_managed_claude_relay_endpoint().unwrap().is_some());
+    patch_claude_code_settings_with_relay_base(&test_machine(), "http://127.0.0.1:48123").unwrap();
     assert!(!repair_registered_managed_claude_relay_settings().unwrap());
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(settings["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "0");
@@ -11401,22 +11257,6 @@ fn codex_source_off_respects_no_touch_override_at_startup() {
 }
 
 #[test]
-fn codex_source_off_rejects_enable_without_touching_control_token_or_key_store() {
-    let result = telemetry_control(
-        &daemon(),
-        TelemetryControlAction::EnableTelemetry,
-        SourceKind::Codex,
-        "not-a-token".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(matches!(result, Err(LocalApiError::InvalidRequest(_))));
-}
-
-#[test]
 fn claude_code_config_state_detects_settings_shape_without_env_fence_dependency() {
     let root = control_test_root("claude-config-state");
     fs::create_dir_all(&root).expect("create root");
@@ -11444,7 +11284,6 @@ fn claude_code_config_state_detects_settings_shape_without_env_fence_dependency(
         &test_machine(),
         &support_dir,
         &default_base,
-        false,
     )
     .expect("seed clean settings");
     let clean_body = fs::read_to_string(&clean).expect("read clean settings");
@@ -11484,7 +11323,6 @@ fn claude_code_config_state_detects_settings_shape_without_env_fence_dependency(
         &test_machine(),
         &support_dir,
         &default_base,
-        false,
     )
     .expect("restore clean wrapper");
 
@@ -14074,7 +13912,7 @@ fn setup_run_terminal_scan_server(setup_run_id: &'static str, detail: &'static s
 }
 
 fn control_token_validation_server(status: u16) -> String {
-    control_token_validation_server_with_claims(status, r#"{"source":"codex","action":"enable_telemetry","organization_id":"org_123","user_id":"user_123","expires_at":"2026-05-17T00:00:00Z"}"#.into())
+    control_token_validation_server_with_claims(status, r#"{"source":"codex","action":"disable_telemetry","organization_id":"org_123","user_id":"user_123","expires_at":"2026-05-17T00:00:00Z"}"#.into())
 }
 
 fn control_token_validation_server_with_claims(status: u16, claims: String) -> String {
@@ -14243,45 +14081,6 @@ fn observed_install_registration_remains_live_until_operation_finishes() {
     assert_eq!(response["preparation_id"], "preparation_should_not_rotate");
     assert!(observed.recv_timeout(Duration::from_secs(2)).unwrap());
     let _ = operation_finished.send(());
-}
-
-fn control_token_validation_server_with_marker(status: u16) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test backend");
-    let address = listener.local_addr().expect("local address");
-    thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept validation request");
-        read_complete_http_request(&mut stream);
-        let (reason, body) = if status == 200 {
-            (
-                "OK",
-                r#"{"source":"codex","action":"enable_telemetry","organization_id":"org_123","user_id":"user_123","expires_at":"2026-05-17T00:00:00Z"}"#,
-            )
-        } else {
-            ("Unauthorized", r#"{"detail":"Invalid app control token"}"#)
-        };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write validation response");
-        if status != 200 {
-            return;
-        }
-
-        let (mut marker_stream, _) = listener.accept().expect("accept marker request");
-        read_complete_http_request(&mut marker_stream);
-        let body = "{}";
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        marker_stream
-            .write_all(response.as_bytes())
-            .expect("write marker response");
-    });
-    format!("http://{address}")
 }
 
 fn diagnostics_upload_server(captured: Arc<Mutex<Option<String>>>) -> String {

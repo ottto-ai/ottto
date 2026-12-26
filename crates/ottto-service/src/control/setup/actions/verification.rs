@@ -3,14 +3,12 @@
 use crate::control::backend_error_indicates_account_gone;
 use crate::control::execute_write_config_repair;
 use crate::control::json;
-use crate::control::not_installed_verification_result;
 use crate::control::patch_disabled_message;
 use crate::control::reconcile_codex_source_off;
 use crate::control::require_authorized_local_client;
 use crate::control::setup_run_token_for_connection;
 use crate::control::setup_source_paused;
 use crate::control::snapshot_device_credentials_include_source;
-use crate::control::source_binary_present;
 use crate::control::source_config_state_for_daemon;
 use crate::control::source_display_name;
 use crate::control::source_patch_disabled;
@@ -32,6 +30,7 @@ use crate::control::SourceVerificationScope;
 use crate::control::SourceVerificationStatus;
 use crate::control::StableMessage;
 use crate::control::CLAUDE_OAUTH_REAUTH_REQUIRED_CODE;
+use crate::control::SOURCE_NOT_INSTALLED_CODE;
 
 /// Status, message and backend result of a setup action, plus the
 /// verification result a verify_source action computed.
@@ -343,4 +342,44 @@ pub(in crate::control) fn verification_result_with_config(
         route_results: Vec::new(),
         check: None,
     }
+}
+
+pub(in crate::control) fn truncate_diagnostic(value: &str) -> String {
+    const MAX_DIAGNOSTIC_CHARS: usize = 280;
+    if value.chars().count() <= MAX_DIAGNOSTIC_CHARS {
+        return value.to_string();
+    }
+    let mut truncated = value.chars().take(MAX_DIAGNOSTIC_CHARS).collect::<String>();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Whether the source's CLI binary is genuinely present on this machine, using
+/// the canonical presence contract (binary found, or — for Codex/Pi — a genuine
+/// user config directory). Claude requires the binary: a lone
+/// `~/.claude/settings.json` that Ottto's own patch writes does not count.
+pub(in crate::control) fn source_binary_present(source: &SourceKind) -> bool {
+    crate::agent_configs::detection::source_present_locally(source)
+}
+
+/// A clean, non-blocking verification result for a source that is not installed
+/// on this machine. Uses a dedicated `source_not_installed` code so the health
+/// projection renders it as informational `not_found` (finish setup) rather than
+/// a blocking `verify_failed`/`repair_required` telemetry problem.
+pub(in crate::control) fn not_installed_verification_result(
+    source: SourceKind,
+    config: SourceConfigState,
+) -> SourceVerificationResult {
+    let text = format!(
+        "{} is not installed on this Mac, so there is nothing to verify. Install {} on this Mac to start sending telemetry, or leave it off here.",
+        source_display_name(&source),
+        source_display_name(&source),
+    );
+    verification_result_with_config(
+        source,
+        config,
+        SourceVerificationStatus::Warning,
+        SOURCE_NOT_INSTALLED_CODE,
+        &text,
+    )
 }
