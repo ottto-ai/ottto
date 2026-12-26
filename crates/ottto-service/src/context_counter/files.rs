@@ -226,7 +226,8 @@ impl Costs {
     }
 
     fn mask(&mut self) {
-        self.by_type = true;
+        // An empty table has no name to drop and can still take new ones.
+        self.by_type |= !self.entries.is_empty();
         self.rows = 0;
         for (name, rows) in take(&mut self.entries) {
             for (_, counts) in rows {
