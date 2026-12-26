@@ -3,6 +3,7 @@
 use crate::control::backend_error_indicates_account_gone;
 use crate::control::execute_write_config_repair;
 use crate::control::json;
+use crate::control::load_claude_config_slot_settings;
 use crate::control::patch_disabled_message;
 use crate::control::reconcile_codex_source_off;
 use crate::control::require_authorized_local_client;
@@ -163,13 +164,9 @@ fn verify_source_unchecked(
                 daemon.clear_recoverable_pending_auth_for_authorized_client()?
             }
             Ok(_) => {}
-            Err(LocalApiError::Backend(details))
-                if matches!(
-                    details.kind,
-                    BackendErrorKind::Unreachable | BackendErrorKind::Unavailable
-                ) =>
-            {
-                if recoverable_pending_account {
+            Err(error) if backend_did_not_answer(&error) => {
+                // Status shows a claim over a bound account as connected.
+                if daemon.state()?.account.state == LocalAccountState::ClaimPending {
                     return Ok(verification_result_with_config(
                         source,
                         config,
@@ -198,73 +195,82 @@ fn verify_source_unchecked(
         }
     }
 
-    Ok(if !source_binary_present(&source) {
-        not_installed_verification_result(source, config)
-    } else if !snapshot_device_credentials_include_source(source_slug(&source), true) {
-        let text = if source == SourceKind::Codex {
-            "Codex local import needs this Mac's source registration. Finish setup in Ottto, then check again."
+    Ok(
+        if !crate::agent_configs::detection::source_present_locally(&source) {
+            not_installed_verification_result(source, config)
+        } else if !snapshot_device_credentials_include_source(source_slug(&source), true) {
+            let text = if source == SourceKind::Codex {
+                "Codex local import needs this Mac's source registration. Finish setup in Ottto, then check again."
+            } else {
+                "This app needs this Mac's source registration. Finish setup in Ottto, then check again."
+            };
+            verification_result_with_config(
+                source,
+                config,
+                SourceVerificationStatus::Warning,
+                "relay_device_not_provisioned",
+                text,
+            )
+        } else if source == SourceKind::Codex {
+            codex_local_import_verification(config)
+        } else if source == SourceKind::ClaudeCode && claude_needs_sign_in()? {
+            verification_result_with_config(
+                source,
+                config,
+                SourceVerificationStatus::ReconnectRequired,
+                CLAUDE_OAUTH_REAUTH_REQUIRED_CODE,
+                "This Claude login needs you to sign in again. Ottto itself is still connected.",
+            )
+        } else if !config.drift.is_empty() {
+            config_drift_verification_result(source, config, repair)
         } else {
-            "This app needs this Mac's source registration. Finish setup in Ottto, then check again."
-        };
-        verification_result_with_config(
-            source,
-            config,
-            SourceVerificationStatus::Warning,
-            "relay_device_not_provisioned",
-            text,
-        )
-    } else if source == SourceKind::Codex {
-        codex_local_import_verification(config)
-    } else if source == SourceKind::ClaudeCode && claude_needs_sign_in(daemon)? {
-        verification_result_with_config(
-            source,
-            config,
-            SourceVerificationStatus::ReconnectRequired,
-            CLAUDE_OAUTH_REAUTH_REQUIRED_CODE,
-            "This Claude login needs you to sign in again. Ottto itself is still connected.",
-        )
-    } else if !config.drift.is_empty() {
-        config_drift_verification_result(source, config, repair)
-    } else {
-        let text = format!(
-            "Setup is ready. Usage shows up after you next use {}.",
-            source_display_name(&source)
-        );
-        verification_result_with_config(
-            source,
-            config,
-            SourceVerificationStatus::Warning,
-            "setup_ready",
-            &text,
-        )
-    })
+            let text = format!(
+                "Setup is ready. Usage shows up after you next use {}.",
+                source_display_name(&source)
+            );
+            verification_result_with_config(
+                source,
+                config,
+                SourceVerificationStatus::Warning,
+                "setup_ready",
+                &text,
+            )
+        },
+    )
 }
 
-fn claude_needs_sign_in(daemon: &LocalDaemon) -> Result<bool, LocalApiError> {
-    use crate::agent_status::ClaudeLocalLoginState as State;
-    let connected = daemon
-        .state()?
-        .sources
-        .iter()
-        .find(|health| health.source == SourceKind::ClaudeCode)
-        .and_then(|health| health.agent_status.as_ref())
-        .is_some_and(|snapshot| {
-            snapshot
-                .diagnostics
-                .iter()
-                .any(|d| d.code == crate::agent_status::CLAUDE_OTTTO_SIGNED_IN)
-        });
-    if connected || crate::agent_status::claude_default_print_mode_uses_alternative_auth(false) {
-        return Ok(false);
+/// The refresh got no answer, which says nothing about this Mac's connection.
+fn backend_did_not_answer(error: &LocalApiError) -> bool {
+    match error {
+        LocalApiError::TimedOut(_) => true,
+        LocalApiError::Backend(details) => matches!(
+            details.kind,
+            BackendErrorKind::Unreachable | BackendErrorKind::Unavailable
+        ),
+        _ => false,
     }
+}
+
+fn claude_needs_sign_in() -> Result<bool, LocalApiError> {
+    use crate::agent_status::ClaudeLocalLoginState as State;
     let login = crate::agent_status::read_claude_live_login_for_slot(
         &ottto_core::ClaudeConfigDirSlot::Default,
     );
-    Ok(
-        matches!(login.state, State::SignedOutByCli | State::NeedsLogin)
-            || (login.state == State::RefreshPending
-                && crate::claude_refresher::default_refresh_requires_sign_in(&login)),
-    )
+    let default_signed_out = matches!(login.state, State::SignedOutByCli | State::NeedsLogin)
+        || (login.state == State::RefreshPending
+            && crate::claude_refresher::default_refresh_requires_sign_in(&login));
+    if !default_signed_out
+        || crate::agent_status::claude_default_print_mode_uses_alternative_auth(false)
+    {
+        return Ok(false);
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let accounts = load_claude_config_slot_settings()?;
+    Ok(!accounts
+        .managed_slots
+        .iter()
+        .chain(&accounts.external_slots)
+        .any(|slot| crate::agent_status::claude_slot_connection_usable(&slot.collection, now)))
 }
 
 fn config_drift_verification_result(
@@ -344,29 +350,11 @@ pub(in crate::control) fn verification_result_with_config(
     }
 }
 
-pub(in crate::control) fn truncate_diagnostic(value: &str) -> String {
-    const MAX_DIAGNOSTIC_CHARS: usize = 280;
-    if value.chars().count() <= MAX_DIAGNOSTIC_CHARS {
-        return value.to_string();
-    }
-    let mut truncated = value.chars().take(MAX_DIAGNOSTIC_CHARS).collect::<String>();
-    truncated.push_str("...");
-    truncated
-}
-
-/// Whether the source's CLI binary is genuinely present on this machine, using
-/// the canonical presence contract (binary found, or — for Codex/Pi — a genuine
-/// user config directory). Claude requires the binary: a lone
-/// `~/.claude/settings.json` that Ottto's own patch writes does not count.
-pub(in crate::control) fn source_binary_present(source: &SourceKind) -> bool {
-    crate::agent_configs::detection::source_present_locally(source)
-}
-
 /// A clean, non-blocking verification result for a source that is not installed
 /// on this machine. Uses a dedicated `source_not_installed` code so the health
 /// projection renders it as informational `not_found` (finish setup) rather than
 /// a blocking `verify_failed`/`repair_required` telemetry problem.
-pub(in crate::control) fn not_installed_verification_result(
+fn not_installed_verification_result(
     source: SourceKind,
     config: SourceConfigState,
 ) -> SourceVerificationResult {
@@ -382,4 +370,17 @@ pub(in crate::control) fn not_installed_verification_result(
         SOURCE_NOT_INSTALLED_CODE,
         &text,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_out_refresh_is_not_a_sign_in_failure() {
+        assert!(backend_did_not_answer(&LocalApiError::TimedOut(
+            "refresh".into()
+        )));
+        assert!(!backend_did_not_answer(&LocalApiError::NetworkUnavailable));
+    }
 }

@@ -2571,22 +2571,6 @@ fn create_control_test_dir(path: &Path) {
     }
 }
 
-fn fake_binary_path(root: &Path, name: &str) -> PathBuf {
-    let bin_dir = root.join("bin");
-    fs::create_dir_all(&bin_dir).expect("fake bin dir");
-    let binary = bin_dir.join(name);
-    fs::write(&binary, "#!/bin/sh\n").expect("fake binary");
-    if name == "claude" {
-        // Provide an empty local credential store for Claude probes.
-        let security = bin_dir.join("security");
-        fs::write(&security, "#!/bin/sh\nexit 44\n").expect("fake security");
-        #[cfg(unix)]
-        fs::set_permissions(&security, fs::Permissions::from_mode(0o755))
-            .expect("fake security mode");
-    }
-    binary
-}
-
 fn count_backup_files(path: &Path) -> usize {
     fs::read_dir(path)
         .map(|entries| {

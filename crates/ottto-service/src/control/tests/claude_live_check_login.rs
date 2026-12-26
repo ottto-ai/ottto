@@ -194,6 +194,14 @@ fn connected_offline_check_requires_the_app_grant() {
     crate::test_scratch::write_executable(&fake.root.join("bin/pi"), b"#!/bin/sh\nexit 1\n", 0o755);
     assert_ready(check(&daemon, SourceKind::ClaudeCode, true));
     assert_ready(check(&daemon, SourceKind::Pi, false));
+    daemon.state().unwrap().account.state = LocalAccountState::ClaimPending;
+    let pending = check(&daemon, SourceKind::Pi, false);
+    assert_eq!(pending.message.code, "claim_pending");
+    assert_eq!(
+        pending.status,
+        SourceVerificationStatus::AccountNotConnected
+    );
+    daemon.state().unwrap().account.state = LocalAccountState::Connected;
     FileDeviceStore::default()
         .save(&relogin_device("device_test", &["codex"]))
         .unwrap();
@@ -269,21 +277,26 @@ fn claude_sign_in_takes_priority_over_drift_unless_another_login_works() {
         let _bedrock = EnvVarGuard::set_str("CLAUDE_CODE_USE_BEDROCK", "1");
         assert_ready(check(&daemon, SourceKind::ClaudeCode, false));
     }
-    let mut snapshot =
-        crate::tests::available_agent_status(SourceKind::ClaudeCode, "2026-05-05T10:00:00Z");
-    snapshot
-        .diagnostics
-        .push(ottto_protocol::AgentStatusDiagnostic::source(
-            crate::agent_status::CLAUDE_OTTTO_SIGNED_IN,
-            ottto_protocol::AgentDiagnosticSeverity::Info,
-            "Signed in",
-        ));
-    daemon.record_agent_status_health(snapshot).unwrap();
-    assert_ready(check(&daemon, SourceKind::ClaudeCode, false));
-    assert_eq!(
-        daemon.state().unwrap().sources[0].grade,
-        ottto_protocol::HealthGrade::Ok
-    );
+    let accounts = FileClaudeConfigSlotSettingsStore::default()
+        .register_path(1, fake.root.join("work").display().to_string())
+        .unwrap();
+    let slot = &accounts.external_slots[0].slot_id;
+    for (access_expires_at, code) in [
+        ("2020-01-01T00:00:00Z", CLAUDE_OAUTH_REAUTH_REQUIRED_CODE),
+        ("2099-01-01T00:00:00Z", "setup_ready"),
+    ] {
+        fs::write(
+            fake.root.join("support").join("claude-config-slot-collection-state.json"),
+            json!({"schema_version":1,"slots":{slot:{"state":"fresh","access_expires_at":access_expires_at}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            check(&daemon, SourceKind::ClaudeCode, false).message.code,
+            code,
+            "{access_expires_at}"
+        );
+    }
     assert!(fake.spawns().is_empty());
     assert!(crate::provider_calls::test_lines(
         crate::provider_calls::CallKind::ClaudeSmokePrompt,

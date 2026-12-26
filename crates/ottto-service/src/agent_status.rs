@@ -317,7 +317,8 @@ use claude::selection::collect_claude_status_snapshots;
 use claude::selection::strip_slot_owned_plan_observations;
 #[cfg(test)]
 use claude::selection::ClaudePausedUsageAccount;
-pub(crate) use claude::selection::CLAUDE_OTTTO_SIGNED_IN;
+#[cfg(test)]
+use claude::selection::CLAUDE_OTTTO_SIGNED_IN;
 pub(crate) use claude::selection::CLAUDE_USAGE_CHECKS_PAUSED_DIAGNOSTIC_CODE;
 pub(crate) use claude::slot_state::annotate_claude_accounts_status;
 use claude::slot_state::bounded_claude_collection_timestamp;

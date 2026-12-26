@@ -3384,6 +3384,21 @@ mod tests {
         assert!(crate::claude_shell_telemetry::is_problem(
             &health.problems[1]
         ));
+        drop(state);
+        let mut absent = available_agent_status(SourceKind::Pi, "2026-05-05T10:00:00Z");
+        absent.status = AgentStatusState::NotInstalled;
+        daemon.record_agent_status_health(absent).unwrap();
+        result.source = SourceKind::Pi;
+        daemon.record_verification_result(&result).unwrap();
+        let state = daemon.state().unwrap();
+        let pi = state
+            .sources
+            .iter()
+            .find(|row| row.source == SourceKind::Pi)
+            .unwrap();
+        assert_eq!(pi.state, SourceState::Healthy);
+        assert!(pi.problems.is_empty());
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -4033,10 +4048,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
-    pub(super) fn available_agent_status(
-        source: SourceKind,
-        captured_at: &str,
-    ) -> AgentStatusSnapshot {
+    fn available_agent_status(source: SourceKind, captured_at: &str) -> AgentStatusSnapshot {
         AgentStatusSnapshot {
             source,
             status: AgentStatusState::Available,

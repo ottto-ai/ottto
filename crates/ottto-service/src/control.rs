@@ -453,10 +453,8 @@ use setup::actions::setup_run_attach_body;
 use setup::actions::telemetry_control;
 #[cfg(test)]
 use setup::actions::telemetry_control_with_detector;
-use setup::actions::verification::not_installed_verification_result;
 use setup::actions::verification::run_verify_source_action;
-use setup::actions::verification::source_binary_present;
-use setup::actions::verification::truncate_diagnostic;
+#[cfg(test)]
 use setup::actions::verification::verification_result_with_config;
 use setup::actions::verification::verify_source;
 use setup::claims::auth_claim_is_expired;

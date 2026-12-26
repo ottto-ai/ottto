@@ -101,19 +101,6 @@ impl LocalDaemon {
                 health.collector = existing.collector.clone();
                 health.last_seen_at = existing.last_seen_at.clone();
                 health.connected_at = existing.connected_at.clone().or(health.connected_at);
-                if let Some(problem) = existing
-                    .problems
-                    .iter()
-                    .find(|p| p.code == StableProblemCode::TelemetryDisabledByAdmin)
-                    && verification_attention_is_current(existing, &health)
-                {
-                    health.problems.push(problem.clone());
-                    health.last_verified_at = existing.last_verified_at.clone();
-                    if health.grade != HealthGrade::Critical {
-                        health.state = SourceState::NeedsConfirmation;
-                        health.grade = HealthGrade::Warning;
-                    }
-                }
             }
         } else if result.source == SourceKind::Codex && result.message.code == "codex_local_import"
         {
@@ -439,7 +426,11 @@ fn source_health_from_verification(
         .find(|health| health.source == result.source)
         .and_then(|health| health.agent_status.clone());
     let ready = result.message.code == "setup_ready";
-    if ready && let Some(snapshot) = agent_status {
+    // The check found the app, so an older "not installed" status is out of date.
+    if ready
+        && let Some(snapshot) =
+            agent_status.filter(|status| status.status != AgentStatusState::NotInstalled)
+    {
         let mut health = source_health_from_agent_status(state, snapshot);
         health.config = result.config.clone();
         return health;
