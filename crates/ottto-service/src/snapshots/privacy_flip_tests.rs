@@ -536,31 +536,71 @@ fn upgrade_from_delivery_bound_state_reads_and_holds_nothing() {
     }
 }
 
-/// [money] A session whose title holds the shape of a key, first read with the
+/// [money] A session whose text holds the shape of a key, first read with the
 /// rule off: the unchanged file is not read and nothing is
 /// sent, also after a restart. A read of the same bytes sends one body that
-/// differs in the title only, and then it is quiet.
+/// differs in that text only, and then it is quiet.
 #[test]
-fn a_sent_title_with_a_key_shape_is_left_out_from_the_next_read_on() {
+fn a_sent_text_with_a_key_shape_is_left_out_from_the_next_read_on() {
     // Reopens a store it just published; see `test_isolation`.
     if !crate::test_isolation::run_here() {
         return;
     }
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let line = |more: Value| {
+        let mut line = json!({"timestamp":"2026-10-29T10:00:00Z","sessionId":SESSION,"cwd":"/synthetic/repo","gitBranch":"main"});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line
+    };
+
+    let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
+    let [first, second] = sent_before_and_after_the_rule(line(json!({"summary":title})), "api_key");
+    assert_eq!(first["session_display_name"], json!(title));
+    assert!(second["session_display_name"].is_null());
+    assert_eq!(first["tool_usage"], second["tool_usage"]);
+
+    // Only the tool list changes, so the session keeps its fingerprint.
+    let call = |id: &str, name: &str| json!({"type":"tool_use","id":id,"name":name,"input":{}});
+    let [first, second] = sent_before_and_after_the_rule(
+        line(
+            json!({"type":"assistant","requestId":"tools-request","message":{"id":"tools","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":5,"output_tokens":3},"content":[
+                call("1", &shaped),
+                call("2", &format!("{shaped}_two")),
+                call("3", &format!("mcp__server__{shaped}")),
+            ]}}),
+        ),
+        &shaped,
+    );
+    assert_eq!(first["tool_usage"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        second["tool_usage"],
+        json!([
+            {"name":"other","count":2},
+            {"name":crate::upload_policy::HIDDEN_MCP_NAME,"count":1},
+        ])
+    );
+    assert_eq!(
+        first["snapshot_fingerprint"],
+        second["snapshot_fingerprint"]
+    );
+}
+
+/// The body sent with the rule off and the one a later read sends with it on.
+fn sent_before_and_after_the_rule(line: Value, shaped: &str) -> [Value; 2] {
     let source = SnapshotSource::ClaudeCode;
     let on = mode(true);
-    // Made here, so that the repository holds no such text.
-    let title = format!("Rotate api_key: {}", "a1b2".repeat(3));
     let mut f = crate::key_shapes::without_the_rule(|| {
         let mut f = Fixture::new(source);
-        f.append(&[
-            json!({"timestamp":"2026-10-29T10:00:00Z","sessionId":SESSION,"summary":title,"cwd":"/synthetic/repo","gitBranch":"main"}),
-        ]);
+        f.append(&[line]);
         f.flip_to(on);
         assert_eq!(f.adopt().files, 1);
         f
     });
     let first = f.uploader.posts.concat();
-    assert_eq!(first[0]["session_display_name"], json!(title));
+    assert!(first[0].to_string().contains(shaped));
     e2_pipeline_scan_fixture::retain_indexed_walk_for_test(
         &mut f.index,
         source,
@@ -588,8 +628,8 @@ fn a_sent_title_with_a_key_shape_is_left_out_from_the_next_read_on() {
     assert_eq!(f.uploader.posts.len(), posts + 1, "one upload");
     let sent = f.uploader.posts.last().unwrap();
     assert_eq!(sent.len(), 1, "one body");
-    assert!(!sent[0].to_string().contains("api_key"));
-    assert!(sent[0]["session_display_name"].is_null());
+    let second = sent[0].clone();
+    assert!(!second.to_string().contains(shaped));
     for same in [
         "source_session_id",
         "status",
@@ -601,9 +641,10 @@ fn a_sent_title_with_a_key_shape_is_left_out_from_the_next_read_on() {
         "cache_creation_1h_tokens",
         "workspace_display_label",
     ] {
-        assert_eq!(sent[0][same], first[0][same], "{same}");
+        assert_eq!(second[same], first[0][same], "{same}");
     }
     f.assert_quiet();
+    [first[0].clone(), second]
 }
 
 /// [behaviour] Links are collected whatever the toggle says, and the toggle
