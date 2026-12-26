@@ -1567,6 +1567,9 @@ repeats in a whole column once per row. One piece always goes, however large.
 A POST the server refuses for its size (413) leaves its days owed, counted in
 `days_held_for_size`, and the POSTs behind it still go. Each later pass packs the
 owed days again until they are 14 days old.
+`days_file_costs` and `days_file_reads` count the days sent with a file list that
+has costs and with one that has none. A day sent again counts again; an empty
+list counts in neither.
 Receipts settle only when every piece has a final answer. A wholly stale
 day is final. If any piece is stale and another is accepted, the pass
 counts `stale_mixed` once and the next pass resends the whole day at a
