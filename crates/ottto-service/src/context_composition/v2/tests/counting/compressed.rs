@@ -149,11 +149,10 @@ fn an_archive_without_a_length_names_its_cause() {
     let path = env.root.join("a.jsonl.zst");
     fs::create_dir_all(&env.root).unwrap();
     let text = body(&turn(&env, 1));
-    let packed = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
-    assert!(zstd::zstd_safe::get_frame_content_size(&packed)
-        .unwrap()
-        .is_none());
-    fs::write(&path, packed).unwrap();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_contentsize(false).unwrap();
+    encoder.write_all(text.as_bytes()).unwrap();
+    fs::write(&path, encoder.finish().unwrap()).unwrap();
     let stats = env.run(CODEX, at, None);
     for word in ["compressed_refused", "compressed_no_length"] {
         assert_eq!(stats.windows[word], 1);
