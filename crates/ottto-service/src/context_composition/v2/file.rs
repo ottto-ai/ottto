@@ -159,7 +159,7 @@ impl Names<'_> {
             None
         } else if folder.is_some_and(agent) {
             Some(FilePlace::Agent)
-        } else if folder.is_none() && TEMPORARY.iter().any(|dir| path.starts_with(dir)) {
+        } else if folder.is_none() && temporary(path) {
             Some(FilePlace::Temporary)
         } else {
             let there = path.symlink_metadata().is_ok();
@@ -172,14 +172,17 @@ impl Names<'_> {
     }
 }
 
-const TEMPORARY: [&str; 6] = [
-    "/tmp",
-    "/private/tmp",
-    "/var/tmp",
-    "/private/var/tmp",
-    "/var/folders",
-    "/private/var/folders",
-];
+/// A temporary folder of the system, also by its real path under `/private`.
+fn temporary(path: &Path) -> bool {
+    let inside = path
+        .strip_prefix("/private")
+        .or_else(|_| path.strip_prefix("/"))
+        .unwrap_or(path);
+    let folders = ottto_protocol::path_roots::var_folders().trim_start_matches('/');
+    ["tmp", "var/tmp", folders]
+        .iter()
+        .any(|dir| inside.starts_with(dir))
+}
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {

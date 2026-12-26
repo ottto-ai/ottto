@@ -133,10 +133,15 @@ fn groups_and_refusals_never_keep_the_original_path() {
         copied_before: None,
         fallback_day: 12,
     };
+    let user = format!("{}x/a.rs", ottto_protocol::path_roots::var_folders());
+    let real = format!("/private{user}");
     for (raw, place) in [
         ("/work/.claude/plans/a.rs", Place::Agent),
         ("/work/.codex/notes/a.rs", Place::Agent),
         ("/tmp/a.rs", Place::Temporary),
+        ("/private/var/tmp/a.rs", Place::Temporary),
+        (&user, Place::Temporary),
+        (&real, Place::Temporary),
         ("/etc/hosts", Place::Outside),
     ] {
         let name = out.file_share(Part::FileTool, Some(raw), true).unwrap();
