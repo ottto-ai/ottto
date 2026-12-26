@@ -1,4 +1,4 @@
-use super::{holds_ingest_key_start, holds_key};
+use super::holds_key;
 use serde_json::Value;
 
 fn cases() -> Value {
@@ -68,37 +68,6 @@ fn other_texts_that_are_found_and_ordinary_names_that_are_kept() {
         }
     }
     assert!(!holds_key(""));
-}
-
-/// [privacy] Every `otel_` in the text must go on as an ordinary name.
-#[test]
-fn an_ordinary_open_telemetry_name_is_no_key_start() {
-    for (text, held) in [
-        ("otel_exporter", false),
-        ("otel_collector/src/otel_feeder.rs", false),
-        ("hotel_booking", false),
-        ("otel_0123abcg", false),
-        ("open telemetry", false),
-        ("otel_", true),
-        ("otel_4318", true),
-        ("otel_feed", true),
-        ("otel_feed/readme.md", true),
-        ("otel_0123abcdg", true),
-        ("otel_exporter/otel_4318", true),
-        ("hotel_4318", true),
-        ("otel_\u{e9}t\u{e9}", true),
-    ] {
-        assert_eq!(holds_ingest_key_start(text), held, "{text}");
-        for name in [text.to_string(), text.to_uppercase()] {
-            let sent = crate::context_footprint::safe_text(&name, 128);
-            assert_eq!(sent.is_none(), held, "{name}");
-            assert_eq!(
-                !crate::composition_kinds::shell::is_plain_path(&name),
-                held,
-                "{name}"
-            );
-        }
-    }
 }
 
 /// [resource] Ten thousand titles, names and paths are checked in well under

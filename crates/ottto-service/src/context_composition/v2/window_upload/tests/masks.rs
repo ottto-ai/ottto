@@ -230,9 +230,7 @@ fn daily_totals_leave_a_key_shape_out_at_their_next_upload() {
     let shaped = format!("{front}{}", "kV7q".repeat(3));
     let across = format!("{front}/{}", "kV7q".repeat(2));
     let mut scope = Scope::new(SCOPE, info());
-    // The label of the last tool is cut right after `otel_`.
-    let cut = format!("{}otel_exporter", "x".repeat(59));
-    let tools = [&*shaped, &*across, &*cut, "docs/list", "otel_exporter/list"];
+    let tools = [&*shaped, &*across, "docs/list"];
     for (tool, day) in tools.into_iter().zip(8..) {
         let totals = ToolTotals {
             calls: 3,
@@ -285,8 +283,7 @@ fn daily_totals_leave_a_key_shape_out_at_their_next_upload() {
     assert_eq!(sent.len(), 2);
     let text = sent[1].to_string();
     assert!(!text.contains(&front));
-    assert!(!text.contains("xxx"));
-    for kept in ["docs/list", "otel_exporter/list", "src/lib.rs"] {
+    for kept in ["docs/list", "src/lib.rs"] {
         assert!(text.contains(kept), "{kept}");
     }
 }

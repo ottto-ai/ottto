@@ -270,10 +270,9 @@ fn label(raw: &str) -> Option<String> {
         return refused();
     }
     // The receiver refuses a control or direction character in a name, and
-    // the whole unit with it. Every `otel_` name stays unnamed, as in the days
-    // already counted.
+    // the whole unit with it.
     saved_text(raw, usize::MAX)
-        .filter(|name| plain_text(name) && !name.to_ascii_lowercase().contains("otel_"))
+        .filter(|name| plain_text(name))
         .or_else(refused)
 }
 

@@ -81,7 +81,7 @@ fn is_repo_relative(path: &str) -> bool {
 /// Admission's forbidden fragments for any plain path (from the server's
 /// footprint schema), matched case-insensitively. The two forward-slash home
 /// roots are checked through `path_roots` (they are not stored as literals).
-const PLAIN_PATH_FORBIDDEN_FRAGMENTS: [&str; 12] = [
+const PLAIN_PATH_FORBIDDEN_FRAGMENTS: [&str; 13] = [
     "\\users\\",
     "\\home\\",
     "file://",
@@ -93,6 +93,7 @@ const PLAIN_PATH_FORBIDDEN_FRAGMENTS: [&str; 12] = [
     "otdev_",
     "otsi_",
     "otsr_",
+    "otel_",
     "otrelay_",
 ];
 
@@ -117,7 +118,6 @@ pub(crate) fn is_plain_path(path: &str) -> bool {
         && !PLAIN_PATH_FORBIDDEN_FRAGMENTS
             .iter()
             .any(|fragment| lowered.contains(fragment))
-        && !crate::key_shapes::holds_ingest_key_start(&lowered)
 }
 
 /// `(key, plain path)`: the key is the repo-relative path when the file is

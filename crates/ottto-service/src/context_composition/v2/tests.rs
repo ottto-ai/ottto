@@ -2926,7 +2926,7 @@ const SERVER_KINDS: [&str; 7] = [
     "your_prompts",
 ];
 
-const SERVER_FORBIDDEN_TEXT: [&str; 14] = [
+const SERVER_FORBIDDEN_TEXT: [&str; 15] = [
     "/users/",
     "\\users\\",
     "/home/",
@@ -2940,6 +2940,7 @@ const SERVER_FORBIDDEN_TEXT: [&str; 14] = [
     "otdev_",
     "otsi_",
     "otsr_",
+    "otel_",
     "otrelay_",
 ];
 
@@ -2957,9 +2958,6 @@ fn server_text(field: &str, value: &Value, max: usize) -> Result<String, String>
     let lowered = text.to_lowercase();
     if let Some(fragment) = SERVER_FORBIDDEN_TEXT.iter().find(|f| lowered.contains(**f)) {
         return Err(format!("{field}: contains {fragment:?}"));
-    }
-    if crate::key_shapes::holds_ingest_key_start(&lowered) {
-        return Err(format!("{field}: contains the start of a key"));
     }
     Ok(text.to_string())
 }
@@ -3267,7 +3265,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
     let long_server = "s".repeat(70);
     let servers: Vec<String> = (0..14)
         .map(|n| format!("server{n}"))
-        .chain(["otel_4318", &long_server, "two  spaces", "two spaces"].map(str::to_string))
+        .chain(["otel_collector", &long_server, "two  spaces", "two spaces"].map(str::to_string))
         .collect();
     for (n, server) in servers.iter().enumerate() {
         let slot = Slot {
@@ -3287,7 +3285,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .map(|n| format!("tool{n}"))
         .chain(
             [
-                "otel_4318/tool",
+                "otel_server/tool",
                 "/Users/me/tool",
                 "bearer abc",
                 long_label.as_str(),
@@ -3373,7 +3371,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .filter_map(|row| row["server"].as_str())
         .collect();
     assert!(part_servers.contains("two spaces"));
-    assert!(!part_servers.contains("otel_4318"));
+    assert!(!part_servers.contains("otel_collector"));
     assert!(!part_servers.iter().any(|server| server.len() > 64));
     assert!(payload["parts"]
         .as_array()
@@ -3388,7 +3386,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .collect();
     assert!(labels.contains(long_label.chars().take(64).collect::<String>().as_str()));
     assert!(labels.contains(format!("s/{}", "x".repeat(61)).as_str()));
-    for gone in ["otel_4318/tool", "/Users/me/tool", "bearer abc", "legacy"] {
+    for gone in ["otel_server/tool", "/Users/me/tool", "bearer abc", "legacy"] {
         assert!(!labels.contains(gone), "{gone}");
     }
     assert!(!labels.iter().any(|label| label.starts_with(&long_server)));

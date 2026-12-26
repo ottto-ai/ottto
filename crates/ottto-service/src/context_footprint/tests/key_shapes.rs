@@ -99,12 +99,9 @@ fn a_row_with_a_key_across_server_and_tool_is_left_out() {
 #[test]
 fn a_cut_never_leaves_a_text_that_reads_like_a_key() {
     let aws = format!("{} {}IA{}B", "x".repeat(43), "AK", "7Q2M".repeat(4));
-    let otel = format!("{}otel_exporter", "x".repeat(59));
-    for text in [aws, otel] {
-        assert_eq!(safe_text(&text, 128).as_deref(), Some(text.as_str()));
-        assert_eq!(safe_text(&text, 64), None);
-        assert_eq!(safe_text(&text, 40), Some("x".repeat(40)));
-    }
+    assert_eq!(safe_text(&aws, 128).as_deref(), Some(aws.as_str()));
+    assert_eq!(safe_text(&aws, 64), None);
+    assert_eq!(safe_text(&aws, 40), Some("x".repeat(40)));
 }
 
 /// [privacy] The whole text is checked, also what the cut leaves out. A name
