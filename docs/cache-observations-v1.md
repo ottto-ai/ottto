@@ -69,6 +69,15 @@ trimmed missing IDs to a known overflow count would overflow `u64`. Byte trimmin
 alone keeps the count exact when the accepted IDs remain within the prefix and
 the addition fits. A refused cache member sends no count at all.
 
+A Claude session's files need not be in one scan page. A family file outside
+the page is known by its request census record, which must match its own index
+entry; otherwise the family sends no cache patch. A request of a subagent file
+that the root's file outside the page holds too is the root's, and the subagent
+file does not list it. When only another subagent file outside the page holds
+it, the record does not say which file was first: the file on the page leaves
+the request out and sends its other rows with `coverage: "partial"` and a null
+omitted count.
+
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first
 settles grown ordinary usage with cache omitted through the existing optional
