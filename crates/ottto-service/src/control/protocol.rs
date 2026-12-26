@@ -5,7 +5,6 @@ use crate::control::BTreeMap;
 use crate::control::Deserialize;
 use crate::control::DiagnosticsBundle;
 use crate::control::DiagnosticsUploadAuthorization;
-use crate::control::Duration;
 use crate::control::InstallOwner;
 use crate::control::LocalApiError;
 use crate::control::LocalConnectionBinding;
@@ -215,10 +214,7 @@ pub(super) struct SetupRunDetailApiResponse {
     pub(super) sources: Vec<SetupRunSourceApiResponse>,
     pub(super) next_action: Option<SetupRunActionApiResponse>,
     pub(super) next_question: Option<serde_json::Value>,
-    // Web claim URL the app opens when a setup run waits on browser approval
-    // (e.g. a verify_source that found no fresh telemetry transitions to
-    // waiting_for_user). Surfaced to the Swift app so it can open the re-claim
-    // tab instead of leaving the user stuck on "waiting for approval".
+    // Web claim URL for a setup run waiting on browser approval.
     #[serde(default)]
     pub(super) setup_claim_url: Option<String>,
 }
@@ -459,30 +455,4 @@ pub(super) struct InstallSessionEvent<'a> {
     pub(super) message: &'a str,
     pub(super) metadata: Option<serde_json::Value>,
     pub(super) device_id: Option<&'a str>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct SetupRunVerificationResponse {
-    pub(super) verified: bool,
-    pub(super) records_seen: u64,
-    pub(super) last_record_id: Option<String>,
-    pub(super) last_received_at: Option<String>,
-    pub(super) smoke_after: String,
-    #[serde(default)]
-    pub(super) error_code: Option<String>,
-    #[serde(default)]
-    pub(super) clear_condition: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct SetupRunVerificationFilters {
-    pub(super) model: Option<String>,
-    pub(super) model_provider: Option<String>,
-    pub(super) billing_provider: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SetupVerificationTimeouts {
-    pub(super) wait: Duration,
-    pub(super) request: Duration,
 }
