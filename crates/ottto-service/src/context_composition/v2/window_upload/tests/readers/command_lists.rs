@@ -20,10 +20,12 @@ fn day(list: Value) -> DaySums {
 }
 
 /// The files a day names, each read once.
-fn files(day: &DaySums) -> Vec<&str> {
-    let rows = day.files.as_ref().unwrap();
+fn files(day: &DaySums) -> Vec<String> {
+    let rows = day.file_costs.as_ref().unwrap().reads();
     assert!(rows.iter().all(|row| row.2 == 1), "{rows:?}");
-    rows.iter().map(|row| row.0.as_deref().unwrap()).collect()
+    rows.iter()
+        .map(|row| row.0.as_deref().unwrap().to_owned())
+        .collect()
 }
 
 #[test]

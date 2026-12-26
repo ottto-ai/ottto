@@ -602,6 +602,17 @@ pub(crate) fn codex_cell(
     items: &[InnerItem],
     output_tokens: u64,
 ) -> Vec<CellShare> {
+    cell_parts(call, items, output_tokens, |_, _, _, _| {})
+}
+
+/// Report each contribution in item order before equal cells are joined.
+/// A repeated file still counts as a single read in the output.
+pub(crate) fn cell_parts(
+    call: &CallClass,
+    items: &[InnerItem],
+    output_tokens: u64,
+    mut part: impl FnMut(usize, &CallShare, u64, bool),
+) -> Vec<CellShare> {
     if call.part == Part::Unsplit {
         return vec![CellShare {
             kind: call.kind,
@@ -612,13 +623,22 @@ pub(crate) fn codex_cell(
         }];
     }
     let mut cells: Vec<CellShare> = Vec::new();
-    let mut add = |shares: Vec<CallShare>, tokens: u64| {
+    let mut add = |index, shares: Vec<CallShare>, tokens: u64| {
         let weights: Vec<u64> = shares.iter().map(|share| u64::from(share.weight)).collect();
         for (share, tokens) in shares.into_iter().zip(split_tokens(tokens, &weights)) {
-            match cells.iter_mut().find(|cell| {
+            let existing = cells.iter_mut().find(|cell| {
                 (cell.kind, cell.part, &cell.file, &cell.tool)
                     == (share.kind, share.part, &share.file, &share.tool)
-            }) {
+            });
+            if tokens != 0 {
+                part(
+                    index,
+                    &share,
+                    tokens,
+                    existing.as_ref().is_none_or(|cell| cell.tokens == 0),
+                );
+            }
+            match existing {
                 Some(cell) => cell.tokens += tokens,
                 None => cells.push(CellShare {
                     kind: share.kind,
@@ -631,10 +651,14 @@ pub(crate) fn codex_cell(
         }
     };
     if items.is_empty() {
-        add(call.share_list(), output_tokens);
+        add(0, call.share_list(), output_tokens);
     } else {
-        for (item, tokens) in items.iter().zip(codex_item_tokens(items, output_tokens)) {
-            add(v2::item_shares(item), tokens);
+        for (i, (item, tokens)) in items
+            .iter()
+            .zip(codex_item_tokens(items, output_tokens))
+            .enumerate()
+        {
+            add(i, v2::item_shares(item), tokens);
         }
     }
     if cells.iter().any(|cell| cell.tokens > 0) {

@@ -15,6 +15,7 @@ fn file(i: usize, tokens: u64) -> FileRow {
 fn day(files: Option<Vec<FileRow>>) -> DaySums {
     DaySums {
         files,
+        file_costs: None,
         ..rows(1, 1)
     }
 }
@@ -78,9 +79,9 @@ fn a_day_counts_1000_files_whole_with_bounded_rows() {
     let mut sums = day(Some(Vec::new()));
     for i in 0..1000 {
         sums.merge(&day(Some(vec![file(i, 1 + i as u64)])));
-        assert!(sums.files.as_ref().unwrap().len() <= 2 * NAMED_FILES + 1);
+        assert!(sums.file_costs.as_ref().unwrap().entries.len() <= 2000);
     }
-    let files = sums.files.unwrap();
+    let files = sums.file_costs.unwrap().reads();
     assert_eq!(files.iter().map(|r| r.2).sum::<u64>(), 1000);
     assert_eq!(files.iter().map(|r| r.3).sum::<u64>(), 500_500);
 }
@@ -109,14 +110,32 @@ fn a_result_without_a_request_sends_its_day_again() {
     let read = |s: &mut ParseState| {
         with_sink(|out| {
             let w = out.counter(s, false).unwrap();
-            w.file_read(Some("src/a.rs".into()), Some("rs".into()), 10);
+            use crate::context_counter::files::{Name, ResultFiles};
+            let key = Key::part("file_tool");
+            let result = ResultFiles {
+                weight: 10,
+                overhead: 0,
+                files: vec![(
+                    Name(None, Some("src/a.rs".into()), Some("rs".into())),
+                    10,
+                    1,
+                )],
+            };
+            w.tool_result_weighted(
+                None,
+                [(key, 10, 10, 10, Some(result))],
+                Default::default(),
+                None,
+                false,
+                0,
+            );
         });
         finish(&mut s.counts, 5, false);
     };
     read(&mut s);
     let units = &s.counts[0].units;
     assert_eq!((units.len(), units[&10].0), (1, 5));
-    assert_eq!(units[&10].1.files.as_ref().unwrap().len(), 1);
+    assert_eq!(units[&10].1.file_costs.as_ref().unwrap().entries.len(), 1);
     // A day already answered and cleared is not made again from a read alone.
     s.counts[0].units.clear();
     read(&mut s);

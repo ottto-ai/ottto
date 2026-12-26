@@ -1,0 +1,350 @@
+//! The file table is independent of item layouts, checkpoint age and retries.
+use super::*;
+use crate::context_counter::files::{tests::previous, Costs, Name, Parent, Place, ResultFiles};
+use crate::context_counter::{Charge, Usage};
+use columns::tests::decode;
+
+fn named(path: &str) -> Name {
+    Name(None, Some(path.into()), Some("rs".into()))
+}
+
+fn parent() -> Parent {
+    Some((
+        Some("model".into()),
+        "file_tool".into(),
+        Some("Read".into()),
+        None,
+    ))
+}
+
+fn send(record: &Record, sums: &DaySums, wide: bool, reads: bool, hidden: bool) -> Value {
+    let mut receipt = Receipt {
+        revision: 7,
+        by_column: true,
+        instruction_paths: true,
+        file_costs: wide,
+        file_reads: reads,
+        withheld: hidden,
+        ..Default::default()
+    };
+    let mut scope = info();
+    scope.identity.repository_hash = Some("a".repeat(64));
+    receipt.freeze(record, sums, KEY, &scope).unwrap();
+    let mut units = receipt.frozen.iter().map(|r| json!(r)).collect::<Vec<_>>();
+    let names = columns::name_positions(&mut units);
+    decode(&json!({"names":names,"units":units}))["units"].take()
+}
+
+fn request_with_input(w: &mut Window, n: u64) {
+    w.reply_starts(Some(DAY * 10), Some("model"));
+    w.measured_with_charge(
+        Usage {
+            input: Some(n),
+            output: Some(0),
+            thinking: None,
+        },
+        Some(Charge {
+            types: [0, 0, 0, n],
+            done: true,
+            ..Default::default()
+        }),
+    );
+}
+
+fn read(w: &mut Window, path: &str) {
+    let key = Key(
+        "file_tool".into(),
+        Some("Read".into()),
+        None,
+        Some("rs".into()),
+    );
+    let result = ResultFiles {
+        weight: 400,
+        overhead: 0,
+        files: vec![(named(path), 400, 1)],
+    };
+    w.tool_result_weighted(
+        None,
+        [(key, 400, 400, 400, Some(result))],
+        Default::default(),
+        None,
+        false,
+        0,
+    );
+}
+
+#[test]
+fn first_send_includes_open_prompt_and_old_reader_sends_no_list() {
+    let (index, mut state) = enabled();
+    let record = &mut state.counts[0];
+    let w = record.window.as_mut().unwrap();
+    request_with_input(w, 1);
+    read(w, "a.rs");
+    request_with_input(w, 101);
+    read(w, "waiting.rs");
+    finish(std::slice::from_mut(record), 7, false);
+    let sums = &record.units[&10].1;
+    let sent = send(record, sums, true, true, false);
+    let rows = sent[0]["file_reads"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        json!([
+            "file",
+            null,
+            null,
+            null,
+            "a.rs",
+            "rs",
+            "model",
+            "file_tool",
+            "Read",
+            null,
+            1,
+            400,
+            0,
+            0,
+            0,
+            100
+        ])
+    );
+    assert_eq!(rows[1][1], "smaller");
+    assert_eq!(rows[1][15], 0);
+    let old = send(record, sums, false, true, false);
+    assert_eq!(
+        old[0]["file_reads"],
+        json!([["a.rs", "rs", 1, 400], ["waiting.rs", "rs", 1, 400]])
+    );
+    assert_eq!(old[0]["rows"], sent[0]["rows"]);
+    assert_eq!(old[0]["start_parts"], sent[0]["start_parts"]);
+    assert!(send(record, sums, false, false, false)[0]
+        .get("file_reads")
+        .is_none());
+    let (prior, mut resumed) = previous(sums, record.window.as_ref().unwrap());
+    let older = send(record, &prior, false, true, false);
+    assert!(older[0].get("file_reads").is_none());
+    assert_eq!(older[0]["rows"], sent[0]["rows"]);
+    request_with_input(&mut resumed, 201);
+    resumed.idle();
+    let mut merged = prior;
+    for day in resumed.drain() {
+        merged.merge(&day);
+    }
+    assert!(merged.file_costs.is_none());
+
+    let mut off = index.gate.clone();
+    off.current.labels_on_since = None;
+    assert!(record.apply_labels(&off));
+    let saved = json!(record).to_string();
+    assert!(
+        !saved.contains("a.rs") && !saved.contains("waiting.rs") && !saved.contains("\"marks\"")
+    );
+    record.apply_labels(&index.gate);
+    assert!(record.withheld);
+    assert_eq!(
+        send(record, &record.units[&10].1, true, true, true)[0]["file_reads"],
+        json!([[null, "rs", 2, 800]])
+    );
+}
+
+#[test]
+fn a_previous_list_is_taken_once_without_payment() {
+    let mut saved = json!(rows(1, 1));
+    saved.as_object_mut().unwrap().remove("file_costs");
+    saved["files"] = json!([["old.rs", "rs", 1, 350]]);
+    let mut sums: DaySums = serde_json::from_value(saved).unwrap();
+    sums.merge(&DaySums::default());
+    sums.merge(&DaySums::default());
+    assert!(sums.files.is_none());
+    let costs = sums.file_costs.as_ref().unwrap();
+    assert_eq!(costs.entries[&named("old.rs")][0].1, [1, 350, 0, 0, 0, 0]);
+    let (_, state) = counted();
+    let old = send(&state.counts[0], &sums, false, true, false);
+    assert_eq!(old[0]["file_reads"], json!([["old.rs", "rs", 1, 350]]));
+}
+
+#[test]
+fn a_day_by_type_stays_so_when_it_is_merged_and_sent() {
+    let mut day = rows(1, 1);
+    let costs = day.file_costs.as_mut().unwrap();
+    costs.add(named("a.rs"), parent(), [1, 350, 0, 0, 0, 1]);
+    day.mask_files();
+    let mut merged = DaySums::default();
+    merged.merge(&day);
+    for sums in [&day, &merged] {
+        assert!(sums.file_costs.as_ref().unwrap().by_type);
+    }
+    let (_, state) = counted();
+    let sent = send(&state.counts[0], &day, true, true, false);
+    assert_eq!(sent[0]["file_reads"], json!([[null, "rs", 1, 350]]));
+}
+
+#[test]
+fn an_empty_table_still_takes_names_after_labels_were_off() {
+    let mut day = rows(1, 1);
+    day.mask_files();
+    let costs = day.file_costs.as_mut().unwrap();
+    costs.add(named("a.rs"), parent(), [1, 350, 0, 0, 0, 1]);
+    assert_eq!(costs.entries[&named("a.rs")][0].0, parent());
+}
+
+#[test]
+fn both_forms_hold_every_read_and_its_size_by_type() {
+    let md = |place, path: Option<&str>| Name(place, path.map(Into::into), Some("md".into()));
+    let mut day = rows(1, 1);
+    let costs = day.file_costs.as_mut().unwrap();
+    for (name, size, paid) in [
+        (named("told.rs"), 400, 9),
+        (named("smaller.rs"), 500, 1),
+        (Name(Some(Place::Agent), None, Some("rs".into())), 600, 1),
+        (named("refused:name.rs"), 700, 0),
+        (md(None, Some("refused:too.md")), 800, 5),
+        (md(None, None), 900, 5),
+        (Name(None, None, None), 1000, 0),
+    ] {
+        costs.add(name, parent(), [1, size, 0, 0, 0, paid]);
+    }
+    let costs = costs.clone();
+    let (_, state) = counted();
+    let sent =
+        |wide, hidden| send(&state.counts[0], &day, wide, true, hidden)[0]["file_reads"].take();
+    let by_type = |table: &Value, [kind, reads, size]: [usize; 3]| {
+        let mut sums = std::collections::BTreeMap::<String, [u64; 2]>::new();
+        for row in table.as_array().unwrap() {
+            let sum = sums.entry(row[kind].to_string()).or_default();
+            sum[0] += row[reads].as_u64().unwrap();
+            sum[1] += row[size].as_u64().unwrap();
+        }
+        sums
+    };
+    let wide = sent(true, false);
+    // The present list, and the same day sent again without names.
+    for list in [sent(false, false), sent(true, true)] {
+        assert_eq!(by_type(&wide, [5, 10, 11]), by_type(&list, [1, 2, 3]));
+    }
+    let unknown = |kind: Value, reads: u64, size: u64| {
+        let empty = Value::Null;
+        json!([
+            "file", "unknown", empty, empty, empty, kind, empty, empty, empty, empty, reads, size,
+            0, 0, 0, 0
+        ])
+    };
+    let rows = wide.as_array().unwrap();
+    for row in [
+        unknown(json!("rs"), 1, 700),
+        unknown(json!("md"), 2, 1700),
+        unknown(Value::Null, 1, 1000),
+    ] {
+        assert!(rows.contains(&row), "{row}");
+    }
+    assert_eq!(rows.iter().filter(|row| row[1] == "smaller").count(), 1);
+    assert!(!wide.to_string().contains("refused"));
+
+    // Without a repository no path can go out: its reads go by type too.
+    let bare =
+        super::super::file_costs::cut(&costs, false, PIECE_BYTES, EXPANDED_BYTES, 80).unwrap();
+    assert!(!bare.to_string().contains("told.rs"));
+    assert_eq!(bare[0], 4);
+}
+
+#[test]
+fn cut_is_per_send_and_group_weight_can_fill_it() {
+    let mut costs = Costs::default();
+    for (name, n) in [
+        (named("b.rs"), 1),
+        (named("a.rs"), 1),
+        (Name(Some(Place::Agent), None, Some("rs".into())), 8),
+    ] {
+        costs.add(name, parent(), [1, 3, n, 0, 0, 0]);
+    }
+    let bytes = serde_json::to_vec(&costs).unwrap();
+    let cut = |percent| {
+        super::super::file_costs::cut(&costs, true, PIECE_BYTES, EXPANDED_BYTES, percent).unwrap()
+    };
+    let groups = cut(80);
+    assert_eq!(groups[0], 2);
+    assert_eq!(groups[2], json!(["agent", "smaller"]));
+    assert_eq!(groups[5], Value::Null);
+    assert_eq!(cut(90)[5], json!(["a.rs", null, null]));
+    assert_eq!(serde_json::to_vec(&costs).unwrap(), bytes);
+}
+
+#[test]
+fn a_table_that_does_not_fit_never_changes_pieces_or_start_parts() {
+    let (_, state) = counted();
+    let record = &state.counts[0];
+    let mut day = rows(5001, 1);
+    let costs = day.file_costs.as_mut().unwrap();
+    for n in 0..1001 {
+        let p = Some((
+            None,
+            "shell_read".into(),
+            None,
+            Some(format!("cmd{n}").into()),
+        ));
+        costs.add(named("a.rs"), p, [1, 1, 0, 1, 0, 0]);
+    }
+    let plain = send(record, &day, false, false, false);
+    let mut limited = send(record, &day, true, true, false);
+    assert_eq!(limited.as_array().unwrap().len(), 2);
+    assert_eq!(
+        limited[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("file_reads")
+            .unwrap(),
+        json!([["a.rs", "rs", 1001, 1001]])
+    );
+    assert_eq!(plain, limited);
+    let mut piece = Piece {
+        envelope: json!({"rows":[]}),
+        rows: Vec::new(),
+        growth: PIECE_BYTES,
+        expanded: 0,
+    };
+    Receipt {
+        file_reads: true,
+        file_costs: true,
+        instruction_paths: true,
+        ..Default::default()
+    }
+    .fit_files(&mut piece, &mut day, true);
+    assert!(piece.envelope.get("file_reads").is_none());
+}
+
+#[test]
+fn previous_reader_ignores_full_file_table_and_large_marks() {
+    let (_, mut state) = enabled();
+    let record = &mut state.counts[0];
+    let window = record.window.as_mut().unwrap();
+    request_with_input(window, 1);
+    for i in 0..100 {
+        read(window, &format!("{i:0512}"));
+    }
+    request_with_input(window, 40001);
+    for i in 100..200 {
+        read(window, &format!("{i:0512}"));
+    }
+    finish(std::slice::from_mut(record), 7, false);
+    let mut day = record.units[&10].1.clone();
+    let costs = day.file_costs.as_mut().unwrap();
+    for place in [
+        Place::Agent,
+        Place::Outside,
+        Place::Temporary,
+        Place::Smaller,
+    ] {
+        costs.add(
+            Name(Some(place), None, Some("rs".into())),
+            parent(),
+            [u64::MAX; 6],
+        );
+    }
+    for i in costs.entries.len()..2000 {
+        costs.add(named(&format!("file{i}.rs")), parent(), [u64::MAX; 6]);
+    }
+    let (prior, _) = previous(&day, record.window.as_ref().unwrap());
+    let older = send(record, &prior, false, true, false);
+    assert!(older[0].get("file_reads").is_none());
+    assert_eq!(older, send(record, &day, false, false, false));
+}

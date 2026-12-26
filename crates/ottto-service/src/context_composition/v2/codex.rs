@@ -24,6 +24,7 @@ use super::window_start::codex::Input;
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
+use crate::context_counter::files::ResultFiles;
 use crate::context_counter::{CallStatus, Charge, Key, Usage, Window};
 use crate::start_token_meter;
 use serde_json::Value;
@@ -474,8 +475,17 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             // Split over the inner items (a code cell's commands, add-on
             // calls and searches), else the call's own shares; an add-on
             // call inside a cell counts under its own tool.
-            let cells = kinds::codex_cell(&class, &inner, tokens);
-            if let Some(w) = out.counter(state, copied) {
+            let window = out.counter(state, copied);
+            let allowed = labels && items.iter().all(SavedItem::labels);
+            let mut files = vec![Vec::new(); items.len().max(1)];
+            let cells = kinds::cell_parts(&class, &inner, tokens, |index, share, size, first| {
+                if window.is_some()
+                    && let Some(name) = out.file_share(share.part, share.file.as_deref(), allowed)
+                {
+                    files[index].push((name, size, u64::from(first)));
+                }
+            });
+            if let Some(w) = window {
                 let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
                 let weights = if within.iter().any(|&n| n > 0) {
@@ -486,9 +496,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     kinds::codex_item_tokens(&inner, weight)
                 };
                 let mut shares = Vec::new();
+                let mut results = std::collections::BTreeMap::new();
+                let has_files = files.iter().any(|list| !list.is_empty());
                 let mut status = CallStatus::Unknown;
                 let parts = lengths.into_iter().zip(weights);
-                for ((item, part), (length, weight)) in items.iter().zip(&inner).zip(parts) {
+                for (i, ((item, part), (length, weight))) in
+                    items.iter().zip(&inner).zip(parts).enumerate()
+                {
                     let labels = labels && item.labels();
                     let class = part.class(&class);
                     let command = match item {
@@ -526,6 +540,14 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     {
                         status = *s;
                     }
+                    // Bind the original item before image producers move to the front.
+                    if has_files {
+                        let overhead = if files[i].is_empty() { weight } else { 0 };
+                        let row = results.entry(key.clone()).or_insert((0, 0, Vec::new()));
+                        row.0 += weight;
+                        row.1 += overhead;
+                        row.2.append(&mut files[i]);
+                    }
                     if screen {
                         shares.insert(0, (key, length, weight));
                     } else {
@@ -555,14 +577,31 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     }
                     shares.push((key, tokens, weight));
                 }
+                if items.is_empty() && has_files {
+                    results.insert(
+                        shares[0].0.clone(),
+                        (weight, 0, std::mem::take(&mut files[0])),
+                    );
+                }
+                if let Some((size, overhead, _)) = results.get_mut(&shares[0].0) {
+                    *size = size.saturating_add(images.tokens);
+                    *overhead = overhead.saturating_add(images.tokens);
+                }
                 shares[0].1 = shares[0].1.saturating_add(images.tokens);
                 shares[0].2 = shares[0].2.saturating_add(images.tokens);
-                // A share's weight is its tokens.
-                let shares = shares.into_iter().map(|(key, len, w)| (key, len, w, w));
+                // Only the first share of each key carries its files.
+                let shares = shares.into_iter().map(|(key, len, w)| {
+                    let files = results
+                        .remove(&key)
+                        .filter(|(_, _, files)| !files.is_empty())
+                        .map(|(weight, overhead, files)| ResultFiles {
+                            weight,
+                            overhead,
+                            files,
+                        });
+                    (key, len, w, w, files)
+                });
                 w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
-                // The parts of one output are merged by file: names need them all.
-                let labels = labels && items.iter().all(SavedItem::labels);
-                out.files_read(w, &cells, labels);
             }
             let class = producer
                 .or((inner.len() == 1).then_some(0))

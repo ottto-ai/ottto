@@ -1,5 +1,6 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
 mod columns;
+mod file_costs;
 mod skills_cache;
 use skills_cache::{project_key, projected_sums};
 
@@ -54,6 +55,8 @@ pub(super) struct Hint {
     // Only a live response can let the files read go out.
     #[serde(skip)]
     file_reads: bool,
+    #[serde(skip)]
+    file_costs: bool,
     // Only a live response can let the large results go out.
     #[serde(skip)]
     large_outputs: bool,
@@ -131,6 +134,7 @@ impl FetchedHint {
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             instruction_paths: h.workspace_labels_explicit == Some(true),
             file_reads: h.session_days_file_reads_ok,
+            file_costs: h.session_days_file_costs_ok,
             large_outputs: h.session_days_large_outputs_ok,
         });
         Ok(fetched)
@@ -1122,7 +1126,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         // a unit or invalidate a receipt on its own.
         if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
             if let Some((sent, saved)) = r.units.get_mut(&sums.day) {
-                if sums.files.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                if sums.has_files() {
                     *sent = revision;
                 }
                 saved.merge(&sums);
@@ -1544,6 +1548,8 @@ pub(super) struct Receipt {
     #[serde(skip)]
     file_reads: bool,
     #[serde(skip)]
+    file_costs: bool,
+    #[serde(skip)]
     large_outputs: bool,
     #[serde(skip)]
     claude: bool,
@@ -1608,6 +1614,7 @@ impl Gate {
                 caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_settled());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
+            let floor = r.floor;
             r.units.retain(|&day, (revision, _)| {
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
                 let confirmed = ack
@@ -1625,6 +1632,11 @@ impl Gate {
                 }
                 true
             });
+            if r.floor > floor
+                && let Some(w) = r.window.as_deref_mut()
+            {
+                w.restart_file_shares();
+            }
             r.starts.retain(r.window.as_deref(), &r.units);
         }
         unsent
@@ -1700,6 +1712,7 @@ const PIECE_BYTES: usize = 2 * 1024 * 1024;
 // A file read for fewer estimated tokens in the day goes under its type.
 const NAMED_FILE_TOKENS: u64 = 300;
 const POST_BYTES: usize = 512_000;
+const EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 const POST_UNITS: usize = 2_000;
 const CHARGE_HOLD_DAYS: i32 = 2;
 // A unit answered `not_applied` this many times in a row is not sent again by this build.
@@ -1829,8 +1842,6 @@ impl Receipt {
             s = divided;
             parts
         });
-        let named = !self.hides_names() && self.instruction_paths;
-        s.fold_files(if named { NAMED_FILES } else { 0 }, NAMED_FILE_TOKENS);
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1907,16 +1918,18 @@ impl Receipt {
             }
             piece["wake_ups"] = columns::table(&table)?;
         }
-        if self.file_reads
-            && let Some(files) = &s.files
-        {
-            piece["file_reads"] = columns::table(files)?;
-        }
-        let pieces = if self.by_column {
+        let mut pieces = if self.by_column {
             columns::split(piece, base, &rows)?
         } else {
             split_pieces(piece, base, &rows)?
         };
+        if self.by_column && (self.file_reads || self.file_costs) {
+            self.fit_files(
+                &mut pieces[0],
+                &mut s,
+                info.identity.repository_hash.is_some(),
+            );
+        }
         Ok((hidden, pieces.into_iter()))
     }
 }
@@ -1928,6 +1941,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
     let mut pieces = vec![Piece {
         envelope: first,
         rows: Vec::new(),
+        growth: 0,
+        expanded: 0,
     }];
     let mut size = pieces[0].envelope.to_string().len();
     anyhow::ensure!(size <= PIECE_BYTES);
@@ -1942,6 +1957,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
             pieces.push(Piece {
                 envelope: base.clone(),
                 rows: Vec::new(),
+                growth: 0,
+                expanded: 0,
             });
         }
         size += bytes;
@@ -1954,6 +1971,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
 /// The envelope plus the serialized entries of its `rows` array. These
 /// are either individual rows or the row count followed by columns.
 struct Piece {
+    growth: usize,
+    expanded: usize,
     envelope: Value,
     rows: Vec<Box<RawValue>>,
 }
@@ -1972,7 +1991,10 @@ impl Piece {
     fn charge(&self, bytes: usize) -> usize {
         // By column, the first entry is the number of rows.
         let rows = self.rows.first().and_then(|entry| entry.get().parse().ok());
-        bytes.max(rows.unwrap_or(self.rows.len()) * 100)
+        // Reserve room for constant columns across the complete post.
+        bytes
+            .max(rows.unwrap_or(self.rows.len()) * 100)
+            .max(self.expanded.div_ceil(EXPANDED_BYTES / POST_BYTES))
     }
 }
 
@@ -2234,6 +2256,7 @@ impl Projections {
                 by_column,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 file_reads: by_column && gate.current.file_reads,
+                file_costs: by_column && gate.current.file_costs,
                 large_outputs: by_column && gate.current.large_outputs,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,

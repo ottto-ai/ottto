@@ -944,7 +944,13 @@ pub(super) fn run_for_device(
         let cutoff = history.and(ready);
         // Refusals from before this source's pass belong to no pass.
         crate::composition_kinds::names::take_refused();
+        let _ = crate::context_counter::files::take_limits();
         let mut stats = run_with_import(&mut run, source, &roots, target, cutoff, ready);
+        for (key, n) in crate::context_counter::files::take_limits() {
+            if n > 0 {
+                stats.count(key, n);
+            }
+        }
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
         if no_target {

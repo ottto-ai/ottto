@@ -2270,6 +2270,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod answers;
+mod file_costs;
 mod file_reads;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;

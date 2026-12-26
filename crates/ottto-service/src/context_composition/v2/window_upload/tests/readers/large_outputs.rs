@@ -58,7 +58,7 @@ fn large_results_land_with_the_next_request() {
     let mut window = Window::default();
     window.reply_starts(Some(1), Some("model-a"));
     let shares = [("a", 5001), ("b", 5000), ("a", 7000)];
-    let shares = shares.map(|(name, tokens)| (key(name), 1, 1, tokens));
+    let shares = shares.map(|(name, tokens)| (key(name), 1, 1, tokens, None));
     window.tool_result_weighted(None, shares, CallStatus::Ok, None, false, 0);
     // An idle window is settled more than once and then goes on.
     for _ in 0..2 {

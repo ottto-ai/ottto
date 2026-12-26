@@ -51,7 +51,7 @@ pub(super) fn projected_sums(sums: &DaySums, claude: bool, withheld: bool, rich:
         },
     );
     if withheld {
-        sums.fold_files(0, 0);
+        sums.mask_files();
     }
     sums
 }

@@ -1207,23 +1207,47 @@ Claude Code uses explicit human and peer markers and command completion
 notices. Several distinct arrivals count once under `several`. With no
 proven arrival the reason is `unknown`, including every Codex request.
 
-When the activity hint's `session_days_file_reads_ok` is true, the first piece
-of a day sent by column also carries `file_reads`: the files the transcript's
-results read, as path, file type, reads and estimated tokens. A path follows the
-rules of an instruction file's path and needs readable labels on the call and on
-the result; an output whose commands have it only in part sends no path, nor
-does a Claude Code call that failed or was refused. As in the rows, `..` is resolved in the text: a
-path that goes through a link and back up takes the name that text gives, if
-such a file is in the repository. At most 200 files, those with the most tokens
-and each with at least 300, go by path, the rest under their type, and a read
-that names no file under neither. While a day is counted, a list past 400
-entries is cut to its 200 largest, so a file that grows late can have its first
-tokens under its type. The numbers stand beside the rows and are part of no
-total. A read counts on the day of the request before it. A path is checked when
-a pass first meets it; a file gone by then has none. A day partly counted by an
-earlier build goes without the table. The daily list of files read
-(`top_files`) uses the same check, and there a file outside the repository goes
-by its file name.
+Piece zero of a day sent by column can carry `file_reads`. The live hint's
+`session_days_file_reads_ok` permits path, file type, reads and estimated
+tokens. At most 200 repository paths with at least 300 estimated tokens
+each are listed in this form. Other reads count by type. A path needs
+permission on the result and its call, including every command in a cell.
+A failed or refused Claude Code call supplies no path. The reader resolves
+`..` in the text before checking the file in the session's repository.
+The separate daily list (`top_files`) can still use a bare file name outside it.
+
+With `session_days_file_costs_ok`, labels and path permission, a typed day
+can send 16 columns. Each row identifies a file or group, its type and
+its parent model, part, tool and command. The two repository cells stay
+empty. A file of the session's own repository has its path inside it. Others
+go as `agent`, `temporary` or `outside`; one that is gone when its line is
+first read has neither, except in the agent and temporary folders. Reads
+and size belong to the request before the result. The input counts follow
+the charge through the prompt: a result's text earns each of its files the
+increase in a rounded-down share per paying day and model. An image, or a
+file with no name, keeps its weight and earns nothing here.
+In a command that also does something else, the files earn the whole output.
+The reader of the table applies the command's file part once.
+Turning labels off removes waiting and live names and keeps reads by type.
+
+A window allows 256 KiB of file detail. Results beyond it keep their
+weight in the parent. The saved day groups up to 2,000 rows by name.
+Above that, the lightest names join `smaller` until at most 1,000 rows
+remain, or all names have joined. A day still above 2,000 keeps reads
+by type. A previous list contributes reads without a parent or payment.
+A previous reader ignores the new fields and loses that day's list on save.
+
+At send time the groups `agent`, `temporary` and `outside` count first.
+Paths follow in descending weight up to 80 percent of known weight or
+200 names. Cache reads weigh one and the other input types ten. Remaining
+names join `smaller` by type and parent. The sender folds further to fit
+1,000 rows and the space left in piece zero after starts and items.
+Every other read, without a name or a group or with a path that may not go
+out, is in one `unknown` row per file type: reads and size, no parent, no
+payment. So reads and size by type equal those of the shorter form. These
+rows take no part in the 80 percent and always stay in the table.
+If needed it sends the shorter form when permitted, then omits the table.
+This selection changes no saved counts.
 
 When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
 22-column day carry two more columns, the last: how many of the row's tool
