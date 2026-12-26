@@ -1419,7 +1419,9 @@ change proceeds and a previously admitted upload can still send afterwards.
 
 A reset preserves the gate under the state directory lock. Recovery after
 loss of the install record creates a random era and rejects all counts from
-other eras. A changed era or epoch at commit restores only the previous
+other eras. When only the record is lost, the next answer that allows
+counting makes a new one (`record_remade`). Each open file goes on from its
+end at its next read, and no history is imported. A changed era or epoch at commit restores only the previous
 counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. The install gate and each
 record keep the server's `window_labels_on_since` and the Mac's first
