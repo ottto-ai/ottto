@@ -68,9 +68,10 @@ ottto verify --app claude-code --json
 ottto verify --repair --app claude-code --json
 ```
 
-Plain verify is read-only and reports `config.fingerprint` plus any config
-drift. Use `--repair` only when the JSON reports config drift; it repairs the
-daemon-owned WriteConfig action and re-checks config. A ready Claude Code or Pi
+Plain verify is read-only for app configuration and reports `config.fingerprint`
+plus any config drift.
+Use `--repair` only when the JSON reports config drift; it repairs only
+daemon-owned WriteConfig drift and re-checks config. A ready Claude Code or Pi
 result includes these fields. Usage appears after you next use the app.
 
 ```json

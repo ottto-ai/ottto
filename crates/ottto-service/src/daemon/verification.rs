@@ -420,18 +420,15 @@ fn source_health_from_verification(
     observed_at: &str,
 ) -> SourceHealth {
     let user_id = state.account.user.as_ref().map(|user| user.id.clone());
+    let ready = result.message.code == "setup_ready";
     let agent_status = state
         .sources
         .iter()
         .find(|health| health.source == result.source)
-        .and_then(|health| health.agent_status.clone());
-    let ready = result.message.code == "setup_ready";
-    // The check found the app, so an older "not installed" status is out of date.
-    if ready
-        && let Some(snapshot) = agent_status
-            .as_ref()
-            .filter(|status| status.status != AgentStatusState::NotInstalled)
-    {
+        .and_then(|health| health.agent_status.clone())
+        // The check found the app, so an older "not installed" status is out of date.
+        .filter(|status| !ready || status.status != AgentStatusState::NotInstalled);
+    if ready && let Some(snapshot) = &agent_status {
         let mut health = source_health_from_agent_status(state, snapshot.clone());
         health.config = result.config.clone();
         return health;

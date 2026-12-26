@@ -82,6 +82,10 @@ pub(in crate::control) fn verify_source(
 ) -> Result<SourceVerificationResult, LocalApiError> {
     require_authorized_local_client(daemon, authorization)?;
     let mut result = verify_source_unchecked(daemon, authorization, source, repair)?;
+    // Collection may have been paused while the check waited for the server.
+    if let Some(paused) = paused_verification_result(&result.source, &result.config) {
+        result = paused;
+    }
     if result.message.code != "source_paused" {
         daemon.record_verification_result(&result)?;
     }
@@ -96,6 +100,30 @@ pub(in crate::control) fn verify_source(
     Ok(result)
 }
 
+fn paused_verification_result(
+    source: &SourceKind,
+    config: &SourceConfigState,
+) -> Option<SourceVerificationResult> {
+    if !setup_source_paused(source) {
+        return None;
+    }
+    let (code, text) = if source_patch_disabled(source) {
+        ("patch_disabled", patch_disabled_message(source).text)
+    } else {
+        (
+            "source_paused",
+            "Collection is paused. Resume collection in Ottto to check setup.".to_string(),
+        )
+    };
+    Some(verification_result_with_config(
+        source.clone(),
+        config.clone(),
+        SourceVerificationStatus::Warning,
+        code,
+        &text,
+    ))
+}
+
 fn verify_source_unchecked(
     daemon: &LocalDaemon,
     authorization: &RequestAuthorization,
@@ -103,24 +131,8 @@ fn verify_source_unchecked(
     repair: bool,
 ) -> Result<SourceVerificationResult, LocalApiError> {
     let mut config = source_config_state_for_daemon(daemon, &source)?;
-    if setup_source_paused(&source) {
-        if !source_patch_disabled(&source) {
-            return Ok(verification_result_with_config(
-                source,
-                config,
-                SourceVerificationStatus::Warning,
-                "source_paused",
-                "Collection is paused. Resume collection in Ottto to check setup.",
-            ));
-        }
-        let message = patch_disabled_message(&source);
-        return Ok(verification_result_with_config(
-            source,
-            config,
-            SourceVerificationStatus::Warning,
-            "patch_disabled",
-            &message.text,
-        ));
+    if let Some(paused) = paused_verification_result(&source, &config) {
+        return Ok(paused);
     }
 
     if source_requires_config_patch(&source) && !config.drift.is_empty() {
@@ -164,7 +176,7 @@ fn verify_source_unchecked(
                 daemon.clear_recoverable_pending_auth_for_authorized_client()?
             }
             Ok(_) => {}
-            Err(error) if backend_did_not_answer(&error) => {
+            Err(error) if refresh_was_inconclusive(&error) => {
                 // Status shows a claim over a bound account as connected.
                 if daemon.state()?.account.state == LocalAccountState::ClaimPending {
                     return Ok(verification_result_with_config(
@@ -239,13 +251,16 @@ fn verify_source_unchecked(
     )
 }
 
-/// The refresh got no answer, which says nothing about this Mac's connection.
-fn backend_did_not_answer(error: &LocalApiError) -> bool {
+/// No answer, or one that is not Ottto's (a redirect, a network sign-in page or a cut-off body),
+/// says nothing about this Mac's connection.
+fn refresh_was_inconclusive(error: &LocalApiError) -> bool {
     match error {
         LocalApiError::TimedOut(_) => true,
         LocalApiError::Backend(details) => matches!(
             details.kind,
-            BackendErrorKind::Unreachable | BackendErrorKind::Unavailable
+            BackendErrorKind::Unreachable
+                | BackendErrorKind::Unavailable
+                | BackendErrorKind::ResponseUnexpected
         ),
         _ => false,
     }
@@ -378,9 +393,11 @@ mod tests {
 
     #[test]
     fn a_timed_out_refresh_is_not_a_sign_in_failure() {
-        assert!(backend_did_not_answer(&LocalApiError::TimedOut(
+        assert!(refresh_was_inconclusive(&LocalApiError::TimedOut(
             "refresh".into()
         )));
-        assert!(!backend_did_not_answer(&LocalApiError::NetworkUnavailable));
+        assert!(!refresh_was_inconclusive(
+            &LocalApiError::NetworkUnavailable
+        ));
     }
 }

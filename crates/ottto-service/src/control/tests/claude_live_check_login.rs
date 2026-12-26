@@ -68,7 +68,11 @@ fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
     let pi_log = fake.root.join("pi-spawns.log");
     crate::test_scratch::write_executable(
         &bin.join("pi"),
-        format!("#!/bin/sh\necho started >> '{}'\n", pi_log.display()).as_bytes(),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] || echo started >> '{}'\n",
+            pi_log.display()
+        )
+        .as_bytes(),
         0o755,
     );
     let _path = EnvVarGuard::set_os(
@@ -155,7 +159,7 @@ fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
     )
     .unwrap();
     assert_ready(check(&daemon, SourceKind::Pi, false));
-    assert!(!fake.root.join("claude-spawns.log").exists());
+    assert!(fake.spawns().is_empty());
     assert!(!pi_log.exists());
     assert!(!pi.join("sessions").exists());
 }
@@ -212,6 +216,51 @@ fn connected_offline_check_requires_the_app_grant() {
             result.check.unwrap().scope,
             SourceVerificationScope::NotEstablished
         );
+    }
+}
+
+#[test]
+#[serial]
+fn an_unreadable_refresh_reply_is_not_a_failed_check_and_a_pause_during_it_wins() {
+    let _lock = lock_backend_test_env();
+    let fake = verify_env("verify-held-refresh");
+    let (mut daemon, _secrets) = registered_daemon(&fake);
+    KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
+        .delete()
+        .unwrap();
+    crate::test_scratch::write_executable(&fake.root.join("bin/pi"), b"#!/bin/sh\nexit 1\n", 0o755);
+    let support = fake.root.join("support");
+    for (source, pause, code) in [
+        (SourceKind::ClaudeCode, true, "source_paused"),
+        (SourceKind::Pi, false, "setup_ready"),
+    ] {
+        let (base, requests) = held_setup_run_backend();
+        let mut connection = refresh_binding("verify", "2030-01-01T00:00:00Z");
+        connection.api_base_url = base;
+        daemon = daemon.with_connection(Some(connection));
+        let support = support.clone();
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(request.path.ends_with("/refresh"), "{}", request.path);
+            if pause {
+                crate::snapshot_sync::disable_snapshot_source(
+                    &support,
+                    crate::snapshots::SnapshotSource::ClaudeCode,
+                )
+                .unwrap();
+            }
+            request.answer(200, "<html>Network sign-in</html>");
+        });
+        let result = verify_source(
+            &daemon,
+            &RequestAuthorization::DaemonInternal,
+            source,
+            false,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(result.message.code, code);
+        assert_eq!(daemon.state().unwrap().sources.is_empty(), pause);
     }
 }
 

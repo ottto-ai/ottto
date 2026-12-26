@@ -115,7 +115,8 @@ ottto verify --app codex --json
 ```
 
 Plain verify is read-only. `verify --repair` repairs only daemon-owned
-WriteConfig config drift, then re-reads config. A connected Mac can verify
+WriteConfig config drift, then re-reads config. Both save the result in this
+Mac's health status and can report it to Ottto. A connected Mac can verify
 offline. If app registration is missing, finish setup in Ottto. Usage appears
 after you next use the app.
 

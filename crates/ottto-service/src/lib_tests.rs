@@ -2253,6 +2253,14 @@ mod tests {
             LocalHealthOverallState::Healthy,
             "workspace policy belongs on the Pi row, not machine health"
         );
+
+        let mut ready = result;
+        ready.status = SourceVerificationStatus::Warning;
+        ready.message.code = "setup_ready".to_string();
+        daemon.record_verification_result(&ready).unwrap();
+        let state = daemon.state().unwrap();
+        assert_eq!(state.sources[0].state, SourceState::Healthy);
+        assert!(state.sources[0].problems.is_empty());
     }
 
     #[test]
@@ -3398,6 +3406,7 @@ mod tests {
             .unwrap();
         assert_eq!(pi.state, SourceState::Healthy);
         assert!(pi.problems.is_empty());
+        assert!(pi.agent_status.is_none());
         drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
