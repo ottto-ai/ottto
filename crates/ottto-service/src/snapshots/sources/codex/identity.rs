@@ -172,7 +172,8 @@ pub(in crate::snapshots) fn safe_codex_agent_display_label(agent_path: String) -
         return None;
     }
     let task_name = parts.last().copied()?;
-    if task_name == "root" {
+    // Asked as written, with its underscores.
+    if task_name == "root" || crate::key_shapes::holds_key(task_name) {
         return None;
     }
     safe_claude_agent_display_label(task_name.replace('_', " "))

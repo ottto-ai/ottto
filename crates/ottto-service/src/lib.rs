@@ -39,6 +39,7 @@ mod hex;
 pub mod homebrew_step_aside;
 mod instruction_inventory;
 mod internal_session;
+mod key_shapes;
 pub mod keychain;
 mod launch_events;
 mod local_resource_diagnostics;

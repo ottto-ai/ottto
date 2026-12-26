@@ -2260,6 +2260,17 @@ mod tests {
         assert!(label.len() <= MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
     }
 
+    /// [behaviour] The label is made of whole words: a word that does not fit
+    /// is left off entirely.
+    #[test]
+    fn prompt_prefix_label_never_ends_inside_a_word() {
+        let long_word = "a1b2".repeat(10);
+        let prompt = format!("{}{long_word} and more", "word ".repeat(15));
+        let label = prompt_prefix_display_label(&prompt).expect("display label");
+        assert!(label.starts_with("word word"), "{label}");
+        assert!(!label.contains("a1b2"), "{label}");
+    }
+
     /// [behaviour] Unsupported scheduler labels leave the opaque fact intact.
     #[test]
     fn scheduler_display_labels_are_bounded_ascii_tokens() {

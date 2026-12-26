@@ -1688,7 +1688,7 @@ placement and the three flat lists; it does not measure visibility or imports.
   `collection_health`, `source_health`, `tracking_confirmation`, `snapshot_audit`.
 - **Local session views**: `active_sessions`, `detected_uses`, `claude_desktop`,
   `claude_session_registrations`, `internal_session`.
-- **Small shared code**: `hex`, `canonical_json`.
+- **Small shared code**: `hex`, `canonical_json`, `key_shapes`.
 - **Test support** (compiled only for tests): `test_effects`, `test_isolation`, `test_scratch`,
   `retry_allocation_probe`, `retry_integrated_driver`, and the `*_tests.rs` files.
 
@@ -1837,7 +1837,7 @@ text, paths or raw identifiers; types holding local-only text don't derive `Debu
 never inferred across sessions, folders, machines, parent and child sessions, profiles or copies.
 What a privacy setting removes from an upload is decided in `upload_policy.rs`, or by the builders
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
-sent.
+sent. The same step leaves out a session title or label with the shape of a key (`key_shapes`).
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
