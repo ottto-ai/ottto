@@ -793,19 +793,34 @@ fn note_codex_completed_item(
         {
             accumulator.note_activity_tool("exec_command");
         }
-        Some("McpToolCall") => note_codex_mcp_completion(
-            accumulator,
-            timestamp,
-            text("id").map(str::to_owned),
-            item.pointer("/result/_meta")
-                .and_then(codex_tool_surface_from_meta),
-            text("appName")
-                .or_else(|| text("server"))
-                .map(str::to_owned),
-            text("actionName")
-                .or_else(|| text("tool"))
-                .map(str::to_owned),
-        ),
+        Some("McpToolCall") => {
+            let pick = |first, second| text(first).or_else(|| text(second)).map(str::to_owned);
+            let mut names = [pick("appName", "server"), pick("actionName", "tool")];
+            // The counts take no name with, for example, a space. Such a call
+            // goes by its server and tool, spelled as a call's text has them.
+            if items
+                && names
+                    .iter()
+                    .flatten()
+                    .any(|name| bounded_tool_usage_name(name).is_none())
+            {
+                names = [pick("server", "appName"), pick("tool", "actionName")].map(|name| {
+                    name.map(|name| {
+                        name.replace(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'), "_")
+                    })
+                });
+            }
+            let [server, tool] = names;
+            note_codex_mcp_completion(
+                accumulator,
+                timestamp,
+                text("id").map(str::to_owned),
+                item.pointer("/result/_meta")
+                    .and_then(codex_tool_surface_from_meta),
+                server,
+                tool,
+            );
+        }
         Some("FileChange") => note_codex_patch(accumulator, item.get("changes")),
         Some("WebSearch") => accumulator.activity_web_searches += 1,
         Some("Extension") if text("kind") == Some("web.search") => {

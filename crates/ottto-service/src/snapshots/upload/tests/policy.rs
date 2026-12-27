@@ -677,6 +677,96 @@ fn a_codex_transcript_sends_no_tool_name_the_user_chose() {
     assert_eq!(after.shell_commands, before.shell_commands);
 }
 
+/// [regress] A finished MCP call whose app name the counts cannot take is
+/// listed by its server and tool, spelled as a call's text has them, so the
+/// list adds up to the total. With names off it joins the hidden ones.
+#[test]
+fn a_finished_mcp_call_is_listed_whatever_its_app_is_called() {
+    let dir = crate::test_scratch::ScratchDir::new("codex-app-names");
+    let path = dir.join("session.jsonl");
+    let app = |app: &str, action: &str, tool: &str| {
+        json!({"type":"item_completed","item":{"type":"McpToolCall","id":tool,
+            "server":"codex_apps","tool":tool,"appName":app,"actionName":action}})
+    };
+    let payloads = [
+        ("session_meta", json!({"id":"app-names"})),
+        (
+            "response_item",
+            json!({"type":"custom_tool_call","name":"exec",
+                "input":"await tools.mcp__codex_apps__google_drive_get_document_text({})"}),
+        ),
+        (
+            "event_msg",
+            app(
+                "Google Drive",
+                "get_document_text",
+                "google_drive.get_document_text",
+            ),
+        ),
+        ("event_msg", app("Q&A", "ask", "q&a.ask")),
+        (
+            "event_msg",
+            app("GitHub", "get_pr_info", "github.get_pr_info"),
+        ),
+        (
+            "event_msg",
+            json!({"type":"item_completed","item":{"type":"CommandExecution","id":"c"}}),
+        ),
+        (
+            "event_msg",
+            json!({"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2},"model":"gpt-5.6"}}),
+        ),
+    ];
+    let text: Vec<_> = (0..)
+        .zip(payloads)
+        .map(|(ordinal, (kind, payload))| {
+            json!({"timestamp":"2026-08-02T06:00:00Z","ordinal":ordinal,"type":kind,"payload":payload})
+                .to_string()
+        })
+        .collect();
+    std::fs::write(&path, text.join("\n")).unwrap();
+    let items = parse_codex_jsonl_file(&path, "2026-08-02T06:02:00Z", "fp".to_string()).unwrap();
+    let sent = |policy| {
+        let mut items = items.clone();
+        apply_upload_policy(SnapshotSource::Codex, &mut items, policy);
+        let summary = items[0].activity_summary.as_ref().unwrap();
+        let rows = items[0].tool_usage.clone().unwrap();
+        let listed = |rows: &[SnapshotActivityCount]| rows.iter().map(|row| row.count).sum::<u64>();
+        assert_eq!(
+            rows.iter().map(|row| row.count).sum::<u64>(),
+            summary.tool_calls
+        );
+        assert_eq!(listed(&summary.mcp_tool_counts), summary.mcp_calls);
+        assert_eq!((summary.tool_calls, summary.mcp_calls), (4, 3));
+        (rows, wire(&items[0], policy))
+    };
+
+    let (rows, body) = sent(every_policy().last().unwrap());
+    assert_eq!(
+        rows,
+        [
+            usage("exec_command", 1),
+            usage("mcp__GitHub__get_pr_info", 1),
+            usage("mcp__codex_apps__google_drive_get_document_text", 1),
+            usage("mcp__codex_apps__q_a_ask", 1),
+        ]
+    );
+    assert!(!body.contains("Google Drive") && !body.contains("Q&A"));
+
+    let (rows, body) = sent(OFF);
+    assert_eq!(rows, [usage(HIDDEN_MCP_NAME, 3), usage("exec_command", 1)]);
+    for name in [
+        "google_drive",
+        "Google",
+        "q_a",
+        "Q&A",
+        "codex_apps",
+        "GitHub",
+    ] {
+        assert!(!body.contains(name), "{name}");
+    }
+}
+
 /// An opening file waits with both identities until the first pass picks one:
 /// the row it then sends follows the list too.
 #[test]
