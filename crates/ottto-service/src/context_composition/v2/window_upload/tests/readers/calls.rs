@@ -131,6 +131,27 @@ fn a_late_finish_counts_once_without_tokens() {
     assert_eq!(sums.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]), [2, 1]);
 }
 
+/// [behaviour] An app whose name has a space keeps it, late and in a result.
+#[test]
+fn an_app_name_with_a_space_keeps_its_calls() {
+    let find = |status, n| {
+        let item = with(connector(status), "server", json!("codex_apps"));
+        let item = with(item, "tool", json!("google_drive_find"));
+        inner(3, ran(with(item, "appName", json!("Google Drive")), n))
+    };
+    let lines = [
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        find("completed", 1),
+        cell_output(4, "c1", &["found"]),
+        find("failed", 2),
+        usage(5, 2, 200, 0, 0),
+    ];
+    let sums = both_ways(&lines);
+    assert_eq!(calls(&sums).0, expected(&[("Google Drive/find", 2, 1)]));
+    assert_eq!(&*row(&sums, "connector").0 .0, "connector");
+}
+
 /// [money] A call from before names were allowed hides its items' names and
 /// moves no token: an app's item stays on the connectors' row.
 #[test]
@@ -141,7 +162,8 @@ fn items_of_a_call_without_names_keep_their_rows() {
     let day = |own_ids: bool| {
         let items = [app.clone(), connector("completed")].into_iter().zip(1..);
         let items = items.map(|(item, n)| if own_ids { ran(item, n) } else { item });
-        let mut lines = vec![call.to_string(), usage(2, 1, 100, 0, 0)];
+        let started = event(1, json!({"type":"task_started"}));
+        let mut lines = vec![started, call.to_string(), usage(2, 1, 100, 0, 0)];
         lines.extend(items.map(|item| inner(3, item)));
         lines.push(cell_output(4, "c1", &["abcdefgh"]));
         lines.push(usage(5, 2, 102, 0, 0));
@@ -155,6 +177,25 @@ fn items_of_a_call_without_names_keep_their_rows() {
         (Some("other"), 1, 1)
     );
     assert!(!json!(with_ids).to_string().contains("GitHub"));
+
+    // Also when another call returned and none is the latest.
+    let beside = both_ways(&[
+        event(1, json!({"type":"task_started"})),
+        call.to_string(),
+        item(
+            1,
+            json!({"type":"function_call","name":"look","call_id":"d","arguments":"{}"}),
+        ),
+        usage(2, 1, 100, 0, 0),
+        item(
+            3,
+            json!({"type":"function_call_output","call_id":"d","output":"found"}),
+        ),
+        inner(3, ran(connector("completed"), 1)),
+        usage(5, 2, 102, 0, 0),
+    ]);
+    let text = json!(beside).to_string();
+    assert!(text.contains("look") && !text.contains("notes/search"));
 }
 
 /// [behaviour] What a person ran, and input to a running command, is no call:

@@ -655,7 +655,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let own = call.is_some() && view.id.str().as_deref() == last;
             let tagged = own || cell.is_some();
             // The item keeps its own line's permission: the result's rows need it.
-            let named = labels && call.is_none_or(|c| c.labels);
+            // Its own call is named only if each call it can belong to may be.
+            let named = labels && state.open_calls.values().all(|c| c.labels);
             let counts = if counting {
                 item_call(&view, own)
             } else {
