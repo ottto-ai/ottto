@@ -254,4 +254,4 @@ fn send_timers(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

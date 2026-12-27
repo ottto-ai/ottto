@@ -647,6 +647,25 @@ fn a_throttled_task_post_leaves_the_source_upload_deadline_unset() {
         assert!(!crate::snapshot_sync::source_upload_deferred_for_test(
             SnapshotSource::ClaudeCode
         ));
+        for source in SnapshotSource::ALL {
+            let (client, _, server) = stub_status(status, "{}", Box::new(nothing));
+            let refused = super::super::scheduled_tasks::post(
+                &client,
+                &|| Ok("synthetic-relay".to_owned()),
+                b"{}",
+                &|| None,
+                Some(source),
+            );
+            assert!(refused.is_err());
+            assert!(server
+                .join()
+                .unwrap()
+                .unwrap()
+                .starts_with("POST /api/v1/scheduled-tasks/launchd-observations "));
+            assert!(!crate::snapshot_sync::source_upload_deferred_for_test(
+                source
+            ));
+        }
     }
 }
 

@@ -155,12 +155,7 @@ fn matched_timer_source_pause() {
         let old = start(&hint).unwrap();
         assert!(!inputs.0.lock().unwrap().1);
         let rows = [item("one"), item("one")];
-        let end = Instant::now() + std::time::Duration::from_secs(2);
-        while !inputs.0.lock().unwrap().1 {
-            assert!(Instant::now() < end);
-            old.clone().offer(&inputs, &dir, &rows);
-            std::thread::yield_now();
-        }
+        offer_when_ready(&old, &inputs, &dir, &rows);
         assert_eq!(SLOTS.lock().unwrap()[&dir][source.slot()].work.1.len(), 1);
         stop(&dir, Some(source));
         inputs.0.lock().unwrap().1 = false;
@@ -217,5 +212,72 @@ fn matched_timer_envelope() {
     assert_eq!(sent.get(), 0);
     send_timers(&grant.0, &rows, &send).unwrap();
     assert_eq!(sent.get(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn offer_when_ready(grant: &Grant, inputs: &FootprintInputs, dir: &Path, rows: &[SnapshotItem]) {
+    let end = Instant::now() + std::time::Duration::from_secs(2);
+    while !inputs.0.lock().unwrap().1 {
+        assert!(Instant::now() < end);
+        grant.clone().offer(inputs, dir, rows);
+        std::thread::yield_now();
+    }
+}
+
+/// [oracle] Compare the same staged page before partial settlement and again
+/// on retry. Give both routes the identical matched attribution facts.
+pub(crate) fn assert_usage_unchanged(
+    index: &crate::snapshots::ScanIndex,
+    page: &crate::snapshots::SourceScanResult,
+    session: &str,
+) {
+    use crate::snapshots::sampled_scan::transition_fixture::{
+        money_oracle, observe_consumed, Mode,
+    };
+    let source = Source::Codex;
+    let id = opaque_hmac_id(&[7; 32], "external_schedule_definition", "example.timer").unwrap();
+    let mut page = page.clone();
+    let matched = page
+        .snapshots
+        .iter_mut()
+        .find(|row| row.source_session_id == session)
+        .unwrap();
+    assert!(matched.input_tokens > 0);
+    matched.attribution_facts = item(&id).attribution_facts;
+    matched.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, matched);
+    let inputs = FootprintInputs::default();
+    let dir = crate::test_scratch::private_dir("ottto-timer-usage");
+    let route = |enabled: bool| {
+        let mut hint = hint(source);
+        hint.launchd_schedule = enabled;
+        let grant = observe(
+            &inputs,
+            &dir,
+            source,
+            &hint,
+            ("synthetic-machine", [1; 32]),
+            Instant::now(),
+            || [2; 32],
+        );
+        assert_eq!(grant.is_some(), enabled);
+        let (result, bytes) = observe_consumed(|| {
+            if let Some(grant) = grant {
+                offer_when_ready(&grant, &inputs, &dir, &page.snapshots);
+            }
+            crate::snapshot_sync::codex_transition_acked_route(index, &page, Mode::Ram)
+        });
+        assert_eq!(bytes, 0);
+        assert_eq!(inputs.0.lock().unwrap().1, enabled);
+        result
+    };
+    let off = route(false);
+    let on = route(true);
+    assert_eq!(
+        SLOTS.lock().unwrap()[&dir][source.slot()].work.1,
+        BTreeSet::from([id])
+    );
+    assert_eq!(off.batches, on.batches);
+    money_oracle::assert_equivalent(&off, &on);
+    stop(&dir, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
