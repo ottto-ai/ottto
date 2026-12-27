@@ -55,7 +55,8 @@ fn skills_message(body: &str) -> Value {
 
 /// A listing of exactly the most bytes the feed keeps.
 fn longest_listing() -> String {
-    format!("{:s<98304}", "### Available skills\n")
+    let heading = "### Available skills\n";
+    heading.to_owned() + &"s".repeat(96 * 1024 - heading.len())
 }
 
 fn usage(input: u64) -> Value {
@@ -866,6 +867,7 @@ fn skills_come_from_the_rendered_listing_in_every_recorded_form() {
         ("0.178.0", body("terminal"), Some(listing("terminal"))),
         ("0.179.0", entries("desktop"), Some(heading("desktop"))),
         ("0.180.0", entries("later"), Some(heading("later"))),
+        ("0.178.0", body("unshown"), None),
         ("0.180.0", entries("unshown"), None),
         ("0.180.0", Value::Null, None),
     ];
@@ -903,6 +905,7 @@ fn skills_come_from_the_rendered_listing_in_every_recorded_form() {
             named("terminal"),
             named("desktop"),
             named("later"),
+            None,
             None,
             Some(vec![])
         ]
@@ -1222,28 +1225,20 @@ fn text_caps_are_utf8_safe_and_unuploadable_newest_still_suppresses_old() {
     let workspace = dir.join("repo");
     fs::create_dir(&workspace).unwrap();
     let feed = Arc::new(CodexPreludeFeed::default());
-    for (n, at) in ["2026-10-18T08:00:00Z", "2026-10-18T09:00:00Z"]
-        .iter()
-        .enumerate()
-    {
-        let full = fixture_view(&dir.join(format!("file{n}")), DeliveryMode::Full, 0);
-        let text = if n == 0 {
-            "ok".into()
-        } else {
-            "€".repeat(65536)
-        };
+    // Each text alone takes a start over its cap.
+    for (hour, agents, skills) in [(8, 1, 1), (9, 65536, 1), (10, 1, 40000)] {
+        let full = fixture_view(&dir.join(format!("file{hour}")), DeliveryMode::Full, 0);
+        let at = format!("2026-10-18T{hour:02}:00:00Z");
+        let text = "€".repeat(agents);
         let rows = [
             meta(json!({"cwd":workspace,"timestamp":at})),
             json!({"type":"world_state","payload":{"state":{"agents_md":{"text":text}}}}),
-            skills_message(&format!(
-                "### Available skills\n{}",
-                "€".repeat(if n == 0 { 1 } else { 40000 })
-            )),
+            skills_message(&format!("### Available skills\n{}", "€".repeat(skills))),
             usage(7),
         ];
         deliver(&feed, &roots, full, &rows, DeliveryEnd::Complete);
     }
-    assert_eq!(metric(&feed, "text_capped"), 1);
+    assert_eq!(metric(&feed, "text_capped"), 2);
     assert!(select_candidates(
         &feed,
         &roots,

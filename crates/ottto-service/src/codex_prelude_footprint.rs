@@ -307,7 +307,7 @@ impl CodexPreludeParser {
     fn observe_inner(
         &mut self,
         value: &Value,
-        mut on_block: impl FnMut(BlockKind, &str),
+        on_block: impl FnMut(BlockKind, &str),
         skills_cap: usize,
         capped: &mut bool,
     ) -> PreludeStep {
@@ -401,24 +401,18 @@ impl CodexPreludeParser {
             }
             "response_item" => match classify_response_item(payload) {
                 ResponseItem::InputMessage => {
-                    let keep = self.keep_skills_body;
-                    let mut listing = None;
-                    note_message(prelude, payload, |kind, text| {
-                        if keep && kind == BlockKind::Skills && text.contains(SKILLS_HEADING) {
-                            let text = text.strip_prefix(SKILLS_TAGS.0).unwrap_or(text);
-                            let text = text.strip_suffix(SKILLS_TAGS.1).unwrap_or(text);
-                            let mut end = text.len().min(skills_cap);
-                            while !text.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            *capped = end < text.len();
-                            listing = Some(text[..end].to_string());
+                    if self.keep_skills_body
+                        && !prelude.input_closed
+                        && let Some(text) = skills_listing(payload)
+                    {
+                        let mut end = text.len().min(skills_cap);
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
                         }
-                        on_block(kind, text);
-                    });
-                    if listing.is_some() {
-                        prelude.skills_body = listing;
+                        *capped = end < text.len();
+                        prelude.skills_body = Some(text[..end].to_string());
                     }
+                    note_message(prelude, payload, on_block)
                 }
                 ResponseItem::AssistantMessage
                 | ResponseItem::UnknownRoleMessage
@@ -523,6 +517,24 @@ pub(crate) fn labeled_message(payload: &Value) -> Option<(&[Value], &[Value])> {
 pub(crate) fn labeled_text<'a>(block: &'a Value, label: &Value) -> Option<(BlockKind, &'a str)> {
     let text = block.get("text").and_then(Value::as_str)?;
     Some((BlockKind::of(label.as_str()?), text))
+}
+
+/// The rendered skills listing of a developer message, without its tags.
+fn skills_listing(payload: &Value) -> Option<&str> {
+    if payload.get("role").and_then(Value::as_str) != Some("developer") {
+        return None;
+    }
+    let (blocks, kinds) = labeled_message(payload)?;
+    let (_, text) = blocks
+        .iter()
+        .zip(kinds)
+        .filter_map(|(block, kind)| labeled_text(block, kind))
+        .find(|(kind, _)| *kind == BlockKind::Skills)?;
+    let text = text.strip_prefix(SKILLS_TAGS.0).unwrap_or(text);
+    let text = text.strip_suffix(SKILLS_TAGS.1).unwrap_or(text);
+    text.lines()
+        .any(|line| line.starts_with(SKILLS_HEADING))
+        .then_some(text)
 }
 
 /// Harness text outside `world_state`, by its `content_item_kinds` label.
