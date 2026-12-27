@@ -710,18 +710,49 @@ fn e2_pipeline_carry_moves_gap_shares_and_keeps_totals() {
             && parts.iter().any(|part| part.account_identifier_hash == b))));
 }
 
-/// A session whose first requests have no telemetry (unless `first_own`) and
-/// whose later requests name account B, scanned once per entry of `records`:
-/// the disposition of a Desktop record naming account A, or no record. The
-/// first request is in an hour of its own. `saved` binds the session to A and
-/// `contradictory` makes the last request's telemetry contradict itself.
-fn e2_desktop_pages(
-    records: &[Option<&'static str>],
-    later: &str,
-    first_own: bool,
+/// What telemetry the first requests have.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum E2First {
+    #[default]
+    Missing,
+    /// Their own, naming account A.
+    Own,
+    /// The first has a row that names no account, the second has none.
+    NoLogin,
+    /// The first has a row for account A without its trace, the second its
+    /// own for the later account.
+    Untraced,
+}
+
+/// A session whose later requests name the account `later`, scanned once per
+/// entry of `records`. The first request is in an hour of its own.
+#[derive(Clone, Copy, Default)]
+struct E2DesktopCase<'a> {
+    /// The disposition of a Desktop record naming account A, or no record.
+    records: &'a [Option<&'static str>],
+    later: &'a str,
+    first: E2First,
+    /// A second file holds the same session id.
+    twin: bool,
+    /// The session is bound to account A on this Mac.
     saved: bool,
+    /// The last request's telemetry contradicts itself.
     contradictory: bool,
-) -> Vec<SnapshotItem> {
+    /// Later requests carry no cost or speed, so they share a usage row with
+    /// a first request of the same hour.
+    shared_row: bool,
+}
+
+fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
+    let E2DesktopCase {
+        records,
+        later,
+        first,
+        twin,
+        saved,
+        contradictory,
+        shared_row,
+    } = case;
     claude_request_money::e2::with_fixture_birth(1_785_542_400_000_000_000, || {
         let (dir, root, _) = claude_account_family_fixture(false);
         let support = dir.join("support");
@@ -732,10 +763,26 @@ fn e2_desktop_pages(
             native.replacen("2026-08-02T07:00:00Z", "2026-08-02T06:00:00Z", 1),
         )
         .unwrap();
-        let (mut api, trace) = e2_family_evidence(&root);
-        for (n, row) in api[2..4].iter_mut().enumerate() {
+        if twin {
+            let other = dir.join("other");
+            fs::create_dir(&other).unwrap();
+            let line = native.lines().next().unwrap().replace("req_1", "req_6");
+            fs::write(
+                other.join(format!("{root}.jsonl")),
+                format!("{native}{}\n", line.replace("07:00:00Z", "07:00:09Z")),
+            )
+            .unwrap();
+        }
+        let (mut api, mut trace) = e2_family_evidence(&root);
+        let later_from = if first == E2First::Untraced { 1 } else { 2 };
+        for (n, row) in api[..4].iter_mut().enumerate().skip(later_from) {
             row.account_identifier_hash = Some(later.into());
-            let disposition = if contradictory && n == 1 {
+            if shared_row {
+                row.cost_usd_micros = None;
+                row.speed = "".into();
+                row.effort = "".into();
+            }
+            let disposition = if contradictory && n == 3 {
                 "conflict"
             } else {
                 "complete"
@@ -752,8 +799,15 @@ fn e2_desktop_pages(
             ));
             e2_resign(row);
         }
-        if !first_own {
-            api.drain(..2);
+        match first {
+            E2First::Missing => drop(api.drain(..2)),
+            E2First::Own => {}
+            E2First::NoLogin => {
+                api[0].account_identifier_hash = None;
+                e2_resign(&mut api[0]);
+                api.remove(1);
+            }
+            E2First::Untraced => drop(trace.remove(0)),
         }
         e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, &root, &api);
         e2_write_rows(
@@ -782,20 +836,23 @@ fn e2_desktop_pages(
                     &mut index,
                     Some(&accepted),
                     |items| {
-                        let item = items
+                        let files = items
                             .iter_mut()
-                            .find(|item| item.source_session_id == root)
-                            .unwrap();
-                        item.session_account_evidence =
-                            disposition.map(|disposition| SessionAccountEvidence {
-                                provider: "anthropic",
-                                account_identifier_hash: Some(e2_account()),
-                                provider_workspace_hash: Some("d".repeat(64)),
-                                identity_hash_scheme: "provider-sha256:v1",
-                                evidence_source: "claude_desktop_original:v1",
-                                identity_disposition: Some(disposition),
-                                source_created_at: Some("2026-08-02T05:59:00Z".into()),
-                            });
+                            .filter(|item| item.source_session_id == root)
+                            .map(|item| {
+                                item.session_account_evidence =
+                                    disposition.map(|disposition| SessionAccountEvidence {
+                                        provider: "anthropic",
+                                        account_identifier_hash: Some(e2_account()),
+                                        provider_workspace_hash: Some("d".repeat(64)),
+                                        identity_hash_scheme: "provider-sha256:v1",
+                                        evidence_source: "claude_desktop_original:v1",
+                                        identity_disposition: Some(disposition),
+                                        source_created_at: Some("2026-08-02T05:59:00Z".into()),
+                                    });
+                            })
+                            .count();
+                        assert_eq!(files, 1 + usize::from(twin));
                     },
                 );
                 assert!(!failed);
@@ -834,7 +891,12 @@ fn e2_body_without_record(item: &SnapshotItem) -> Value {
 #[test]
 fn e2_pipeline_first_requests_use_the_desktop_record() {
     let (a, b) = (e2_account(), "b".repeat(64));
-    let without = e2_desktop_pages(&[None], &b, false, false, false).remove(0);
+    let without = e2_desktop_pages(E2DesktopCase {
+        records: &[None],
+        later: &b,
+        ..Default::default()
+    })
+    .remove(0);
     let usage = |item: &SnapshotItem| {
         (
             item.request_count,
@@ -845,7 +907,12 @@ fn e2_pipeline_first_requests_use_the_desktop_record() {
         )
     };
     for saved in [false, true] {
-        let pages = e2_desktop_pages(&[Some("complete"); 2], &b, false, saved, false);
+        let pages = e2_desktop_pages(E2DesktopCase {
+            records: &[Some("complete"); 2],
+            later: &b,
+            saved,
+            ..Default::default()
+        });
         for item in &pages {
             assert_eq!(
                 e2_source_counts(item),
@@ -860,92 +927,127 @@ fn e2_pipeline_first_requests_use_the_desktop_record() {
 }
 
 /// [money] The Desktop record changes nothing else in the body when no later
-/// request names another account, when every request has its own telemetry,
-/// when the record is a conflict already, and when a request's telemetry
-/// contradicts itself.
+/// request names another account, when the session does not begin with requests
+/// without telemetry, when the record is a conflict already, when a request's
+/// telemetry contradicts itself, and when two files hold the session.
 #[test]
 fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
     use AccountSource::CarriedBackward;
     let (a, b) = (e2_account(), "b".repeat(64));
-    for (case, record, later, first_own, contradictory, sent) in [
-        ("one account", "complete", &a, false, false, "complete"),
-        ("own telemetry", "complete", &b, true, false, "conflict"),
-        ("two session ids", "conflict", &b, false, false, "conflict"),
-        ("contradiction", "complete", &b, false, true, "conflict"),
-    ] {
-        let pages = e2_desktop_pages(
-            &[None, Some(record)],
-            later,
-            first_own,
+    let base = E2DesktopCase {
+        later: &b,
+        ..Default::default()
+    };
+    let own = |first| E2DesktopCase { first, ..base };
+    let untraced = E2DesktopCase {
+        saved: true,
+        ..own(E2First::Untraced)
+    };
+    let contradiction = E2DesktopCase {
+        contradictory: true,
+        ..base
+    };
+    let twin = E2DesktopCase { twin: true, ..base };
+    let same = E2DesktopCase { later: &a, ..base };
+    for (name, record, case, sent, carried) in [
+        ("one account", "complete", same, "complete", true),
+        (
+            "own telemetry",
+            "complete",
+            own(E2First::Own),
+            "conflict",
             false,
-            contradictory,
-        );
+        ),
+        (
+            "no account",
+            "complete",
+            own(E2First::NoLogin),
+            "conflict",
+            true,
+        ),
+        ("no trace", "complete", untraced, "conflict", false),
+        ("two session ids", "conflict", base, "conflict", true),
+        ("contradiction", "complete", contradiction, "conflict", true),
+        ("two files", "complete", twin, "conflict", true),
+    ] {
+        let pages = e2_desktop_pages(E2DesktopCase {
+            records: &[None, Some(record)],
+            ..case
+        });
         let [without, with] = &pages[..] else {
             unreachable!()
         };
         assert_eq!(
             e2_body_without_record(with),
             e2_body_without_record(without),
-            "{case}"
+            "{name}"
         );
-        assert_eq!(e2_record_disposition(with), Some(sent), "{case}");
+        assert_eq!(e2_record_disposition(with), Some(sent), "{name}");
         assert_eq!(
-            e2_source_counts(with).get(&(Some(later.clone()), Some(CarriedBackward))),
-            (!first_own).then_some(&2),
-            "{case}"
+            e2_source_counts(with)
+                .contains_key(&(Some(case.later.to_owned()), Some(CarriedBackward))),
+            carried,
+            "{name}"
         );
     }
 }
 
 /// [money] A session already accepted without the Desktop record moves its
-/// first hour to the record's account at its next upload. In an hour that
-/// also holds the later account the first request is sent without an account.
+/// first requests to the record's account at its next upload. One that shares
+/// an accepted usage row with the later account is sent without an account.
 /// Usage and cost do not change, and the next upload is the same.
 #[test]
-fn e2_pipeline_accepted_first_hour_moves_to_the_desktop_record() {
+fn e2_pipeline_accepted_first_requests_move_to_the_desktop_record() {
     let (a, b) = (e2_account(), "b".repeat(64));
-    let pages = e2_desktop_pages(
-        &[None, Some("complete"), Some("complete")],
-        &b,
-        false,
-        false,
-        false,
-    );
-    let [first, next, again] = &pages[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        e2_source_counts(first),
-        BTreeMap::from([
-            ((Some(b.clone()), Some(AccountSource::CarriedBackward)), 2),
-            ((Some(b.clone()), None), 2),
-        ])
-    );
-    assert_eq!(
-        e2_source_counts(next),
-        BTreeMap::from([
-            ((Some(a), None), 1),
-            ((None, None), 1),
-            ((Some(b), None), 2),
-        ])
-    );
-    assert_eq!(e2_source_counts(again), e2_source_counts(next));
-    for item in [next, again] {
-        assert_eq!(e2_record_disposition(item), Some("complete"));
+    for shared_row in [false, true] {
+        let pages = e2_desktop_pages(E2DesktopCase {
+            records: &[None, Some("complete"), Some("complete")],
+            later: &b,
+            shared_row,
+            ..Default::default()
+        });
+        let [first, next, again] = &pages[..] else {
+            unreachable!()
+        };
         assert_eq!(
-            (
-                item.request_count,
-                item.input_tokens,
-                item.output_tokens,
-                &item.cost
-            ),
-            (
-                first.request_count,
-                first.input_tokens,
-                first.output_tokens,
-                &first.cost
-            )
+            e2_source_counts(first),
+            BTreeMap::from([
+                ((Some(b.clone()), Some(AccountSource::CarriedBackward)), 2),
+                ((Some(b.clone()), None), 2),
+            ]),
+            "shared_row={shared_row}"
         );
+        let mut expected = BTreeMap::from([((Some(b.clone()), None), 2)]);
+        if shared_row {
+            expected.extend([((Some(a.clone()), None), 1), ((None, None), 1)]);
+        } else {
+            expected.insert((Some(a.clone()), None), 2);
+        }
+        assert_eq!(
+            serde_json::to_value(again).unwrap(),
+            serde_json::to_value(next).unwrap(),
+            "shared_row={shared_row}"
+        );
+        for item in [next, again] {
+            assert_eq!(e2_source_counts(item), expected, "shared_row={shared_row}");
+            assert_eq!(item.request_identity_refusals, u64::from(shared_row));
+            assert_eq!(e2_record_disposition(item), Some("complete"));
+            assert_eq!(
+                (
+                    item.request_count,
+                    item.input_tokens,
+                    item.output_tokens,
+                    &item.cost
+                ),
+                (
+                    first.request_count,
+                    first.input_tokens,
+                    first.output_tokens,
+                    &first.cost
+                ),
+                "shared_row={shared_row}"
+            );
+        }
     }
 }
 

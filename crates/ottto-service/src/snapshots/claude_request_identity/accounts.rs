@@ -36,6 +36,9 @@ struct Carry<'o> {
     /// 8 bytes per request, at most 512 KiB (native 65,536 cap).
     pending: Vec<&'o mut crate::snapshots::ClaudeTranscriptUsageOccurrence>,
     closed: usize,
+    /// A request before the first own one was no plain gap, so the session's
+    /// first requests are not all without telemetry.
+    late: bool,
     counts: CarryCounts,
 }
 
@@ -49,6 +52,7 @@ impl Carry<'_> {
             first: None,
             pending: Vec::new(),
             closed: 0,
+            late: false,
             counts: CarryCounts::default(),
         }
     }
@@ -439,20 +443,19 @@ impl RequestAccounts {
 
 /// The login the session's Desktop record names, when it is not `first`, the
 /// login of the first request with telemetry: the session's first requests
-/// used that account. Only a complete record counts, and only when no request
-/// of the session has contradictory telemetry.
+/// used that account. It has the standing of a saved start (`starting`), so it
+/// is not marked. None when a request of the session has contradictory
+/// telemetry.
 fn desktop_start(
     item: &SnapshotItem,
     evidence: &ScanEvidence<'_>,
     first: &AuthorityKey,
 ) -> Option<AuthorityKey> {
     let login = evidence
-        .originals?
-        .get(&item.source_session_id)
-        .filter(|record| record.identity_disposition == Some("complete"))?
-        .account_identifier_hash
-        .as_deref()
-        .filter(|login| wire_login_is_valid(login) && first.login.as_deref() != Some(*login))?;
+        .desktop_starts
+        .get(&item.source_session_id)?
+        .as_ref()
+        .filter(|login| first.login.as_ref() != Some(*login))?;
     let root = crate::snapshots::claude_snapshot_family_root_ref(item);
     let clean = item.claude_usage_request_ids.iter().all(|request| {
         match evidence.requests.get(&(root, request.as_str())) {
@@ -467,7 +470,7 @@ fn desktop_start(
         }
     });
     clean.then(|| AuthorityKey {
-        login: Some(login.to_owned()),
+        login: Some(login.clone()),
         org: None,
         basis: TELEMETRY_LOGIN,
         account_source: None,
@@ -717,12 +720,13 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                         .or_else(|| accounts.fallback.clone())
                         .or_else(|| accounts.bound.clone()),
                 };
-                if !carry.seen_own && filled.is_none() {
+                if gap && !carry.seen_own && filled.is_none() {
                     filled = account.clone();
                 }
                 backward = !blocked && carry.placed(gap, &account, occurrence.usage.request_count);
                 account
             };
+            carry.late |= !carry.seen_own && !copy && (!gap || unreadable_owner);
             // Own evidence for the lent account itself ends the loan.
             if let std::collections::btree_map::Entry::Occupied(mut lent) =
                 accounts.copied_marker_lent.entry(sequence)
@@ -751,6 +755,7 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
         let start = carry
             .first
             .as_ref()
+            .filter(|_| !carry.late)
             .and_then(|first| desktop_start(item, evidence, first))
             .filter(|start| {
                 carry.waiting() || filled.as_ref().is_some_and(|key| key.login == start.login)
