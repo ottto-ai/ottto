@@ -658,6 +658,10 @@ pub(crate) fn save_later_start(
         .context("format the account's start")?;
     let account = ottto_core::FileAccountStore::default().load().ok();
     update_backfill_state(state_dir, |state| {
+        // The first look can fail where this one does not.
+        if state.start(None) >= Some(start) {
+            return;
+        }
         state.backfill_cutoff_at = Some(text);
         state.backfill_cutoff_user_id = account.and_then(|a| a.user).map(|user| user.id);
         state.backfill_cutoff_destination_namespace = Some(destination_namespace.to_owned());
