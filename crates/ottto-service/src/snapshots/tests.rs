@@ -1036,6 +1036,52 @@ fn parse_codex_activity_fixture(name: &str, lines: &[Value]) -> SnapshotItem {
     item
 }
 
+/// [regress] An `exec` wrapper that names no tool counts once as `exec`. The
+/// completion of an MCP call opened under that name takes no such count back,
+/// whichever comes first.
+#[test]
+fn codex_exec_that_names_no_tool_counts_as_exec() {
+    let line = |kind: &str, payload: Value| json!({"timestamp":"2026-10-12T06:00:00Z","type":kind,"payload":payload});
+    let exec = |input: &str| {
+        line(
+            "response_item",
+            json!({"type":"custom_tool_call","name":"exec","input":input}),
+        )
+    };
+    let header = line("session_meta", json!({"id":"exec-session"}));
+    let helper = exec("await eval(load('helper'))({})");
+    let named = exec("await tools.exec_command({})");
+    let open = line(
+        "response_item",
+        json!({"type":"function_call","name":"exec","call_id":"b","arguments":"tools.read_file({})"}),
+    );
+    let done = line(
+        "event_msg",
+        json!({"type":"mcp_tool_call_end","call_id":"b","invocation":{"server":"docs","tool":"search"}}),
+    );
+    let usage = line(
+        "event_msg",
+        json!({"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2},"model":"gpt-5.6"}}),
+    );
+    for calls in [
+        [&helper, &named, &open, &done],
+        [&open, &done, &named, &helper],
+    ] {
+        let mut lines = vec![header.clone()];
+        lines.extend(calls.into_iter().cloned());
+        lines.push(usage.clone());
+        let item = parse_codex_activity_fixture("codex-exec-names-no-tool", &lines);
+        let summary = item.activity_summary.expect("activity summary");
+        let counts: Vec<_> = summary
+            .tool_counts
+            .iter()
+            .map(|row| (row.name.as_str(), row.count))
+            .collect();
+        assert_eq!(counts, [("exec", 1), ("exec_command", 1), ("read_file", 1)]);
+        assert_eq!((summary.tool_calls, summary.mcp_calls), (4, 1));
+    }
+}
+
 /// [regress] Paginated Codex history writes `item_completed` items instead of
 /// the end events legacy history writes. Both spellings of one session give
 /// the same activity summary and tool usage: an MCP call made directly (its

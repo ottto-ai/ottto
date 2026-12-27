@@ -71,14 +71,17 @@ impl SnapshotAccumulator {
     }
 
     pub(in crate::snapshots) fn note_activity_tool(&mut self, name: &str) {
+        // `exec` is Codex Desktop's transport wrapper. Its nested `tools.*`
+        // calls are counted separately so the UI reports actions, not protocol.
+        if name != "exec" {
+            self.count_activity_tool(name);
+        }
+    }
+
+    fn count_activity_tool(&mut self, name: &str) {
         let Some(name) = bounded_activity_label(name) else {
             return;
         };
-        // `exec` is Codex Desktop's transport wrapper. Its nested `tools.*`
-        // calls are counted separately so the UI reports actions, not protocol.
-        if name == "exec" {
-            return;
-        }
         self.note_codex_name_slot(codex_dictionary_slots::CodexCountMap::Tool, &name);
         *self.activity_tool_counts.entry(name).or_default() += 1;
     }
@@ -87,6 +90,10 @@ impl SnapshotAccumulator {
         let Some(ActivityCallTool { name }) = self.activity_call_tools.remove(call_id) else {
             return;
         };
+        // An `exec` with a call id is never counted; the count is of others.
+        if name == "exec" {
+            return;
+        }
         let Some(count) = self.activity_tool_counts.get_mut(&name) else {
             return;
         };
@@ -116,9 +123,16 @@ impl SnapshotAccumulator {
         }
     }
 
-    pub(in crate::snapshots) fn note_activity_tools(&mut self, material: &str) {
+    /// The tools a call's text names. An `exec` wrapper that names none, for
+    /// example one that runs a stored helper, counts as itself.
+    pub(in crate::snapshots) fn note_activity_tools(&mut self, material: &str, exec: bool) {
+        let mut named = false;
         for name in nested_unified_exec_tools(material) {
+            named |= name != "exec";
             self.note_activity_tool(&name);
+        }
+        if exec && !named {
+            self.count_activity_tool("exec");
         }
     }
 

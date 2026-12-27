@@ -617,7 +617,11 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
             if let Some(material) = string_at(value, &["payload", "arguments"])
                 .or_else(|| string_at(value, &["payload", "input"]))
             {
-                accumulator.note_activity_tools(&material);
+                // Only the wrapper form: its call has no id that a later MCP
+                // completion could take the count back by.
+                let exec = payload_type.as_deref() == Some("custom_tool_call")
+                    && string_eq_at(value, &["payload", "name"], "exec");
+                accumulator.note_activity_tools(&material, exec);
                 accumulator.note_activity_skills(&material);
             }
         }
