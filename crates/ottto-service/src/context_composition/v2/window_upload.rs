@@ -1196,8 +1196,9 @@ impl Record {
             return false;
         }
         let stamp = gate.current.labels_on_since;
-        let first = gate.current.names_first_day;
-        let early = first.is_some_and(|day| self.names_first < day_start(day));
+        let early = gate
+            .names_since()
+            .is_some_and(|since| self.names_first < since);
         if self.labels_on_since == stamp
             && self.labels_confirmed_at == gate.labels_confirmed_at
             && (self.withheld || (!early && stamp.is_some() && self.labels_confirmed_at.is_some()))

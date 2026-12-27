@@ -97,8 +97,8 @@ fn codex_sends_only_its_own_days_of_a_file_first_read_later() {
 }
 
 /// [privacy] A file from before the first pass, read whole once its opening is
-/// answered. Its session days give each allowed name; with a start of the
-/// account, no line from before counting began gives one.
+/// answered. Its session days give each allowed name; with a first day, no line
+/// from before counting began gives one.
 fn names_of_an_imported_file(source: Source) {
     // Made here, so that the repository holds no such text.
     let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
@@ -131,7 +131,7 @@ fn names_of_an_imported_file(source: Source) {
         let units = bodies.iter().flat_map(|b| b["units"].as_array().unwrap());
         assert!(units.clone().all(|unit| unit["start_offset"] == 0));
         let days: BTreeSet<_> = units.map(|unit| unit["day"].to_string()).collect();
-        // The account's own days begin with its first whole day.
+        // The days that go begin with the first day too.
         assert_eq!(days.len(), if start.is_none() { 4 } else { 3 });
         env.cleanup();
     }

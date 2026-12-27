@@ -1535,15 +1535,18 @@ followed by a backward clock step, can also expose that one line's tool
 name on a deferred first read. With the clock more than a day fast, a line
 dated beyond the confirmation cap can become readable after correction.
 
-A line may contribute custom tool names only if dated at or after both
-the server timestamp and the saved confirmation, and no later than the
-Mac's time at read. Missing or invalid times mask
+A line may contribute custom tool names only while labels are on and
+confirmed, and only if dated no later than the Mac's time at read. With
+names for every day it may have any earlier date. With a first day for
+names it must be dated from that day on and at or after the moment counting
+began here. Missing or invalid times mask
 the line. Open calls and Codex inner items save their
 line's label permission separately from composition classification. A result
 can use a custom name only if the call, any contributing inner item and the
 result all qualify. Missing checkpoint permissions default to masked.
 Before reading or freezing a projection, a change or missing value in
-either timestamp permanently masks those names in accumulated
+either timestamp, or a first day that no longer allows the earliest named
+line, permanently masks those names in accumulated
 counts and open windows. Listed connectors retain a public provider ID
 when masked. Each open window keeps a local 64-bit hash of each raw tool
 name alongside its displayed name, latest definition size and load flag.

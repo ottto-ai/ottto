@@ -25,6 +25,7 @@ fn read(
     read_since(source, lines, labels, copied, (1, 0, 1), true)
 }
 
+/// `began` after all lines (`i64::MAX`): an import, with names for every day.
 fn read_since(
     source: Source,
     lines: impl IntoIterator<Item = String>,
@@ -39,7 +40,11 @@ fn read_since(
     index.gate.labels_confirmed_at = Some(confirmed);
     state.counts[0].labels_confirmed_at = Some(confirmed);
     index.gate.since_nanos = began;
-    index.gate.current.names_first_day = Some(names::day(0));
+    index.gate.current.names_first_day = Some(if began == i64::MAX {
+        crate::context_composition::v2::upload::ALL_DAYS
+    } else {
+        names::day(0)
+    });
     state.counts[0].names_since = index.gate.names_since();
     state.copied = copied;
     state.counts[0].withheld = !labels;
