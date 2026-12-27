@@ -1456,24 +1456,23 @@ pub(crate) fn harvest_source(
     let marker_identity = serde_json::to_string(&identity)?;
     let hint = crate::snapshot_sync::small_source_upload(SnapshotSource::Codex, || {
         client.get_activity_hint(&relay_token)
-    })
-    .ok();
+    });
+    let Ok(hint) = hint else {
+        eprintln!("codex session starts wait for the settings: request failed");
+        return Ok(());
+    };
+    let account = account.not_before(hint.history_start_at);
     if !harvest_allowed(
         &marker,
         &marker_identity,
-        hint.as_ref()
-            .map(|hint| hint.context_footprint_harvest_enabled),
+        Some(hint.context_footprint_harvest_enabled),
     ) {
         return Ok(());
     }
-    let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
-    if rules.policy.waits_for_answer(hint.as_ref()) {
-        eprintln!("codex session starts wait for the settings: request failed");
-        return Ok(());
-    }
+    let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
     let labels_enabled = rules.policy.workspace();
 
-    let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
+    let enabled = Some(&hint).filter(|h| h.codex_footprint_login_enabled);
     let roster =
         crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, SnapshotSource::Codex)?;
     let (mut roots, mut folders) = if enabled.is_some() {

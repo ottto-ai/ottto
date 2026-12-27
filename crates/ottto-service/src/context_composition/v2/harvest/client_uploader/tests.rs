@@ -111,6 +111,35 @@ fn composition_newer_capture_reply_still_acks() {
     assert!(acked);
 }
 
+/// [behaviour] A pass whose first settings request failed asks for no second
+/// answer: its start was read without one, so its session days wait too.
+#[test]
+fn a_pass_without_an_answer_asks_no_second_time() {
+    use crate::context_composition::v2::upload::Uploader as _;
+    let state = crate::test_scratch::private_dir("no-second-answer");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let client = crate::snapshot_client::SnapshotApiClient::new(url);
+    let mut uploader = super::ClientUploader {
+        clock: &Default::default(),
+        state_dir: &state,
+        support_dir: &state,
+        source: super::SnapshotSource::Codex,
+        client: &client,
+        first: Some(None),
+        daily_names: DailyNames::answered(None),
+        device: Some(&device()),
+        relay_token: "synthetic-relay".to_string(),
+    };
+    for _ in 0..2 {
+        assert!(uploader.window_hint().is_ok());
+        let asked = server.accept().map(|_| ()).map_err(|error| error.kind());
+        assert_eq!(asked, Err(std::io::ErrorKind::WouldBlock));
+    }
+    std::fs::remove_dir_all(state).unwrap();
+}
+
 /// The settings answer of Claude Code, as a pass of `source` takes it.
 fn answered(
     dir: &std::path::Path,

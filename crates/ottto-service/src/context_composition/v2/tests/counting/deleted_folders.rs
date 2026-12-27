@@ -384,7 +384,7 @@ fn read_changed(env: &Env, source: Source, settings: &mut Settings, id: &str) ->
     let index = read_index(&env.state, source);
     let pin = &index.files[&key];
     assert!(pin.unscoped && pin.scope.is_none() && pin.start == 0);
-    let saved = harvest::saved_state_for_pass(&env.state);
+    let saved = crate::backfill::load_backfill_state(&env.state);
     let target = UploadTarget {
         uploader: settings,
         machine_id: "machine-test",
@@ -392,7 +392,7 @@ fn read_changed(env: &Env, source: Source, settings: &mut Settings, id: &str) ->
         policy: Default::default(),
         details_enabled: false,
         names_withheld: false,
-        start: harvest::saved_start(&saved, Some("a")),
+        start: saved.start(None).map(crate::backfill::first_whole_day),
     };
     let mut run = Run {
         clock: &env.clock,

@@ -1,7 +1,7 @@
-//! A pass whose settings request fails: names wait for the next pass, and a
-//! saved "names off" still sends the sizes. Each case runs a whole pass of
-//! Claude Code and of Codex against a local server. The last case is a pass
-//! whose lists name rows by an id.
+//! A pass whose settings request fails sends nothing, and one whose settings
+//! name a start goes by it. Each case runs a whole pass of Claude Code and of
+//! Codex against a local server. The last case is a pass whose lists name rows
+//! by an id.
 use super::*;
 use crate::codex_prelude_footprint::{self, CodexPreludeFeed};
 use crate::snapshot_client::{decode_activity_hint, read_http_bytes};
@@ -28,6 +28,8 @@ fn settings(app: SnapshotSource, titles: bool, folders: bool) -> Value {
 struct Backend {
     base: String,
     down: Arc<AtomicBool>,
+    /// The settings name a start today.
+    starts_today: Arc<AtomicBool>,
     failed: Arc<AtomicUsize>,
     sent: Arc<Mutex<Vec<String>>>,
     server: Option<std::thread::JoinHandle<()>>,
@@ -38,6 +40,8 @@ impl Backend {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let down = Arc::new(AtomicBool::new(true));
+        let starts_today = Arc::new(AtomicBool::new(false));
+        let fresh = starts_today.clone();
         let failed = Arc::new(AtomicUsize::new(0));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let (failing, failures, bodies) = (down.clone(), failed.clone(), sent.clone());
@@ -57,7 +61,12 @@ impl Backend {
                         failures.fetch_add(1, Ordering::SeqCst);
                         (500, json!({}))
                     } else {
-                        (200, settings(app, true, true))
+                        let mut answer = settings(app, true, true);
+                        if fresh.load(Ordering::SeqCst) {
+                            let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+                            answer["history_start_at"] = json!(now);
+                        }
+                        (200, answer)
                     }
                 } else {
                     assert!(line.starts_with("POST /api/v1/context-footprint/snapshot "));
@@ -76,6 +85,7 @@ impl Backend {
         Self {
             base,
             down,
+            starts_today,
             failed,
             sent,
             server: Some(server),
@@ -227,19 +237,18 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// [regress] A pass whose settings request failed sent start sizes under the
-/// saved setting, so names could go out after Readable labels were turned off.
-/// It now sends nothing, starts no Claude and changes no file; the next pass
-/// sends the folder. Folder names alone are enough to wait.
+/// saved setting. It sends nothing, with names on or off, starts no Claude and
+/// changes no file; the next pass sends the folder.
 #[test]
 #[serial_test::serial]
-fn a_failed_settings_request_holds_names_for_the_next_pass() {
+fn a_failed_settings_request_holds_everything_for_the_next_pass() {
     for app in APPS {
-        for titles in [true, false] {
-            let case = Case::new(app, titles, true);
+        for (titles, folders) in [(true, true), (false, true), (true, false), (false, false)] {
+            let case = Case::new(app, titles, folders);
             let before = files(&case.support);
             case.pass();
             assert_eq!(case.backend.failed.load(Ordering::SeqCst), 1, "{app:?}");
-            assert!(case.backend.sent().is_empty(), "{app:?} {titles}");
+            assert!(case.backend.sent().is_empty(), "{app:?} {titles} {folders}");
             assert_eq!(files(&case.support), before, "{app:?}");
             assert!(fixed_folder_runs(&case.fake).is_empty(), "{app:?}");
 
@@ -252,21 +261,20 @@ fn a_failed_settings_request_holds_names_for_the_next_pass() {
     }
 }
 
-/// [behaviour] With names off in the saved setting there is nothing to hold:
-/// the sizes go, without the folder's name.
+/// [behaviour] No start is saved and the settings name one: the folder used
+/// today waits for the first whole day after it.
 #[test]
 #[serial_test::serial]
-fn a_failed_settings_request_still_sends_sizes_when_names_were_off() {
+fn a_pass_goes_by_the_start_the_settings_name() {
     for app in APPS {
-        for titles in [true, false] {
-            let case = Case::new(app, titles, false);
-            case.pass();
-            assert_eq!(case.backend.failed.load(Ordering::SeqCst), 1, "{app:?}");
-            let sent = case.backend.sent();
-            assert_eq!(sent.len(), 1, "{app:?}");
-            assert!(!sent[0].contains(WORKSPACE), "{app:?}");
-            assert!(sent[0].contains("\"categories\""), "{app:?}");
-        }
+        let case = Case::new(app, true, true);
+        case.backend.down.store(false, Ordering::SeqCst);
+        case.backend.starts_today.store(true, Ordering::SeqCst);
+        case.pass();
+        assert!(case.backend.sent().is_empty(), "{app:?}");
+        case.backend.starts_today.store(false, Ordering::SeqCst);
+        case.pass();
+        assert_eq!(case.backend.sent().len(), 1, "{app:?}");
     }
 }
 

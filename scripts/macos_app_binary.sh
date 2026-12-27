@@ -220,6 +220,7 @@ ottto_macos_companion_resource_names() {
     Fonts/JetBrainsMono-SemiBold.ttf \
     brand-claude-icon.png \
     brand-claude.png \
+    brand-conductor.png \
     brand-cursor.png \
     brand-openai-blossom-black.png \
     brand-openai-blossom-white.png \

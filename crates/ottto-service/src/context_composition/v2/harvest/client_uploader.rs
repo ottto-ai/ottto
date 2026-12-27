@@ -52,6 +52,9 @@ impl Uploader for ClientUploader<'_> {
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let hint = match self.first.take() {
             Some(first) => first,
+            // The pass has no answer, so its start may be missing: no later
+            // answer lets anything go under it.
+            None if self.daily_names == DailyNames::Wait => None,
             None => fetch_hint(self.state_dir, self.clock, self.source, || {
                 self.client.get_activity_hint(&self.relay_token)
             }),
