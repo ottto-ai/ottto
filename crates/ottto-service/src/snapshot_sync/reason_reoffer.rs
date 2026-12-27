@@ -25,6 +25,7 @@ use super::{
     UNPROVEN_TERMINAL_ATTEMPT_COUNT,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1331,6 +1332,17 @@ impl SnapshotUploadProgress {
         record.failed_reconstruction_count = 1;
         record.disposition = SnapshotQuarantineDisposition::RetryPending;
         record.retry_after_unix_seconds = retry_after_unix_seconds;
+    }
+
+    /// How long until the first held body may be sent again; zero when one may
+    /// be sent now.
+    pub(super) fn next_retry_wait(&self, now_unix_seconds: u64) -> Option<Duration> {
+        self.quarantined_fingerprints
+            .values()
+            .filter(|record| record.disposition == SnapshotQuarantineDisposition::RetryPending)
+            .map(|record| record.retry_after_unix_seconds)
+            .min()
+            .map(|at| Duration::from_secs(at.saturating_sub(now_unix_seconds)))
     }
 
     /// Outage custody: hold each body of the page that has no exact ACK, hold

@@ -1771,12 +1771,10 @@ fn first_import_open_walk_pacing_obeys_upload_shed_deadline_and_unplug() {
         let now = crate::scan_clock::now();
         for source in ROTATION {
             with_source_cadence(source, |cadence| cadence.record_scan_success(now, 0));
-            let first_import = walk_request(&scan, &index, PlatformState::Allowed).unwrap();
-            assert!(
-                first_import,
-                "every first-import request carries the import flag"
-            );
-            request_resident_scan_on_power(source, first_import, PlatformState::Allowed, None);
+            let ac = PlatformState::Allowed;
+            let first_import = walk_request(&scan, &index, ac).unwrap();
+            assert!(first_import, "every first-import request has the flag");
+            request_resident_scan_on_power(source, first_import, ac, None, Duration::ZERO);
             with_source_cadence(source, |cadence| {
                 assert_eq!(
                     cadence.paced_scan_due(),
@@ -2531,7 +2529,7 @@ impl crate::source_rotation::Owner for PacedOwner {
 }
 
 /// Owns the three process cadence slots and upload deadlines for one control.
-struct OwnedCadences(Vec<(&'static str, Option<SourceCadence>)>);
+pub(super) struct OwnedCadences(Vec<(&'static str, Option<SourceCadence>)>);
 const ROTATION: [SnapshotSource; 3] = [
     SnapshotSource::ClaudeCode,
     SnapshotSource::Codex,
@@ -2540,7 +2538,7 @@ const ROTATION: [SnapshotSource; 3] = [
 impl OwnedCadences {
     /// Codex has a due paced request, Claude a pending (not yet due) one and
     /// Pi none.
-    fn install() -> Self {
+    pub(super) fn install() -> Self {
         Self::install_with(false)
     }
     /// As [`OwnedCadences::install`], with each request's first-import reason.

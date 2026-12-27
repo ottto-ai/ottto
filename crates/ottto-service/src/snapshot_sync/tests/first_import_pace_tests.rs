@@ -52,3 +52,32 @@ fn account_wait_asks_for_a_bounded_run_of_early_passes() {
     cadence.record_account_switch(Instant::now());
     assert_eq!(run(&mut cadence), 5);
 }
+
+/// [behaviour] The pass comes when the first refused session may be sent
+/// again, not at the import pace before it. Another destination starts the
+/// count again.
+#[test]
+#[serial_test::serial(source_cadences, source_upload_deadlines)]
+fn account_wait_pass_comes_at_the_retry_time_of_the_refused_sessions() {
+    let _saved = super::tests::OwnedCadences::install();
+    let source = SnapshotSource::ClaudeCode;
+    crate::scan_clock::with_clock(1000, || {
+        let now = crate::scan_clock::now();
+        for (wait, due) in [(0, 30), (20, 30), (70, 70)] {
+            with_source_cadence(source, |cadence| cadence.record_scan_success(now, 0));
+            let wait = Duration::from_secs(wait);
+            request_resident_scan_on_power(source, true, PlatformState::Allowed, None, wait);
+            assert_eq!(
+                with_source_cadence(source, |cadence| cadence.paced_scan_due()).flatten(),
+                Some(now + Duration::from_secs(due))
+            );
+        }
+        with_source_cadence(source, |cadence| cadence.retry_account_wait(true, 0));
+        let power = PlatformState::Allowed;
+        request_on_destination_change(source, "first-import-pace", power, || false);
+        assert_eq!(
+            with_source_cadence(source, |cadence| cadence.account_wait_passes),
+            Some(0)
+        );
+    });
+}

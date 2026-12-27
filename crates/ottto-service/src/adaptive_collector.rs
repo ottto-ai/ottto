@@ -94,8 +94,8 @@ pub struct SourceCadence {
     continuation: Option<ContinuationRequest>,
     ordinary_pacing: Option<ContinuationPacing>,
     power_stretch: u32,
-    /// Passes in a row that ended with sessions waiting for their account and
-    /// nothing accepted (RAM-only).
+    /// Early passes asked for in a row only for refused sessions, with nothing
+    /// accepted (RAM-only).
     pub(crate) account_wait_passes: u8,
 }
 
@@ -280,15 +280,16 @@ impl SourceCadence {
         requested
     }
 
-    /// Whether a finished pass asks for an early one because the server refused
-    /// sessions until it knows their account. An accepted upload starts the
-    /// count again, so every waiting session gets its turn.
+    /// Whether a finished pass asks for an early one only because refused
+    /// sessions may be sent again soon: until the server knows a new account,
+    /// it refuses its sessions. An accepted upload starts the count again, so
+    /// every waiting session gets its turn.
     pub fn retry_account_wait(&mut self, waiting: bool, uploaded_count: u64) -> bool {
-        self.account_wait_passes = if waiting && uploaded_count == 0 {
-            self.account_wait_passes.saturating_add(1)
-        } else {
-            0
-        };
+        if uploaded_count > 0 {
+            self.account_wait_passes = 0;
+        } else if waiting {
+            self.account_wait_passes = self.account_wait_passes.saturating_add(1);
+        }
         waiting && self.account_wait_passes <= ACCOUNT_WAIT_PASSES
     }
 

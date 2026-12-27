@@ -218,24 +218,30 @@ pub(super) fn request_on_destination_change(
         *slot = Some(digest);
         changed
     });
+    if changed {
+        with_source_cadence(source, |cadence| cadence.account_wait_passes = 0);
+    }
     if !changed || resident_pacing(power, None).is_none() || !bootstrap_pending() {
         return false;
     }
-    request_resident_scan_on_power(source, power == PlatformState::Allowed, power, None);
+    let first_import = power == PlatformState::Allowed;
+    request_resident_scan_on_power(source, first_import, power, None, Duration::ZERO);
     true
 }
 #[cfg(test)]
 pub(super) fn request_resident_scan(source: SnapshotSource, first_import: bool) {
     let power = MacPlatformSignals::default().power();
-    request_resident_scan_on_power(source, first_import, power, None);
+    request_resident_scan_on_power(source, first_import, power, None, Duration::ZERO);
 }
 pub(super) fn request_resident_scan_on_power(
     source: SnapshotSource,
     first_import: bool,
     power: PlatformState,
     import_gap: Option<Duration>,
+    not_before: Duration,
 ) {
-    if let Some(pacing) = resident_pacing(power, import_gap) {
+    if let Some(mut pacing) = resident_pacing(power, import_gap) {
+        pacing.min_gap = pacing.min_gap.max(not_before);
         with_source_cadence(source, |cadence| {
             let now = crate::scan_clock::now();
             cadence.request_paced_scan(now, Duration::ZERO, pacing, first_import)

@@ -61,9 +61,10 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
         .unwrap()
         .push_back(AckScriptedPost::Identity("503 Service Unavailable"));
     home.finish(preparation, index, scan).unwrap();
-    let account_wait_passes =
-        || with_source_cadence(SnapshotSource::ClaudeCode, |c| c.account_wait_passes).unwrap();
-    assert_eq!(account_wait_passes(), 1, "the refused pass asks again");
+    let wait = |now| reload(&progress_path).next_retry_wait(now);
+    let now = current_unix_seconds();
+    assert!(wait(now).is_some_and(|wait| wait <= std::time::Duration::from_secs(72)));
+    assert_eq!(wait(now + 120), Some(std::time::Duration::ZERO));
     let key = cache_session_key(IDENTITY_PIPELINE_ROOT);
     assert_eq!(
         reload(&progress_path).identity_503_pending,
@@ -112,6 +113,11 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
                 Some(successor),
                 "retirement keeps this pass's new deferrals"
             );
+            assert_eq!(
+                with_source_cadence(SnapshotSource::ClaudeCode, |c| c.account_wait_passes),
+                Some(1),
+                "with no walk left, the refused page asks again for itself"
+            );
             assert!(
                 !crate::backfill::load_backfill_state(&home.support)
                     .destination_completed("claude_code", &destination),
@@ -130,7 +136,6 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
                 .as_ref()
                 .unwrap()
                 .contains(&key));
-            assert_eq!(account_wait_passes(), 0, "an accepted upload starts again");
             acked = true;
         }
     }

@@ -7,15 +7,15 @@
 use super::tests;
 use super::{
     ack_retention, anyhow, apply_backfill_cutoff, claude_replay_suppressed, continuation,
-    current_rfc3339, log_retained_permanent_refusals, mark_backfill_complete_for_destination,
-    pass_outcomes, reconciliation_agent_status, record_collection_complete, refused_entity_state,
-    report_status_with_fresh_relay_token, safe_error, snapshot_entity_deferred, source_kind,
-    tier_settled, update_backfill_state, update_detected_uses_cache, with_source_cadence, BTreeMap,
-    BTreeSet, CollectorState, CollectorStatus, Instant, LocalDaemon, LocalDeviceBinding,
-    LocalHoldSettlement, OffsetDateTime, Path, PathBuf, PermanentRefusalCounts, PlatformGates,
-    Result, Rfc3339, ScanIndex, SnapshotSource, SnapshotUploadPolicy, SnapshotUploadProgress,
-    SourceScanResult, SyncCounts, TerminalManifestSource, MAX_CYCLE_INTERVAL,
-    SNAPSHOT_SYNC_INTERVAL,
+    current_rfc3339, current_unix_seconds, log_retained_permanent_refusals,
+    mark_backfill_complete_for_destination, pass_outcomes, reconciliation_agent_status,
+    record_collection_complete, refused_entity_state, report_status_with_fresh_relay_token,
+    safe_error, snapshot_entity_deferred, source_kind, tier_settled, update_backfill_state,
+    update_detected_uses_cache, with_source_cadence, BTreeMap, BTreeSet, CollectorState,
+    CollectorStatus, Instant, LocalDaemon, LocalDeviceBinding, LocalHoldSettlement, OffsetDateTime,
+    Path, PathBuf, PermanentRefusalCounts, PlatformGates, Result, Rfc3339, ScanIndex,
+    SnapshotSource, SnapshotUploadPolicy, SnapshotUploadProgress, SourceScanResult, SyncCounts,
+    TerminalManifestSource, MAX_CYCLE_INTERVAL, SNAPSHOT_SYNC_INTERVAL,
 };
 
 /// What a finish reads and never changes from the local evidence fold on: fixed
@@ -371,32 +371,34 @@ pub(super) fn settle_pass_and_markers(
             source,
             upload_destination_namespace,
         );
+    let existing = continuation::resident_scan_requested(scan_result, first_read_bootstrap);
+    let runnable = index.runnable_walk_or_followup(
+        scan_result,
+        &local_holds.held_fingerprints,
+        local_holds.progress_blocking,
+        fresh_offer,
+        &current_rfc3339(),
+    );
     // The server refuses a new account's sessions until it knows the account.
-    let waiting = first_read_bootstrap
-        && upload_progress
-            .identity_503_pending
-            .as_ref()
-            .is_some_and(|sessions| !sessions.is_empty());
-    let account_wait =
-        with_source_cadence(source, |c| c.retry_account_wait(waiting, accepted)) == Some(true);
+    // With no other work, the next pass comes when the first may be sent again.
+    let retry_wait = upload_progress
+        .next_retry_wait(current_unix_seconds())
+        .filter(|wait| {
+            first_read_bootstrap && !existing && !runnable && *wait < SNAPSHOT_SYNC_INTERVAL
+        });
+    let account_wait = with_source_cadence(source, |cadence| {
+        cadence.retry_account_wait(retry_wait.is_some(), accepted)
+    }) == Some(true);
     let power = continuation::MacPlatformSignals::default().power();
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
         power,
-        account_wait
-            || index.runnable_walk_or_followup(
-                scan_result,
-                &local_holds.held_fingerprints,
-                local_holds.progress_blocking,
-                fresh_offer,
-                &current_rfc3339(),
-            ),
+        runnable || account_wait,
     ) {
         // The final tier runs gentler: background QoS at the same bootstrap pace.
         let first_import =
             first_import && !backfill_state.first_read_tier_final(upload_destination_namespace);
-        let existing = continuation::resident_scan_requested(scan_result, first_read_bootstrap);
         pass_outcomes(|counts| {
             counts.paced_request_existing = u64::from(existing);
             counts.paced_request_bootstrap_runnable = u64::from(!existing);
@@ -406,7 +408,13 @@ pub(super) fn settle_pass_and_markers(
         });
         let import_gap = first_read_bootstrap
             .then(|| backfill_state.first_import_battery_gap(upload_destination_namespace));
-        continuation::request_resident_scan_on_power(source, first_import, power, import_gap);
+        continuation::request_resident_scan_on_power(
+            source,
+            first_import,
+            power,
+            import_gap,
+            retry_wait.unwrap_or_default(),
+        );
     }
 
     // Refresh the per-source detected-uses cache the daemon health assembly
@@ -464,6 +472,7 @@ pub(super) fn settle_pass_and_markers(
                         first_import,
                         power,
                         Some(import_gap),
+                        std::time::Duration::ZERO,
                     );
                 }
             }
