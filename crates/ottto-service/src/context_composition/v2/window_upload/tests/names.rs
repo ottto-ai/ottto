@@ -497,6 +497,7 @@ fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
         assert_eq!(gate.since_nanos, begins, "{source:?}");
         assert_eq!(start_in(&gate, Some(Born(begins - 1))), 30);
         assert_eq!(start_in(&gate, Some(Born(begins))), 0);
+        assert_eq!(start_in(&gate, Some(FirstRead::Imported)), 30);
         // The same destination keeps its beginning.
         let gate = refresh_at(&dir, source, NOON + 48 * HOUR, at_noon("b"));
         assert_eq!(gate.since_nanos, begins);
@@ -521,6 +522,11 @@ fn a_new_destination_counts_from_the_highest_saved_clock() {
 fn a_new_record_counts_from_the_highest_saved_clock() {
     counts_from(HOUR, NOON + HOUR, |dir, source| {
         fs::remove_file(install_path(dir, source.label())).unwrap();
+    });
+    // A record that cannot be read is made anew.
+    counts_from(HOUR, NOON + HOUR, |dir, source| {
+        fs::write(install_path(dir, source.label()), "{").unwrap();
+        change_account(dir);
     });
 }
 

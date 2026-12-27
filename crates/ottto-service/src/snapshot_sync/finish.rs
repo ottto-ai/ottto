@@ -1091,7 +1091,7 @@ pub(super) fn finish_sync_source(
                 &index,
                 &index_path,
                 &scan_result,
-                false,
+                &[],
             );
         }
         return Ok(());

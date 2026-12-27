@@ -442,6 +442,8 @@ fn new_install() -> std::io::Result<InstallRecord> {
         ..Default::default()
     };
     saved.gate.ensure_era()?;
+    // Only a first epoch may import history, so a new record is past it.
+    saved.gate.epoch = 1;
     Ok(saved)
 }
 
@@ -904,12 +906,7 @@ impl Gate {
         let mut saved = match found {
             Some(saved) => saved,
             // The record was lost and its index was not. Counting starts again.
-            // Only a first epoch may import history, so skip it.
-            None if counting && pass.is_none() => {
-                let mut saved = new_install().ok()?;
-                saved.gate.epoch = 1;
-                saved
-            }
+            None if counting && pass.is_none() => new_install().ok()?,
             None => return pass.is_none().then(Self::default),
         };
         let gate = &mut saved.gate;
