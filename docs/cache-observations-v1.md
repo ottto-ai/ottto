@@ -31,12 +31,24 @@ unknown counters cannot supply an unexpected-loss baseline.
 
 The optional `cache_observations` patch uses upsert/retract operations.
 Gate materializes the cumulative current set, so corrections and retractions
-produce self-contained downstream evidence. A patch of at most 64 operations
-and 128 KiB goes whole on every upload of its session; a longer list sends, in
-one upload, the rows the server lacks. Cumulative state permits 512 rows and
+produce self-contained downstream evidence. Codex sends patches of at most 64
+operations and 128 KiB whole. Claude and longer Codex lists send the rows
+the server lacks. Cumulative state permits 512 rows and
 640 KiB. Overflow reports partial coverage and omitted counts while preserving
 accepted evidence; it does not silently evict rows or introduce another
 uploader.
+
+For Claude, a changed row can carry one more supporting condition,
+`claude_tools_changed`, `claude_system_changed` or `claude_messages_changed`.
+The detector and usage totals ignore these conditions. An unchanged accepted
+row keeps its exact conditions. An update that supplies the next request
+reuses the accepted reason. Otherwise, the upload step can read the original
+root transcript once for all outgoing rows, within 8 MiB total per scan page.
+It requires the same opened file and listing stamp. It skips files that
+exceed the remaining budget because a suffix can miss the first recognized
+reason. Missing evidence leaves the row alone. The optional conditions yield
+to patch, completed state and item byte limits. Only the existing accepted row stores the condition.
+The provider's token estimate stays out of these rows.
 
 A list never holds its body back. For a list too long to go whole that does not
 fit the item beside its body, the upload carries an empty partial patch: the
@@ -66,8 +78,8 @@ the server then changes a stored `complete` to `partial`; for Codex it can
 retain stale `coverage: "complete"` and its old omitted count until a later
 natural upload can send a fitting cache patch. The existing Claude reread
 diagnostic carrier does not count these cache-upload refusals. Existing finished
-sessions change only on their next natural upload; no new collection, history
-read, replay, or version bump is added.
+sessions change only on their next natural upload. A reason never schedules
+a scan or replay.
 
 The omitted count is null (unknown) when the physical read report is
 incomplete, duplicate request IDs

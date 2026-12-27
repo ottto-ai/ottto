@@ -1150,6 +1150,34 @@ pub(super) fn finish_sync_source(
         upload_policy,
         &mut scan_result.snapshots,
     );
+    if let Some(roots) = claude_scan_roots
+        .as_deref()
+        .filter(|_| cache_observations_enabled)
+    {
+        scan_result.prepare_claude_cache_rows(
+            &index,
+            roots,
+            &upload_progress.accepted_cache_states,
+            |item| {
+                if claude_authority_disposition
+                    .quarantined_fingerprints(std::slice::from_ref(item))
+                    .is_empty()
+                {
+                    prepare_snapshot_cache_for_upload(item, &upload_progress, true);
+                }
+                // The answer can become eligible between selection and upload.
+                let reserve = if upload_progress
+                    .head_conflict_challenges
+                    .contains_key(&cache_session_key(&item.source_session_id))
+                {
+                    identity_cache_wire_reserve(item, &upload_progress, cache_full_replacement)
+                } else {
+                    0
+                };
+                identity_item_cap.saturating_sub(reserve)
+            },
+        );
+    }
     finalize_scan_after_policy_with_body_witness(
         source,
         &mut scan_result,

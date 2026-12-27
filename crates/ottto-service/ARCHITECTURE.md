@@ -74,6 +74,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   from the saved offset, is the normal mode, so bytes read track bytes appended. A Full read has a
   named cause (new or replaced file, missing or invalid saved result, a real edit) and is counted
   by cause. Re-reading unchanged content that was already uploaded is treated as a bug.
+  Separately, after selection and ownership checks, the Claude upload can consult
+  the same root file for [cache conditions](../../docs/cache-observations-v1.md)
+  on outgoing rows. This bounded lookup never advances a checkpoint.
   Forced Claude twins with a current, verified, loss-free census may use the same validated Tail
   loader. They still provide no copy proof or body-binding authority. When the loader holds,
   they read natively on their holder's page. Exact/Empty growth can lose

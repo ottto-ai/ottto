@@ -295,19 +295,23 @@ pub(in crate::snapshots) fn open_and_identify_scan_candidate_with_rescue_at(
     Some((candidate, opened_file))
 }
 
-#[cfg(unix)]
 pub(in crate::snapshots) fn open_candidate_beneath_root(
     candidate: &CandidateFile,
 ) -> std::io::Result<File> {
-    let relative = candidate
-        .path
-        .strip_prefix(&candidate.scan_root)
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "snapshot candidate escaped configured root",
-            )
-        })?;
+    open_path_beneath_root(&candidate.scan_root, &candidate.path)
+}
+
+#[cfg(unix)]
+pub(in crate::snapshots) fn open_path_beneath_root(
+    root: &Path,
+    path: &Path,
+) -> std::io::Result<File> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "snapshot candidate escaped configured root",
+        )
+    })?;
     let components = relative.components().collect::<Vec<_>>();
     if components.is_empty()
         || components
@@ -324,7 +328,7 @@ pub(in crate::snapshots) fn open_candidate_beneath_root(
     root_options
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let mut directory = root_options.open(&candidate.scan_root)?;
+    let mut directory = root_options.open(root)?;
     for (position, component) in components.iter().enumerate() {
         let Component::Normal(name) = component else {
             unreachable!("components validated above")
@@ -355,18 +359,16 @@ pub(in crate::snapshots) fn open_candidate_beneath_root(
 }
 
 #[cfg(not(unix))]
-pub(in crate::snapshots) fn open_candidate_beneath_root(
-    candidate: &CandidateFile,
+pub(in crate::snapshots) fn open_path_beneath_root(
+    root: &Path,
+    path: &Path,
 ) -> std::io::Result<File> {
-    let relative = candidate
-        .path
-        .strip_prefix(&candidate.scan_root)
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "snapshot candidate escaped configured root",
-            )
-        })?;
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "snapshot candidate escaped configured root",
+        )
+    })?;
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
@@ -376,7 +378,7 @@ pub(in crate::snapshots) fn open_candidate_beneath_root(
             "snapshot candidate path is not root-relative",
         ));
     }
-    fs::OpenOptions::new().read(true).open(&candidate.path)
+    fs::OpenOptions::new().read(true).open(path)
 }
 
 /// Replay readers fail before a parser or decoder is opened.
