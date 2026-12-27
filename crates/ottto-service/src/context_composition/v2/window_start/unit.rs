@@ -29,6 +29,10 @@ struct Total {
     tokens: TypeCells,
 }
 
+/// The second of the day a session starts, how many descriptions its skill
+/// list cuts short, and the names that may go.
+pub(in super::super) type SkillsCut = (i64, usize, Vec<Box<str>>);
+
 type Parts = BTreeMap<(Model, Origin, Group, Kind, Option<Box<str>>), Total>;
 
 fn group_item(origin: Origin, group: Group) -> Option<&'static str> {
@@ -64,8 +68,9 @@ impl Saved {
         &self,
         mut sums: DaySums,
         names: NameRules,
-    ) -> (DaySums, Vec<PartRow>) {
+    ) -> (DaySums, Vec<PartRow>, Option<SkillsCut>) {
         let mut parts = Parts::new();
+        let mut skills_cut = None;
         if sums.counted_by_type() {
             let opening = Item::part("opening");
             for (ms, start) in &self.windows {
@@ -110,6 +115,9 @@ impl Saved {
                 }
                 sums.merge(&changes);
                 parts.extend(joined);
+                if start.day == Some(sums.day) {
+                    skills_cut = skills_cut.or_else(|| start.skills_cut(*ms, names));
+                }
             }
         }
         let rows = parts
@@ -129,15 +137,30 @@ impl Saved {
                     short,
                     input,
                     output,
-                    total.latest.map(|(ms, _)| ms.rem_euclid(86_400_000) / 1000),
+                    total.latest.map(|(ms, _)| second_of_day(ms)),
                 )
             })
             .collect();
-        (sums, rows)
+        (sums, rows, skills_cut)
     }
 }
 
+fn second_of_day(ms: i64) -> i64 {
+    ms.rem_euclid(86_400_000) / 1000
+}
+
 impl Start {
+    fn skills_cut(&self, ms: i64, names: NameRules) -> Option<SkillsCut> {
+        let mut cut = self.skills_cut.clone()?;
+        cut.hide_names(names);
+        let count = cut.0.len();
+        let names = cut.0.into_iter().filter_map(|(key, _)| match key {
+            Key::Start(_, _, name) => name,
+            Key::Item(_) => None,
+        });
+        Some((second_of_day(ms), count, names.collect()))
+    }
+
     fn divide(
         &self,
         ms: i64,

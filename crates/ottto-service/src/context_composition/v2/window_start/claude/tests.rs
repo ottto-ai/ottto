@@ -21,6 +21,7 @@ fn count(text: &str) -> u64 {
 struct File {
     bytes: Vec<u8>,
     starts: Starts,
+    skills_cut: Option<Parts>,
 }
 
 impl File {
@@ -75,7 +76,9 @@ impl File {
             String::from_utf8(line.to_vec()).ok()
         };
         let path = |raw: &str| raw.strip_prefix(root).map(Into::into);
-        self.starts.reply(&reply, read, path)
+        let (places, skills_cut) = self.starts.reply(&reply, read, path)?;
+        self.skills_cut = skills_cut;
+        Some(places)
     }
 }
 
@@ -982,7 +985,8 @@ fn repeated_instructions_check_the_current_file() {
 }
 
 /// [behaviour] A line without a time of its own names nothing, even after a
-/// line that may be named. Only a body goes by the line before it.
+/// line that may be named. Only a body goes by the line before it. A cut
+/// skill has a name only where its row in the request has one.
 #[test]
 fn a_line_without_a_time_names_nothing() {
     let _pass = start_token_meter::PassMeter::open();
@@ -991,7 +995,11 @@ fn a_line_without_a_time_names_nothing() {
     let listing = "- pack: Does it.\n";
     let lines = [
         shape("s", "", tools.clone()),
-        attachment(json!({"type":"skill_listing","names":["pack"]}), listing),
+        attachment(
+            json!({"type":"skill_listing","names":["pack"],"isInitial":true,
+                "content":format!("- pack: Does…\n{CUT_NOTE}")}),
+            listing,
+        ),
         body("b", "user", json!(listing)),
         request("r", "s", &["b"]),
     ];
@@ -1001,26 +1009,32 @@ fn a_line_without_a_time_names_nothing() {
         + count(listing)
         + MESSAGE_TOKENS
         + 2 * BLOCK_TOKENS;
-    let names = |undated: Option<usize>| {
+    let names = |changed: Option<usize>, labels: Option<bool>| {
         let mut file = File::default();
         file.starts.open(false);
         file.feed(&[user("Ask")]);
         for (index, line) in lines.iter().enumerate() {
-            file.feed_dated(
-                line,
-                line["type"] != "api-request-blob" && undated != Some(index),
-            );
+            let labels = match changed == Some(index) {
+                true => labels,
+                false => (line["type"] != "api-request-blob").then_some(true),
+            };
+            file.feed_as(&line.to_string(), labels);
         }
-        let Places(Parts(parts)) = file.reply("r", whole, true).unwrap();
-        parts
-            .iter()
-            .filter(|(key, _)| matches!(key, Key::Start(_, _, Some(_))))
-            .count()
+        let places = file.reply("r", whole, true).unwrap();
+        let named = |Parts(parts): &Parts| {
+            let name = |(key, _): &&(Key, u64)| matches!(key, Key::Start(_, _, Some(_)));
+            parts.iter().filter(name).count()
+        };
+        let cut = file.skills_cut.unwrap();
+        assert_eq!(cut.0.len(), 1);
+        (named(&places.0), named(&cut))
     };
-    assert_eq!(names(None), 2);
+    assert_eq!(names(None, None), (2, 1));
     for undated in [0, 1, 3] {
-        assert_eq!(names(Some(undated)), 0, "line {undated}");
+        assert_eq!(names(Some(undated), None), (0, 0), "line {undated}");
     }
+    // The body that shows the list is from before names were allowed.
+    assert_eq!(names(Some(2), Some(false)), (1, 0));
 }
 
 /// [behaviour] The client lists a row for most names, not for all. A row
@@ -1515,4 +1529,91 @@ fn a_look_at_the_front_of_a_line_agrees_with_the_whole_line() {
     file.starts.open(false);
     file.feed_text(cut, true);
     assert!(file.starts.waiting.unwrap().bodies.is_empty());
+}
+
+/// [format] A row is cut short when it ends in `…` and the list's last line
+/// says so. What a list does not prove is not known, never zero.
+#[test]
+fn a_first_list_tells_which_descriptions_it_cuts_short() {
+    let note = "\n\nShort: a description that ends in … is cut there.";
+    let rows = "- one: Reads a…\n- two: Short.\n- pack:three: Writes\nover two lines.\n- four: B…";
+    let names = json!(["one", "two", "pack:three", "four"]);
+    let list = |rows: &str, names: &Value| json!({"type":"skill_listing","isInitial":true,"names":names,"content":rows});
+    let read = |list: &Value, labels| {
+        let cut = skills_cut(list, labels)?;
+        let name = |(key, _): &(Key, u64)| match key {
+            Key::Start(YourSetup, Kind::Skill, name) => name.as_deref().map(String::from),
+            _ => panic!("not a skill"),
+        };
+        Some(cut.0.iter().map(name).collect::<Vec<_>>())
+    };
+    let some = |names: &[&str]| Some(names.iter().map(|n| Some(n.to_string())).collect());
+    let noted = format!("{rows}{note}");
+    let noted = noted.as_str();
+    for (text, names, expected) in [
+        (noted, &names, some(&["one", "four"])),
+        // A cut description can run over lines. Its first one has the name.
+        (
+            format!("- two: A\n…{note}").as_str(),
+            &names,
+            some(&["two"]),
+        ),
+        (
+            format!("- one: A…\n- odd: B\nc…{note}").as_str(),
+            &names,
+            None,
+        ),
+        ("- one: Reads … a file.\n- two: Short.", &names, some(&[])),
+        // One of the two signs alone, and a cut row without one sure name.
+        (rows, &names, None),
+        ("- one: A…\n\nShortened.", &names, None),
+        (format!("- two: Short.{note}").as_str(), &names, None),
+        (noted, &json!(["one", "two"]), None),
+        (
+            format!("- one: x: A…{note}").as_str(),
+            &json!(["one", "one: x"]),
+            None,
+        ),
+        (noted, &json!([]), None),
+        ("", &names, None),
+    ] {
+        assert_eq!(read(&list(text, names), true), expected, "{text} {names}");
+    }
+    // Without labels the number stays.
+    assert_eq!(read(&list(noted, &names), false), Some(vec![None, None]));
+
+    let mut file = File::default();
+    let feed = |file: &mut File, list: Value| {
+        file.feed(&[json!({"type":"attachment","attachment":list})]);
+        file.starts.waiting.as_ref().unwrap().skills_cut.is_some()
+    };
+    let mut update = list(noted, &names);
+    update["isInitial"] = json!(false);
+    file.starts.open(false);
+    assert!(!feed(&mut file, update));
+    assert!(feed(&mut file, list(noted, &names)));
+
+    // A start that waits is saved with it, loads without it, and loses the
+    // names when labels are withdrawn.
+    let mut kept = super::super::Saved::default();
+    *kept.claude() = file.starts.clone();
+    let saved = json!(kept).to_string();
+    let read = |text: &str| {
+        let read: super::super::Saved = serde_json::from_str(text).unwrap();
+        json!(read).to_string()
+    };
+    assert_eq!(read(&saved), saved);
+    let older = read(&saved.replace("\"skills_cut\"", "\"a_later_field\""));
+    file.starts.waiting.as_mut().unwrap().skills_cut = None;
+    let mut without = super::super::Saved::default();
+    *without.claude() = file.starts.clone();
+    assert_eq!(older, json!(without).to_string());
+    assert!(saved.contains("\"four\""));
+    kept.hide_names();
+    let hidden = json!(kept).to_string();
+    assert!(hidden.contains("\"skills_cut\"") && !hidden.contains("\"four\""));
+
+    // The list written again after a compaction is not the session's first.
+    file.starts.open(true);
+    assert!(!feed(&mut file, list(noted, &names)));
 }
