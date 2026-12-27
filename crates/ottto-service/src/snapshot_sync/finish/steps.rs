@@ -371,18 +371,27 @@ pub(super) fn settle_pass_and_markers(
             source,
             upload_destination_namespace,
         );
+    // The server refuses a new account's sessions until it knows the account.
+    let waiting = first_read_bootstrap
+        && upload_progress
+            .identity_503_pending
+            .as_ref()
+            .is_some_and(|sessions| !sessions.is_empty());
+    let account_wait =
+        with_source_cadence(source, |c| c.retry_account_wait(waiting, accepted)) == Some(true);
     let power = continuation::MacPlatformSignals::default().power();
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
         power,
-        index.runnable_walk_or_followup(
-            scan_result,
-            &local_holds.held_fingerprints,
-            local_holds.progress_blocking,
-            fresh_offer,
-            &current_rfc3339(),
-        ),
+        account_wait
+            || index.runnable_walk_or_followup(
+                scan_result,
+                &local_holds.held_fingerprints,
+                local_holds.progress_blocking,
+                fresh_offer,
+                &current_rfc3339(),
+            ),
     ) {
         // The final tier runs gentler: background QoS at the same bootstrap pace.
         let first_import =
@@ -395,7 +404,9 @@ pub(super) fn settle_pass_and_markers(
             counts.paced_power_allowed = u64::from(power == continuation::PlatformState::Allowed);
             counts.paced_power_battery = u64::from(power == continuation::PlatformState::Battery);
         });
-        continuation::request_resident_scan_on_power(source, first_import, power);
+        let import_gap = first_read_bootstrap
+            .then(|| backfill_state.first_import_battery_gap(upload_destination_namespace));
+        continuation::request_resident_scan_on_power(source, first_import, power, import_gap);
     }
 
     // Refresh the per-source detected-uses cache the daemon health assembly
@@ -445,8 +456,15 @@ pub(super) fn settle_pass_and_markers(
             // Every participant reads the next tier now; the final at background QoS.
             Ok(Some((wake, first_import))) => {
                 env.daemon.wake_composition_history();
+                let import_gap = crate::backfill::load_backfill_state(support_dir)
+                    .first_import_battery_gap(upload_destination_namespace);
                 for participant in wake {
-                    continuation::request_resident_scan_on_power(participant, first_import, power);
+                    continuation::request_resident_scan_on_power(
+                        participant,
+                        first_import,
+                        power,
+                        Some(import_gap),
+                    );
                 }
             }
             Ok(None) => {}

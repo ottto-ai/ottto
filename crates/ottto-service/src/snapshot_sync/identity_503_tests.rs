@@ -61,6 +61,9 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
         .unwrap()
         .push_back(AckScriptedPost::Identity("503 Service Unavailable"));
     home.finish(preparation, index, scan).unwrap();
+    let account_wait_passes =
+        || with_source_cadence(SnapshotSource::ClaudeCode, |c| c.account_wait_passes).unwrap();
+    assert_eq!(account_wait_passes(), 1, "the refused pass asks again");
     let key = cache_session_key(IDENTITY_PIPELINE_ROOT);
     assert_eq!(
         reload(&progress_path).identity_503_pending,
@@ -127,6 +130,7 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
                 .as_ref()
                 .unwrap()
                 .contains(&key));
+            assert_eq!(account_wait_passes(), 0, "an accepted upload starts again");
             acked = true;
         }
     }

@@ -1349,7 +1349,7 @@ fn resident_pacing_selects_power_gap_and_preserves_cursor_ac_gate() {
         assert_eq!(power_state(answer), state);
         let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
         cadence.record_scan_success(now, 1);
-        if let Some(pacing) = resident_pacing(state) {
+        if let Some(pacing) = resident_pacing(state, None) {
             assert!(cadence.request_paced_scan(now, Duration::from_secs(103), pacing, false));
         }
         assert_eq!(
@@ -1366,7 +1366,7 @@ fn resident_pacing_selects_power_gap_and_preserves_cursor_ac_gate() {
         }
     }
     // LPM on AC and on battery has the same shim answer: no pacing request.
-    assert!(resident_pacing(power_state(0)).is_none());
+    assert!(resident_pacing(power_state(0), Some(Duration::from_secs(30))).is_none());
     let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
     cadence.record_scan_success(now, 1);
     cadence.request_paced_scan(now, Duration::from_secs(103), PACED_AC, false);
@@ -1470,7 +1470,7 @@ fn file_limit_full_pages_request_pacing_only_with_queued_work_and_allowed_power(
         let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
         cadence.record_scan_success(now, 1);
         if resident_scan_requested(&scan, false)
-            && let Some(pacing) = resident_pacing(power)
+            && let Some(pacing) = resident_pacing(power, None)
         {
             assert!(cadence.request_paced_scan(now, Duration::ZERO, pacing, false));
         }
@@ -1570,7 +1570,8 @@ fn first_import_open_walk_pacing_decision_table() {
                 let requested = walk_request(&scan, index, power);
                 assert_eq!(
                     requested,
-                    (runnable && power == PlatformState::Allowed).then_some(true),
+                    (runnable && matches!(power, PlatformState::Allowed | PlatformState::Battery))
+                        .then_some(true),
                     "{source:?} {name} {power:?}"
                 );
                 let runnable = index.runnable_walk_or_followup(
@@ -1776,7 +1777,7 @@ fn first_import_open_walk_pacing_obeys_upload_shed_deadline_and_unplug() {
                 first_import,
                 "every first-import request carries the import flag"
             );
-            request_resident_scan_on_power(source, first_import, PlatformState::Allowed);
+            request_resident_scan_on_power(source, first_import, PlatformState::Allowed, None);
             with_source_cadence(source, |cadence| {
                 assert_eq!(
                     cadence.paced_scan_due(),
@@ -1788,8 +1789,8 @@ fn first_import_open_walk_pacing_obeys_upload_shed_deadline_and_unplug() {
                 );
                 assert_eq!(
                     walk_request(&scan, &index, PlatformState::Battery),
-                    None,
-                    "no renewal"
+                    Some(true),
+                    "an unplugged first import goes on"
                 );
                 cadence.set_server_min_interval(Some(Duration::from_secs(90)));
                 assert!(cadence.next_scan_after(now) >= Duration::from_secs(90));
@@ -2844,6 +2845,54 @@ fn first_import_page_total_binds_only_while_codex_alone_imports() {
     }
 }
 
+/// [behaviour] A first import on battery takes its own gap, never before the
+/// server's wait; low power and unknown power take none.
+#[test]
+fn first_import_battery_gap_replaces_only_the_ordinary_battery_gap() {
+    let now = Instant::now();
+    for (power, import_gap, server, due) in [
+        (PlatformState::Battery, None, None, Some(180)),
+        (PlatformState::Battery, Some(30), None, Some(30)),
+        (PlatformState::Battery, Some(90), None, Some(90)),
+        (PlatformState::Battery, Some(30), Some(120), Some(120)),
+        (PlatformState::Allowed, Some(90), None, Some(30)),
+        (PlatformState::Refused, Some(30), None, None),
+        (PlatformState::Unknown, Some(30), None, None),
+    ] {
+        let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
+        cadence.set_server_min_interval(server.map(Duration::from_secs));
+        cadence.record_scan_success(now, 0);
+        if let Some(pacing) = resident_pacing(power, import_gap.map(Duration::from_secs)) {
+            cadence.request_paced_scan(now, Duration::ZERO, pacing, true);
+        }
+        assert_eq!(
+            cadence.paced_scan_due(),
+            due.map(|due| now + Duration::from_secs(due)),
+            "{power:?} {import_gap:?} {server:?}"
+        );
+    }
+}
+
+/// [behaviour] Sessions that wait for their account ask for five early passes
+/// in a row without an accepted upload; an accepted one or a new account
+/// starts again.
+#[test]
+fn account_wait_asks_for_a_bounded_run_of_early_passes() {
+    let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
+    let run = |cadence: &mut SourceCadence| {
+        (0..8)
+            .filter(|_| cadence.retry_account_wait(true, 0))
+            .count()
+    };
+    assert_eq!(run(&mut cadence), 5);
+    assert!(cadence.retry_account_wait(true, 3), "the rest still waits");
+    assert_eq!(run(&mut cadence), 5);
+    assert!(!cadence.retry_account_wait(false, 3), "nothing waits");
+    assert_eq!(run(&mut cadence), 5);
+    cadence.record_account_switch(Instant::now());
+    assert_eq!(run(&mut cadence), 5);
+}
+
 #[test]
 fn first_import_recensus_and_no_progress_pages_take_import_qos_on_ac_only() {
     // A routine re-census page and a page that read nothing new during the
@@ -2863,8 +2912,8 @@ fn first_import_recensus_and_no_progress_pages_take_import_qos_on_ac_only() {
         );
         assert_eq!(
             resident_scan_request_after_settlement(&scan, true, PlatformState::Battery, true),
-            None,
-            "battery keeps its own pacing, routine={routine}"
+            Some(true),
+            "battery asks too, routine={routine}"
         );
         assert_eq!(
             paced_pass_qos(PlatformState::Battery, true),

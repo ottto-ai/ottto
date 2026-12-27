@@ -94,7 +94,14 @@ pub struct SourceCadence {
     continuation: Option<ContinuationRequest>,
     ordinary_pacing: Option<ContinuationPacing>,
     power_stretch: u32,
+    /// Passes in a row that ended with sessions waiting for their account and
+    /// nothing accepted (RAM-only).
+    pub(crate) account_wait_passes: u8,
 }
+
+/// Early passes in a row for sessions that wait for their account, while
+/// nothing is accepted. Then they wait for the ordinary cadence.
+const ACCOUNT_WAIT_PASSES: u8 = 5;
 
 impl SourceCadence {
     pub fn new(config: CadenceConfig) -> Self {
@@ -110,6 +117,7 @@ impl SourceCadence {
             continuation: None,
             ordinary_pacing: None,
             power_stretch: 1,
+            account_wait_passes: 0,
         }
     }
 
@@ -148,6 +156,7 @@ impl SourceCadence {
     pub fn record_account_switch(&mut self, now: Instant) {
         self.record_file_event(now);
         self.last_scan_at = None;
+        self.account_wait_passes = 0;
     }
 
     pub fn set_power_stretch(&mut self, multiplier: u32) {
@@ -269,6 +278,18 @@ impl SourceCadence {
             request.first_import = first_import;
         }
         requested
+    }
+
+    /// Whether a finished pass asks for an early one because the server refused
+    /// sessions until it knows their account. An accepted upload starts the
+    /// count again, so every waiting session gets its turn.
+    pub fn retry_account_wait(&mut self, waiting: bool, uploaded_count: u64) -> bool {
+        self.account_wait_passes = if waiting && uploaded_count == 0 {
+            self.account_wait_passes.saturating_add(1)
+        } else {
+            0
+        };
+        waiting && self.account_wait_passes <= ACCOUNT_WAIT_PASSES
     }
 
     pub fn paced_scan_due(&self) -> Option<Instant> {

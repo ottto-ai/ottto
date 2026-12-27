@@ -435,6 +435,16 @@ impl BackfillState {
             .is_some_and(|tier| tier.days >= crate::snapshots::FIRST_READ_WINDOW_DAYS)
     }
 
+    /// The gap between import passes on battery: as on mains until the last
+    /// 7 days are read, then longer. No tier is the final one.
+    pub(crate) fn first_import_battery_gap(&self, destination: &str) -> std::time::Duration {
+        let recent = self
+            .first_read_tiers
+            .get(destination)
+            .is_some_and(|tier| tier.days <= 7);
+        std::time::Duration::from_secs(if recent { 30 } else { 90 })
+    }
+
     /// The tier gating this source's first reads: days, bound (UTC seconds).
     pub(crate) fn first_read_tier(
         &self,
@@ -1108,6 +1118,12 @@ mod tests {
         let state = load_backfill_state(&dir);
         assert_eq!(state.first_read_tiers["d"].days, 1);
         assert!(!state.first_read_tier_final("d"));
+        let mut paced = state.clone();
+        for (days, gap) in [(1, 30), (7, 30), (14, 90), (30, 90)] {
+            paced.first_read_tiers.get_mut("d").unwrap().days = days;
+            assert_eq!(paced.first_import_battery_gap("d").as_secs(), gap);
+        }
+        assert_eq!(state.first_import_battery_gap("other").as_secs(), 90);
         let anchor_seconds = parse_rfc3339(anchor).unwrap().unix_timestamp() as u64;
         assert_eq!(
             state.first_read_tier("d", codex),

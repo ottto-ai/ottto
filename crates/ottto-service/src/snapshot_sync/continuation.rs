@@ -86,10 +86,17 @@ pub(super) fn power_label(power: PlatformState) -> &'static str {
         PlatformState::Unknown => "power_unknown",
     }
 }
-fn resident_pacing(power: PlatformState) -> Option<ContinuationPacing> {
+/// `import_gap`: the battery gap while the source's first import is owed.
+fn resident_pacing(
+    power: PlatformState,
+    import_gap: Option<Duration>,
+) -> Option<ContinuationPacing> {
     match power {
         PlatformState::Allowed => Some(PACED_AC),
-        PlatformState::Battery => Some(PACED_BATTERY),
+        PlatformState::Battery => Some(ContinuationPacing {
+            min_gap: import_gap.unwrap_or(PACED_BATTERY.min_gap),
+            ..PACED_BATTERY
+        }),
         PlatformState::Refused | PlatformState::Unknown => None,
     }
 }
@@ -166,7 +173,7 @@ pub(super) fn resident_scan_requested(scan: &SourceScanResult, first_read_bootst
                     && !scan.routine_recensus
                     && !scan.census_complete)))
 }
-/// An AC request can wake once after unplugging; battery cannot renew this reason.
+/// `runnable` work asks only during the first import, on AC and on battery.
 /// Every request made during the source's first import carries the
 /// first-import flag, so its pages run at the import QoS on AC; battery and
 /// steady-state passes stay at background QoS (`paced_pass_qos`).
@@ -177,7 +184,8 @@ pub(super) fn resident_scan_request_after_settlement(
     runnable: bool,
 ) -> Option<bool> {
     let existing = resident_scan_requested(scan, bootstrap);
-    (existing || (bootstrap && power == PlatformState::Allowed && runnable)).then_some(bootstrap)
+    let powered = matches!(power, PlatformState::Allowed | PlatformState::Battery);
+    (existing || (bootstrap && powered && runnable)).then_some(bootstrap)
 }
 #[cfg(not(test))]
 fn with_last_destinations<T>(f: impl FnOnce(&mut PerSource<Option<[u8; 32]>>) -> T) -> T {
@@ -210,22 +218,24 @@ pub(super) fn request_on_destination_change(
         *slot = Some(digest);
         changed
     });
-    if !changed || resident_pacing(power).is_none() || !bootstrap_pending() {
+    if !changed || resident_pacing(power, None).is_none() || !bootstrap_pending() {
         return false;
     }
-    request_resident_scan_on_power(source, power == PlatformState::Allowed, power);
+    request_resident_scan_on_power(source, power == PlatformState::Allowed, power, None);
     true
 }
 #[cfg(test)]
 pub(super) fn request_resident_scan(source: SnapshotSource, first_import: bool) {
-    request_resident_scan_on_power(source, first_import, MacPlatformSignals::default().power());
+    let power = MacPlatformSignals::default().power();
+    request_resident_scan_on_power(source, first_import, power, None);
 }
 pub(super) fn request_resident_scan_on_power(
     source: SnapshotSource,
     first_import: bool,
     power: PlatformState,
+    import_gap: Option<Duration>,
 ) {
-    if let Some(pacing) = resident_pacing(power) {
+    if let Some(pacing) = resident_pacing(power, import_gap) {
         with_source_cadence(source, |cadence| {
             let now = crate::scan_clock::now();
             cadence.request_paced_scan(now, Duration::ZERO, pacing, first_import)

@@ -518,8 +518,9 @@ The pass reports each of the following outcome counts even when it is zero.
 - `progress_not_published` counts state-v2 progress pages that returned `NotPublished`.
 - `paced_request_existing` and `paced_request_bootstrap_runnable` are 1 when
   this finish asked for a paced scan: from a page reason (file limit, byte
-  budget, first-read progress or deferred charge), or from the first-import AC
-  arm for a runnable walk. `paced_first_import` is 1 when that request carries
+  budget, first-read progress or deferred charge), or, during the first import
+  on AC or battery, for a runnable walk or for sessions the server refuses
+  until it knows their account. `paced_first_import` is 1 when that request carries
   the first-import flag, and `paced_power_allowed` or `paced_power_battery`
   records the power state it saw. All are 0 when no request was made.
 
