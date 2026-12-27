@@ -60,6 +60,8 @@ pub(super) struct Hint {
     // Only a live response can let the large results go out.
     #[serde(skip)]
     large_outputs: bool,
+    #[serde(skip)]
+    skill_list_cut: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -136,6 +138,7 @@ impl FetchedHint {
             file_reads: h.session_days_file_reads_ok,
             file_costs: h.session_days_file_costs_ok,
             large_outputs: h.session_days_large_outputs_ok,
+            skill_list_cut: h.session_days_skill_list_cut_ok,
         });
         Ok(fetched)
     }
@@ -1565,6 +1568,8 @@ pub(super) struct Receipt {
     #[serde(skip)]
     large_outputs: bool,
     #[serde(skip)]
+    skill_list_cut: bool,
+    #[serde(skip)]
     claude: bool,
     #[serde(skip)]
     charge_left_waiting: bool,
@@ -1851,9 +1856,9 @@ impl Receipt {
                 labels: !self.hides_names(),
                 paths: self.instruction_paths,
             };
-            let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
+            let (divided, parts, cut) = r.starts.divide_openings(std::mem::take(&mut s), names);
             s = divided;
-            parts
+            (parts, cut.filter(|_| self.skill_list_cut && !r.agent))
         });
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
@@ -1908,8 +1913,11 @@ impl Receipt {
                 json!(s.tools)
             };
         }
-        if let Some(parts) = start_parts.filter(|_| !rows.is_empty()) {
+        if let Some((parts, cut)) = start_parts.filter(|_| !rows.is_empty()) {
             piece["start_parts"] = columns::table(&parts)?;
+            if let Some(cut) = cut {
+                piece["skill_list_cut"] = json!(cut);
+            }
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = if self.by_column {
@@ -2271,6 +2279,7 @@ impl Projections {
                 file_reads: by_column && gate.current.file_reads,
                 file_costs: by_column && gate.current.file_costs,
                 large_outputs: by_column && gate.current.large_outputs,
+                skill_list_cut: by_column && gate.current.skill_list_cut,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 no_names_day: gate.current.names_first_day.is_none(),

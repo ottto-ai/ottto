@@ -2,7 +2,7 @@
 use super::super::{decode::Raw, window_upload::model_id_ok};
 use super::claude::{At, Reply, Starts};
 use super::codex::{usage_digest, Input, Pending};
-use super::{NameRules, Places};
+use super::{NameRules, Parts, Places};
 use crate::context_counter::{Day, DaySums, Model, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +21,10 @@ pub(super) struct Start {
     pub(super) places: Places,
     pub(super) day: Option<Day>,
     pub(super) model: Model,
+    /// The skills whose description the session's first list cuts short.
+    /// `None` when that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skills_cut: Option<Parts>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ impl Saved {
                     size_of::<(i64, Start)>()
                         + s.places.0.heap_bytes()
                         + s.model.as_deref().map_or(0, str::len)
+                        + s.skills_cut.as_ref().map_or(0, Parts::heap_bytes)
                 })
                 .sum::<usize>()
     }
@@ -77,8 +82,14 @@ impl Saved {
         if let Some(p) = &mut self.pending {
             p.1.parts.hide_names(NameRules::default());
         }
+        if let Some(claude) = &mut self.claude {
+            claude.hide_names();
+        }
         for start in self.windows.values_mut() {
             start.places.hide_names(NameRules::default());
+            if let Some(cut) = &mut start.skills_cut {
+                cut.hide_names(NameRules::default());
+            }
         }
     }
 
@@ -134,15 +145,23 @@ impl Saved {
             return;
         };
         let (origin, pending) = *pending;
-        self.divided(window, origin, pending.finish(input));
+        let places = pending.finish(input).map(|places| (places, None));
+        self.divided(window, origin, places);
     }
 
-    fn divided(&mut self, window: &Window, origin: Origin, places: Option<Places>) {
+    fn divided(
+        &mut self,
+        window: &Window,
+        origin: Origin,
+        places: Option<(Places, Option<Parts>)>,
+    ) {
         // Two windows of one time cannot be told apart later: neither divides.
         if self.windows.remove(&window.start_ms()).is_some() {
             return;
         }
-        let Some(places) = places else { return };
+        let Some((places, skills_cut)) = places else {
+            return;
+        };
         let model = window.model().filter(|id| model_id_ok(id)).map(Into::into);
         self.windows.insert(
             window.start_ms(),
@@ -151,6 +170,7 @@ impl Saved {
                 places,
                 day: None,
                 model,
+                skills_cut,
             },
         );
     }

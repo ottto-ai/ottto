@@ -1575,7 +1575,7 @@ fn negotiated_answer_without_cache_state_marks_a_full_replacement() {
 }
 
 /// [behaviour] Only an owed answer with a complete list and no local cache
-/// state that fits the patch bound is marked; every other body keeps today's unmarked wire.
+/// state that is small enough to go whole is marked; every other body keeps the unmarked wire.
 #[test]
 fn full_replacement_marks_only_the_owed_empty_state_answer() {
     let item = item();
@@ -1610,8 +1610,8 @@ fn full_replacement_marks_only_the_owed_empty_state_answer() {
     attach_head_conflict_answers(&mut again, &healthy, 1_001, |_| true);
     assert!(again[0].cache_conflict_answer.is_none() && !marked(&again[0]));
 
-    // Byte-limit edge: a patch one byte under the bound cannot carry the
-    // marker, so the answer stays unmarked rather than 422 the batch.
+    // Byte edge: a patch one byte under the whole-list size cannot carry the
+    // marker, so the answer stays unmarked.
     let mut edge = item.clone();
     let patch = edge.cache_observations.as_mut().unwrap();
     let size = |patch: &crate::snapshots::cache_observations::CacheObservations| {

@@ -69,7 +69,7 @@ fn project(record: &Record, sums: &DaySums, labels: bool) -> (DaySums, Vec<Value
         paths: true,
     };
     let (projected, _) = Receipt::default().project(sums);
-    let (items, parts) = record.starts.divide_openings(projected, names);
+    let (items, parts, _) = record.starts.divide_openings(projected, names);
     (items, parts.into_iter().map(|r| json!(r)).collect())
 }
 
@@ -750,4 +750,126 @@ fn unknown_starts_leave_the_counts() {
     assert_eq!(read["window"], known["window"]);
     let same: Record = serde_json::from_str(&known.to_string()).unwrap();
     assert_eq!(json!(same), known);
+}
+
+/// A session whose first list cuts two of three descriptions short, and whose
+/// list after the compaction cuts none.
+fn cut_list_sequence() -> Vec<String> {
+    let list = |second: u32, content: &str| {
+        json!({"type":"attachment","timestamp":format!("1970-01-11T23:59:{second:02}Z"),
+            "attachment":{"type":"skill_listing","isInitial":true,"skillCount":3,
+                "names":["pack:one","two","three"],"content":content}})
+        .to_string()
+    };
+    let cut = "- pack:one: Reads a…\n- two: Short.\n- three: Wri…\n\n\
+        Short: a description that ends in … is cut there.";
+    let mut lines = claude_sequence();
+    lines.insert(
+        7,
+        list(6, "- pack:one: Reads.\n- two: Short.\n- three: Writes."),
+    );
+    lines.insert(1, list(1, cut));
+    lines
+}
+
+fn first_piece(record: &Record, change: impl Fn(&mut Receipt)) -> Value {
+    let mut receipt = Receipt {
+        by_column: true,
+        skill_list_cut: true,
+        ..Default::default()
+    };
+    change(&mut receipt);
+    let sums = &record.units[&10].1;
+    let (_, mut pieces) = receipt.pieces(record, sums, "key", &info()).unwrap();
+    json!(pieces.next().unwrap())
+}
+
+/// [behaviour] What the first list cuts short goes out with the day the session
+/// starts on, read in one pass or saved after any line, and only as asked.
+#[test]
+fn the_cut_skill_list_goes_out_with_the_start() {
+    let lines = cut_list_sequence();
+    let cut = |piece: &Value| piece.get("skill_list_cut").cloned();
+    for split in 0..lines.len() {
+        let mut record = page_record(Source::Claude, &lines, split, |_, _, _| {});
+        let whole = first_piece(&record, |_| {});
+        let (_, parts) = project(&record, &record.units[&10].1, true);
+        let start = parts.iter().find(|p| p[1] == "session_start").unwrap();
+        let second = start.as_array().unwrap().last().unwrap().clone();
+        assert!(second.is_i64());
+        let expected = json!([second, 2, ["pack:one", "three"]]);
+        assert_eq!(cut(&whole), Some(expected), "saved after {split}");
+
+        // The rest of the piece is the same without it.
+        let mut without = whole.clone();
+        without.as_object_mut().unwrap().remove("skill_list_cut");
+        assert_eq!(first_piece(&record, |r| r.skill_list_cut = false), without);
+
+        let nameless = Some(json!([second, 2, []]));
+        assert_eq!(cut(&first_piece(&record, |r| r.withheld = true)), nameless);
+        record.starts.hide_names();
+        assert!(!json!(record.starts).to_string().contains("pack:one"));
+        assert_eq!(cut(&first_piece(&record, |_| {})), nameless);
+        record.agent = true;
+        assert_eq!(cut(&first_piece(&record, |_| {})), None);
+    }
+    // Its names need what the names of the start's parts need.
+    let mut early = lines.clone();
+    early[4] = early[4].replace("1970-01-11T23:59:03Z", "1969-12-31T23:59:03Z");
+    assert_ne!(early, lines);
+    let record = page_record(Source::Claude, &early, 0, |_, _, _| {});
+    let sent = cut(&first_piece(&record, |_| {})).unwrap();
+    assert_eq!((&sent[1], &sent[2]), (&json!(2), &json!([])));
+    // A start whose charges don't add up stays whole, beside a divided one.
+    let mut whole = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    whole.units.get_mut(&10).unwrap().1.starts[0].2[1] -= 1;
+    let piece = first_piece(&whole, |_| {});
+    assert!(piece["start_parts"][0].as_u64().unwrap() > 0);
+    assert_eq!(cut(&piece), None);
+    // No list, or no divided start: not known, so nothing is said.
+    let record = page_record(Source::Claude, &claude_sequence(), 0, |_, _, _| {});
+    assert_eq!(cut(&first_piece(&record, |_| {})), None);
+    let mut undivided = lines.clone();
+    undivided.retain(|line| !line.contains("\"api-request-shape\""));
+    let record = page_record(Source::Claude, &undivided, 0, |_, _, _| {});
+    assert_eq!(cut(&first_piece(&record, |_| {})), None);
+}
+
+/// [behaviour] Only a server that says it takes the field gets it.
+#[test]
+fn the_cut_skill_list_waits_for_the_server() {
+    let read = page_record(Source::Claude, &cut_list_sequence(), 0, |_, _, _| {});
+    for live in [false, true] {
+        let mut e = Example::new(|record| {
+            record.units = read.units.clone();
+            record.starts = read.starts.clone();
+        });
+        e.relay.live = Some(Hint {
+            token_types: true,
+            skill_list_cut: live,
+            ..hint("a", 12)
+        });
+        e.run(false);
+        let unit = &e.relay.bodies[0]["units"][0];
+        assert!(unit["start_parts"][0].as_u64().unwrap() > 0);
+        assert_eq!(unit.get("skill_list_cut").is_some(), live);
+    }
+}
+
+/// [compatibility] A record saved without the list's field loads and says
+/// nothing of it. A field the reader does not know changes nothing else, so a
+/// build without this one keeps the starts.
+#[test]
+fn a_saved_start_loads_with_and_without_the_cut_list() {
+    let record = page_record(Source::Claude, &cut_list_sequence(), 0, |_, _, _| {});
+    let read = |text: &str| json!(serde_json::from_str::<Record>(text).unwrap());
+    let saved = json!(record).to_string();
+    assert_eq!(saved.matches("\"skills_cut\"").count(), 1);
+    assert_eq!(read(&saved).to_string(), saved);
+    let older = read(&saved.replace("\"skills_cut\"", "\"a_later_field\""));
+    assert!(!older.to_string().contains("a_later_field"));
+    let older: Record = serde_json::from_value(older).unwrap();
+    let mut expected = first_piece(&record, |_| {});
+    expected.as_object_mut().unwrap().remove("skill_list_cut");
+    assert_eq!(first_piece(&older, |_| {}), expected);
 }

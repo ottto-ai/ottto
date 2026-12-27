@@ -111,9 +111,8 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
                 }
             }
         }
-        if !wire.validate() {
-            // Over the server's per-patch bound: send only what it lacks, so
-            // the rest of a long session follows on its next upload.
+        if !wire.goes_whole() {
+            // A long list sends only what the server lacks.
             let held = cache_rows_held(prior);
             wire.operations
                 .retain(|operation| !cache_row_held(&held, operation));
@@ -154,9 +153,11 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
         cache_observations::Operation::Upsert { observation } if observation.status != "retracted")
             && !cache_row_held(&held, operation)
     });
-    // The earliest rows the server lacks, at most one patch's worth; later
-    // rows follow on the next upload.
-    wire.operations.truncate(cache_observations::MAX_OPERATIONS);
+    // The earliest rows the server lacks: as many as its list has room for,
+    // and at least a short patch, so a changed row it holds still goes.
+    let room = cache_observations::MAX_ROWS.saturating_sub(held.len());
+    wire.operations
+        .truncate(room.max(cache_observations::MAX_OPERATIONS));
     loop {
         let Some(mut state) = cache_state_from_patch(prior, &wire) else {
             item.cache_observations = None;
