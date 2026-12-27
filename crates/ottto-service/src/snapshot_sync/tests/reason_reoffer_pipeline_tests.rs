@@ -966,6 +966,45 @@ fn conflicting_reoffer_keeps_refusal_cooldown_and_follow_up() {
     );
 }
 
+/// A conflict retained under a permanent refusal keeps every later pass
+/// unsettled, for as long as nothing offers the body again. It holds
+/// `all_sent_at` in the pass that offered it, not in those later ones.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests)]
+#[serial(client_report)]
+fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
+    if !supported("a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at") {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    // Each cycle starts with a fresh cadence, so a time is one it set itself.
+    let sent_now = || crate::snapshot_sync::all_sent_at(&[source]).is_some();
+    let t0 = current_unix_seconds();
+    let mut pipeline = ReofferPipeline::new("all-sent-refusal", Answer::Refuse(ORIGINAL_PAIR), t0);
+    // The first import reads its recency tiers in turn before it is done.
+    for pass in 0..8 {
+        assert!(pipeline.cycle(t0 + pass * 600).result.is_ok());
+    }
+    assert!(sent_now(), "a refusal for good is an answer");
+    let fingerprint = fingerprint_of(&pipeline.server.offered()[0]);
+
+    pipeline.server.answer(Answer::Conflict);
+    let t1 = t0 + DAY + 60;
+    let mut offered = pipeline.cycle(t1);
+    assert!(offered.result.is_ok(), "{:?}", offered.result);
+    assert!(!sent_now(), "refused for now in this pass");
+
+    // A refusal without a daily offer never leaves the conflict's debt.
+    let refusal = offered.progress.permanent_rejections.get_mut(&fingerprint);
+    refusal.unwrap().reoffer = None;
+    offered.progress.save(&offered.progress_path).unwrap();
+    let later = pipeline.cycle(t1 + 600).result;
+    assert!(later.is_err(), "the debt still fails the pass");
+    assert_eq!(pipeline.server.offered().len(), 2, "nothing was offered");
+    assert!(sent_now(), "and the time moves");
+}
+
 /// Once the session's head moved past the refused body, the old
 /// body is never re-offered and no re-admission raises the session's usage.
 #[test]

@@ -204,6 +204,7 @@ pub use self::lane::spawn_startup_source_reverify;
 use self::lane::ClaudeAccountSwitchProbe;
 #[cfg(test)]
 use self::lane::SnapshotCycleOwner;
+pub(crate) use self::retry::all_sent_at;
 use self::retry::cadence_phase_offset;
 #[cfg(test)]
 use self::retry::clear_cadence_state_for_test;
@@ -215,6 +216,7 @@ use self::retry::defer_source_uploads;
 pub(crate) use self::retry::full_jitter_backoff;
 #[cfg(test)]
 use self::retry::negotiated_wait;
+pub(crate) use self::retry::note_all_sent;
 use self::retry::note_shed_and_backoff;
 use self::retry::paced_scan_due;
 use self::retry::record_server_scan_directive;

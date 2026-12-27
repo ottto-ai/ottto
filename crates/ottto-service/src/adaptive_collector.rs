@@ -143,6 +143,9 @@ impl SourceCadence {
         }
         self.last_activity_at = Some(now);
         self.state = LocalCollectorState::Hot;
+        if let Some(pulse) = self.collection.as_mut() {
+            pulse.all_sent = false;
+        }
     }
 
     pub fn record_account_switch(&mut self, now: Instant) {

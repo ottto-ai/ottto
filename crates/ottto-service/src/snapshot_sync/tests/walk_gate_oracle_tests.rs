@@ -972,6 +972,58 @@ fn failing_source_still_stalls_after_its_walk() {
     idle_collection_health(SnapshotSource::Pi, "w20_pi", true);
 }
 
+/// `all_sent_at` moves with every round that leaves nothing to send, an idle
+/// one included. A failed or shed upload and a refusal for now leave it where
+/// it was; a refusal for good does not hold it.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn all_sent_at_moves_only_when_a_round_leaves_nothing_to_send() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let source = SnapshotSource::Pi;
+    let sent_at = || crate::snapshot_sync::all_sent_at(&[source]);
+    for (answer, moves) in [
+        (Answer::Accept, true),
+        (Answer::Refuse("synthetic"), true),
+        (Answer::Retry, false),
+        (Answer::Shed, false),
+        (Answer::Dropped, false),
+    ] {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let mut home = OracleHome::new(source, &server);
+        home.row = "all_sent_at";
+        install(&home);
+        let watched = roots(&home);
+        with_simulated_watch(&watched, || {
+            crate::snapshot_sync::reset_collection_health(source);
+            crate::snapshot_sync::start_collection_health(source);
+            assert_eq!(sent_at(), None, "unknown before the first round");
+            settle_idle(&mut home, &server, &recording);
+            let settled = sent_at().expect("a settled source has sent everything");
+            assert_idle(&pass(&mut home, &server, &recording, STEP));
+            let idle = sent_at().unwrap();
+            assert_ne!(idle, settled, "a round with nothing to send counts");
+
+            *server.fallback.lock().unwrap() = answer;
+            change(&home);
+            hint(&home);
+            let offered = pass(&mut home, &server, &recording, STEP);
+            assert!(!offered.batches.is_empty(), "{answer:?}: was offered");
+            assert_eq!(sent_at().unwrap() != idle, moves, "{answer:?}");
+
+            let before = sent_at();
+            let _failure = SaveFailure::at("after_hint_take");
+            hint(&home);
+            assert!(prepare_once(&mut home).is_err());
+            assert_eq!(sent_at(), before, "{answer:?}: a failed round");
+        });
+        crate::snapshot_sync::reset_collection_health(source);
+    }
+}
+
 /// Hint loss: a pass that took a hint and then failed leaves no record, so
 /// the next pass walks and serves the hinted input.
 fn hint_then_failure(source: SnapshotSource, row: &'static str, stage: &'static str) {
