@@ -18,9 +18,10 @@ use std::sync::Arc;
 /// The carry rule, within one transcript in native order: a gap (a request with no
 /// telemetry row) takes the account the latest earlier request's own
 /// telemetry named, marked `carried_forward`; gaps before the first such
-/// request take it, marked `carried_backward`. Only own telemetry seeds, never
-/// a fill (marker, start, bound, retained, root) or a copied request. A row
-/// naming no valid account blocks the carry on both sides.
+/// request take it, marked `carried_backward`, unless the Desktop record names
+/// another login. Only own telemetry seeds, never a fill (marker, start, bound,
+/// retained, root) or a copied request. A row naming no valid account blocks
+/// the carry on both sides.
 struct Carry<'o> {
     /// The normal read holds every request of this transcript.
     complete: bool,
@@ -35,6 +36,10 @@ struct Carry<'o> {
     /// 8 bytes per request, at most 512 KiB (native 65,536 cap).
     pending: Vec<&'o mut crate::snapshots::ClaudeTranscriptUsageOccurrence>,
     closed: usize,
+    /// The session does not begin with a plain gap, or has contradictory or
+    /// login-only telemetry or a repeated request id: its first requests are
+    /// no case for the Desktop record.
+    no_start: bool,
     counts: CarryCounts,
 }
 
@@ -48,6 +53,7 @@ impl Carry<'_> {
             first: None,
             pending: Vec::new(),
             closed: 0,
+            no_start: false,
             counts: CarryCounts::default(),
         }
     }
@@ -63,6 +69,15 @@ impl Carry<'_> {
             account_source: Some(source),
             ..own.clone()
         };
+        Self::shared(keys, key, over_cap)
+    }
+
+    /// `key`, sharing the item's key cap.
+    fn shared(
+        keys: &mut Vec<Arc<AuthorityKey>>,
+        key: AuthorityKey,
+        over_cap: &mut bool,
+    ) -> AccountPartition {
         if let Some(known) = keys.iter().find(|known| ***known == key) {
             return Some(Arc::clone(known));
         }
@@ -138,24 +153,30 @@ impl Carry<'_> {
         }
     }
 
-    /// Backward fill once the walk is done: the first seed's marked twin, or
-    /// Unknown (noted) when there is none or a block cut the gap off.
+    /// Gaps still wait for backward fill, not cut off by a block.
+    fn waiting(&self) -> bool {
+        self.pending.len() > self.closed
+    }
+
+    /// Backward fill once the walk is done: the Desktop record's `start`, else
+    /// the first seed's marked twin, or Unknown (noted) when there is none or
+    /// a block cut the gap off.
     fn finish(
         mut self,
         keys: &mut Vec<Arc<AuthorityKey>>,
+        start: Option<AuthorityKey>,
         mut place: impl FnMut(&mut crate::snapshots::ClaudeTranscriptUsageOccurrence, AccountPartition),
     ) -> CarryCounts {
         let backward = self
             .first
             .take()
-            .filter(|_| self.pending.len() > self.closed)
+            .filter(|_| self.waiting())
             .and_then(|first| {
-                Self::marked(
-                    keys,
-                    &first,
-                    AccountSource::CarriedBackward,
-                    &mut self.counts.keys_over_cap,
-                )
+                let over_cap = &mut self.counts.keys_over_cap;
+                match start {
+                    Some(start) => Self::shared(keys, start, over_cap),
+                    None => Self::marked(keys, &first, AccountSource::CarriedBackward, over_cap),
+                }
             });
         for (index, occurrence) in self.pending.into_iter().enumerate() {
             let requests = occurrence.usage.request_count;
@@ -527,6 +548,8 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
             })
             .map(|(_, occurrence)| occurrence.sequence);
         let mut keys: Vec<Arc<AuthorityKey>> = Vec::new();
+        // The account that filled requests before the first own telemetry.
+        let mut filled: AccountPartition = None;
         // Recompute local clocks at their final accounts. Id-less records do
         // not prove an exact request identity and cannot decide current login.
         for grain in fold.entity.grains.values_mut() {
@@ -612,6 +635,7 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
             accounts.conflict |= contradicted;
             let preserve_org = contradicted && own_marker.is_some();
             let refused = contradicted && own.is_none() && own_marker.is_none();
+            let login_only = own.as_ref().is_some_and(|own| own.org.is_none());
             let mut backward = false;
             // Present but invalid/no-account telemetry blocks both directions,
             // including the contradictory/refused arm. Reuse valid_login's
@@ -662,9 +686,16 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                         .or_else(|| accounts.fallback.clone())
                         .or_else(|| accounts.bound.clone()),
                 };
+                if gap && !carry.seen_own && filled.is_none() {
+                    filled = account.clone();
+                }
                 backward = !blocked && carry.placed(gap, &account, occurrence.usage.request_count);
                 account
             };
+            carry.no_start |= contradicted
+                || login_only
+                || fold.is_ambiguous(request)
+                || (!carry.seen_own && !copy && (!gap || unreadable_owner));
             // Own evidence for the lent account itself ends the loan.
             if let std::collections::btree_map::Entry::Occupied(mut lent) =
                 accounts.copied_marker_lent.entry(sequence)
@@ -687,7 +718,28 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                 carry.pending.push(occurrence);
             }
         }
-        accounts.carried = carry.finish(&mut keys, |occurrence, account| {
+        // The Desktop record decides the first requests: those still waiting
+        // take its login, and a later login does not make it contradictory
+        // when they already had it.
+        // It has the standing of a saved start, so it is not marked.
+        let start = carry
+            .first
+            .as_ref()
+            .zip(evidence.desktop_starts.get(&item.source_session_id))
+            .filter(|(first, login)| !carry.no_start && first.login != **login)
+            .and_then(|(_, login)| login.clone())
+            .filter(|login| {
+                let filled = filled.as_ref().and_then(|key| key.login.as_ref());
+                carry.waiting() || filled == Some(login)
+            })
+            .map(|login| AuthorityKey {
+                login: Some(login),
+                org: None,
+                basis: TELEMETRY_LOGIN,
+                account_source: None,
+            });
+        let starts_at_record = start.is_some();
+        accounts.carried = carry.finish(&mut keys, start, |occurrence, account| {
             place_request_identity(
                 &mut fold,
                 occurrence,
@@ -701,6 +753,14 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
         accounts.reconciled = true;
         fold.accounts = Some(accounts);
         item.claude_money = Some(fold);
+        if let Some(record) = item
+            .session_account_evidence
+            .as_mut()
+            .filter(|record| starts_at_record && record.identity_disposition == Some("conflict"))
+        {
+            record.identity_disposition = Some("complete");
+            item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+        }
     }
 }
 
