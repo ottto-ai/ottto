@@ -1,7 +1,7 @@
 //! A file of another repository than the session's: its name, the paths the
 //! disk is asked about for it, and the lists it is in.
 use super::*;
-use crate::composition_kinds::{repository, ASKED};
+use crate::composition_kinds::ASKED;
 use crate::context_counter::files::{Name, Place};
 
 /// `folders`, with a second repository `other`, its linked worktree `side`
@@ -35,7 +35,7 @@ fn repositories() -> PathBuf {
 }
 
 fn id(checkout: &Path) -> String {
-    repository(checkout, None).unwrap().hash
+    repository_hash(checkout).unwrap()
 }
 
 /// A file's name in a new scan, and the paths the disk was asked about.

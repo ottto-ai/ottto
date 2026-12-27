@@ -750,7 +750,9 @@ pub(crate) struct GitRootCache {
     skipped: u64,
     /// Paths checked in this scan.
     checked: u64,
-    repository: fn(&Path, Option<&Path>) -> Option<Repository>,
+    repository: fn(&Path, Option<&Path>, u32) -> Option<Repository>,
+    /// The account this process runs under.
+    user: u32,
     /// Files already checked, by the path as logged: the root of
     /// the checkout and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
@@ -776,7 +778,8 @@ fn asked<P: AsRef<Path>>(path: P) -> P {
 pub(crate) struct Repository {
     pub(crate) hash: String,
     /// The folder name of the main checkout, as `resolve_repository_identity`
-    /// has it. `None` where the place alone says whose folder it is.
+    /// has it. `None` where the place alone says whose folder it is, or where
+    /// the checkout or its git folder belongs to another account.
     pub(crate) name: Option<String>,
 }
 
@@ -791,7 +794,8 @@ const MAX_GIT_POINTER_BYTES: u64 = 4096;
 /// `commondir` file, when present, names the shared one. `None` when the
 /// folder is not a git folder as git itself checks it: `HEAD` in the git
 /// folder, `objects` and `refs` in the shared one.
-pub(crate) fn repository(root: &Path, home: Option<&Path>) -> Option<Repository> {
+pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<Repository> {
+    use std::os::unix::fs::MetadataExt as _;
     /// A pointer file's text. Only a regular file is opened, so a FIFO or a
     /// device in its place never blocks the reader.
     fn read_small(path: &Path) -> Option<String> {
@@ -829,6 +833,12 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>) -> Option<Repository>
     if !asked(common_dir.join("objects")).is_dir() || !asked(common_dir.join("refs")).is_dir() {
         return None;
     }
+    let owned = |folder: &Path| {
+        asked(folder)
+            .metadata()
+            .is_ok_and(|entry| entry.uid() == user)
+    };
+    let own = owned(root) && owned(&common_dir);
     let common_dir = asked(&common_dir).canonicalize().unwrap_or(common_dir);
     let hash = crate::context_footprint::sha256_hex(&[common_dir.to_string_lossy().as_ref()]);
     let name = asked(root).canonicalize().ok().and_then(|root| {
@@ -837,14 +847,20 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>) -> Option<Repository>
             .flatten()
             .unwrap_or(&root);
         let hidden = |folder: &Path| names_an_owner(folder, home);
-        (!hidden(&root) && !hidden(main)).then(|| main.file_name()?.to_str().map(str::to_string))?
+        (own && !hidden(&root) && !hidden(main))
+            .then(|| main.file_name()?.to_str().map(str::to_string))?
     });
     Some(Repository { hash, name })
 }
 
 #[cfg(test)]
 pub(crate) fn repository_hash(root: &Path) -> Option<String> {
-    repository(root, None).map(|found| found.hash)
+    repository(root, None, user()).map(|found| found.hash)
+}
+
+pub(crate) fn user() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Whether a checkout at this real path gives no name: the home folder of any
@@ -890,6 +906,7 @@ impl GitRootCache {
             skipped: 0,
             checked: 0,
             repository,
+            user: user(),
             plain_paths: Default::default(),
             present: Default::default(),
         }
@@ -913,7 +930,7 @@ impl GitRootCache {
             self.skipped += 1;
             return None;
         }
-        let found = (self.repository)(Path::new(root), self.home.as_deref());
+        let found = (self.repository)(Path::new(root), self.home.as_deref(), self.user);
         self.hashes
             .entry(root.to_string())
             .or_insert(found)

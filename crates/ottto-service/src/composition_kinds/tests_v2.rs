@@ -1864,13 +1864,17 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
         .chain(&clones)
         .zip(["main", "main", "clone", "clone", "apart"])
     {
-        let found = repository(root, None).unwrap();
+        let found = repository(root, None, user()).unwrap();
         let identity = crate::context_footprint::resolve_repository_identity(root, true);
         assert_eq!(Some(found.hash), identity.repository_hash, "{root:?}");
         assert_eq!(found.name, identity.repository_label, "{root:?}");
         assert_eq!(found.name.as_deref(), Some(name), "{root:?}");
     }
     assert_ne!(repository_hash(&clones[0]), repository_hash(&clones[1]));
+    // Folders of another account than the one asking.
+    let other = repository(&main, None, user() + 1).unwrap();
+    assert_eq!(Some(other.hash), repository_hash(&main));
+    assert_eq!(other.name, None);
     // Both checkouts are one repository.
     assert_eq!(repository_hash(&main), repository_hash(&worktree));
     // A `.git` that is not a git folder names no repository.
@@ -1974,7 +1978,7 @@ fn a_fifo_in_place_of_a_git_pointer_never_blocks() {
 fn a_full_cache_stops_looking_up_and_counts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn counted(_root: &Path, _home: Option<&Path>) -> Option<Repository> {
+    fn counted(_root: &Path, _home: Option<&Path>, _user: u32) -> Option<Repository> {
         CALLS.fetch_add(1, Ordering::Relaxed);
         None
     }
