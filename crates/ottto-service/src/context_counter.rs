@@ -1711,8 +1711,18 @@ impl Window {
         for row in &mut self.rows {
             row.k = key(&row.k);
         }
-        for entry in &mut self.calls {
-            entry.k = key(&entry.k);
+        for entry in take(&mut self.calls) {
+            let k = key(&entry.k);
+            let new = || Apart {
+                k: k.clone(),
+                held: [0; 3],
+                called: false,
+            };
+            let kept = slot(&mut self.calls, |kept| kept.k == k, new);
+            kept.called |= entry.called;
+            for (held, by) in kept.held.iter_mut().zip(entry.held) {
+                bump(held, by);
+            }
         }
         for (name, ..) in &mut self.tools {
             *name = mask(name);
@@ -1733,9 +1743,10 @@ impl Window {
             }
             let today = day_sums(&mut self.out, self.day);
             let cells = today.cells(self.start, &entry.k, &self.model);
-            let row = self.rows.iter_mut().find(|row| row.k == entry.k);
-            let row = row.is_some_and(|row| std::mem::replace(&mut row.n[CALLED], 1) > 0);
-            if !std::mem::replace(&mut entry.called, true) && !row && carried {
+            let called = |row: &Row| row.n[CALLED] > 0 && row.k == entry.k;
+            let called = entry.called || self.rows.iter().any(called);
+            entry.called = true;
+            if carried && !called {
                 cells[FIRST] = self.requests;
             }
             for (slot, by) in [(CALLS, calls), (FAILED, failed), (UNKNOWN, unknown)] {

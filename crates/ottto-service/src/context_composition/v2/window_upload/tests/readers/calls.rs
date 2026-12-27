@@ -131,6 +131,32 @@ fn a_late_finish_counts_once_without_tokens() {
     assert_eq!(sums.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]), [2, 1]);
 }
 
+/// [money] A call from before names were allowed hides its items' names and
+/// moves no token: an app's item stays on the connectors' row.
+#[test]
+fn items_of_a_call_without_names_keep_their_rows() {
+    let mut call: Value = serde_json::from_str(&cell(1, "c1")).unwrap();
+    call.as_object_mut().unwrap().remove("timestamp");
+    let app = with(connector("completed"), "appName", json!("GitHub"));
+    let day = |own_ids: bool| {
+        let items = [app.clone(), connector("completed")].into_iter().zip(1..);
+        let items = items.map(|(item, n)| if own_ids { ran(item, n) } else { item });
+        let mut lines = vec![call.to_string(), usage(2, 1, 100, 0, 0)];
+        lines.extend(items.map(|item| inner(3, item)));
+        lines.push(cell_output(4, "c1", &["abcdefgh"]));
+        lines.push(usage(5, 2, 102, 0, 0));
+        both_ways(&lines)
+    };
+    let (with_ids, without) = (day(true), day(false));
+    assert_eq!(calls(&with_ids).1, calls(&without).1);
+    let (key, _, cells) = row(&with_ids, "connector");
+    assert_eq!(
+        (key.1.as_deref(), cells[0], cells[1]),
+        (Some("other"), 1, 1)
+    );
+    assert!(!json!(with_ids).to_string().contains("GitHub"));
+}
+
 /// [behaviour] What a person ran, and input to a running command, is no call:
 /// late, and inside a result, where the cell's own call stays. The session
 /// reader's test `codex_finished_commands_count_once_at_every_restart` has

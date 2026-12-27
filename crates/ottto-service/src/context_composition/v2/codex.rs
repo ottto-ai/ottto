@@ -654,21 +654,22 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let cell = call.filter(|c| is_cell(&c.class)).map(|c| c.class.clone());
             let own = call.is_some() && view.id.str().as_deref() == last;
             let tagged = own || cell.is_some();
-            let labels = labels && call.is_none_or(|c| c.labels);
-            let mut counts = item_call(&view, own);
-            let w = out.counter(state, copied);
-            if counts == ItemCall::Counted && w.is_none() {
-                counts = ItemCall::Result;
-            }
+            // The item keeps its own line's permission: the result's rows need it.
+            let named = labels && call.is_none_or(|c| c.labels);
+            let counts = if counting {
+                item_call(&view, own)
+            } else {
+                ItemCall::Result
+            };
             let item = saved_item(&view, counting, labels, counts, tagged, &mut view_type);
             if counts == ItemCall::Counted
-                && let (Some(w), Some(item)) = (w, &item)
+                && let (Some(w), Some(item)) = (out.counter(state, copied), &item)
             {
                 let class = cell.unwrap_or_else(|| kinds::codex_call(&ctx, Some("exec"), ""));
                 let parsed = parsed_commands(item);
                 let image = matches!(item, SavedItem::Mcp { image: true, .. });
                 let part = inner_item(item, &parsed);
-                let key = item_key(item, &part, &class, labels, image.into());
+                let key = item_key(item, &part, &class, named, image.into());
                 w.call(key, item_status(&view));
             }
             let last = state.last_call.as_deref();

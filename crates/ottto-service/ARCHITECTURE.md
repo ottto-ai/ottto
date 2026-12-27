@@ -1559,7 +1559,8 @@ without an open call or a result. Such calls are kept apart from the window's
 rows, whose order decides where a rounded token lands. A command a person ran
 and input to a running command (`user_shell`, `unified_exec_interaction`) are no
 calls. The result adds one call for a direct call, and for a cell in which no
-item counted. What was cut or hidden and the images stay with the first share. A
+item counted. What was cut or hidden and the images stay with the first share. An
+image opened inside a cell has the result's call. A
 cell that returns before the command in its text ended is a call without a
 command name. The item ID also determines
 whether to read a surface tag. It must match that call unless the call

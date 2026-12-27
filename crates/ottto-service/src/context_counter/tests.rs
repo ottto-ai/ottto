@@ -599,6 +599,25 @@ fn a_call_counted_apart_moves_no_token() {
     assert_eq!(rows(with), rows(without));
 }
 
+/// [behaviour] Two calls whose names become one key have one first request.
+#[test]
+fn hidden_names_keep_one_first_request() {
+    let mut w = opened_window();
+    for name in ["a", "b"] {
+        w.call(Key::part(name), CallStatus::Ok);
+        if name == "a" {
+            w.reply_starts(None, None);
+        }
+    }
+    w.mask_tools(|_| Key::part("other"), |name| name.into());
+    w.reply_starts(None, None);
+    let mut day = w.drain().remove(0);
+    let cells = *day.cells(1, &Key::part("other"), &None);
+    assert_eq!((cells[CALLS], cells[FIRST]), (1, 0));
+    let cells = *day.cells(1, &Key::part("a"), &None);
+    assert_eq!((cells[CALLS], cells[FIRST]), (1, 2));
+}
+
 #[test]
 fn separate_call_key_keeps_growth_exact_across_save_and_drain() {
     let run = |call: Option<Key>| {
