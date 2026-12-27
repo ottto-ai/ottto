@@ -1409,47 +1409,55 @@ grep -q "examples docs must include update check JSON command" \
 
 broken_privacy_docs="$tmp_dir/broken-privacy-docs"
 cp -R "$output_dir" "$broken_privacy_docs"
-python3 - "$broken_privacy_docs/docs/privacy.md" <<'PY'
+python3 - "$broken_privacy_docs" <<'PY'
 import sys
 from pathlib import Path
 
-path = Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
+root = Path(sys.argv[1])
 replacements = {
-    "local state and secret material on the Mac unless a user-approved setup or\n"
-    "diagnostics flow sends a redacted payload": "local state may be uploaded when useful for support",
-    "`ottto-service` owns:": "Agents may own:",
-    "local control token storage": "local control token inspection",
-    "diagnostics redaction": "diagnostics collection",
-    "Agents, the CLI, the macOS app, and the web app are clients": "Agents, the CLI, the macOS app, and the web app may each own setup",
-    "should not\nduplicate local setup or repair logic": "may duplicate local setup and repair logic",
-    "must not upload raw prompts, raw responses, tool output,\n"
-    "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
-    "absolute local paths": "may upload raw local content when support needs details",
-    "email is permitted only in the named status display\nfields": "email may be sent on any upload",
-    "Tokens and credentials stay local": "Credentials may be sent",
-    "derived and redacted fields": "raw fields",
-    "hashed workspace identity": "workspace path",
-    "display-safe account or plan evidence": "raw account evidence",
-    "Live telemetry is source-level opt-in": "Live telemetry is enabled by default",
-    "Opt-out must remove fenced\nlocal config or Keychain state before backend setup-key revocation completes": "Opt-out can revoke backend setup keys before local cleanup",
-    "`ottto fix --json` returns repair authority metadata": "`ottto fix --json` returns repair text",
-    "Terminal repair is allowed\nonly for setup-safe actions tied to an active setup-run binding": "Terminal repair may run whenever setup is stuck",
-    "Credential,\nauth-adjacent, stale-account, or disconnected cases require browser approval": "Credential and auth-adjacent cases may use terminal repair",
-    "`ottto verify --repair --json` is narrower": "`ottto verify --repair --json` can repair broadly",
-    "can repair only Codex or Claude\nCode WriteConfig drift": "can repair any app config",
-    "`OTTTO_PATCH_CODEX_DISABLED` and\n"
-    "`OTTTO_PATCH_CLAUDE_CODE_DISABLED` block repair writes and return\n"
-    "`patch_disabled`": "patch-disable flags may be ignored during repair",
-    "Uploads require explicit\napproval, retention disclosure acceptance, and either an active login or a\nsupport claim": "Uploads can happen when support asks",
-    "Redaction covers local paths, secret tokens, account identifiers,\n"
-    "machine identifiers, raw prompts, and command output before display or upload": "Redaction is best-effort after upload",
-    "Do not paste full\ndiagnostics payloads or raw JSON containing local identifiers": "Paste full diagnostics payloads into support channels",
-    "reviewed for redaction": "reviewed for relevance",
+    "docs/privacy.md": {
+        "A support file stays on the Mac unless you choose to send it": "A support file may be sent when useful",
+        "- Session transcripts\n": "",
+        "Your sign-in goes only to the company that\nissued it, never to Ottto": "Your sign-in may be sent to Ottto",
+        "one-way codes (hashes) of folder and\n  repository paths": "folder and repository paths",
+        "Uploads require explicit\napproval, retention disclosure acceptance, and either an active login or a\nsupport claim": "Uploads can happen when support asks",
+        "Redaction covers local paths, secret tokens, account identifiers,\n"
+        "machine identifiers, raw prompts, and command output before display or upload": "Redaction is best-effort after upload",
+    },
+    "crates/ottto-service/ARCHITECTURE.md": {
+        "`ottto-service` owns:": "Agents may own:",
+        "local control token storage": "local control token inspection",
+        "diagnostics redaction": "diagnostics collection",
+        "Agents, the CLI, the macOS app, and the web app are clients": "Agents, the CLI, the macOS app, and the web app may each own setup",
+        "should not\nduplicate local setup or repair logic": "may duplicate local setup and repair logic",
+        "must not upload raw prompts, raw responses, tool output,\n"
+        "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
+        "absolute local paths": "may upload raw local content when support needs details",
+        "email is permitted only in the named status display\nfields": "email may be sent on any upload",
+        "derived and redacted fields": "raw fields",
+        "display-safe account or plan evidence": "raw account evidence",
+        "Opt-out must remove fenced\nlocal config or Keychain state before backend setup-key revocation completes": "Opt-out can revoke backend setup keys before local cleanup",
+    },
+    "docs/support.md": {
+        "`ottto fix --json` returns repair authority metadata": "`ottto fix --json` returns repair text",
+        "Terminal repair is allowed\nonly for setup-safe actions tied to an active setup-run binding": "Terminal repair may run whenever setup is stuck",
+        "Credential,\nauth-adjacent, stale-account, or disconnected cases require browser approval": "Credential and auth-adjacent cases may use terminal repair",
+        "`ottto verify --repair --json` is narrower": "`ottto verify --repair --json` can repair broadly",
+        "can repair only Codex or Claude\nCode WriteConfig drift": "can repair any app config",
+        "`OTTTO_PATCH_CODEX_DISABLED` and\n"
+        "`OTTTO_PATCH_CLAUDE_CODE_DISABLED` block repair writes and return\n"
+        "`patch_disabled`": "patch-disable flags may be ignored during repair",
+        "Do not paste full\ndiagnostics payloads or raw JSON containing local identifiers": "Paste full diagnostics payloads into support channels",
+        "reviewed for redaction": "reviewed for relevance",
+    },
 }
-for old, new in replacements.items():
-    text = text.replace(old, new)
-path.write_text(text, encoding="utf-8")
+for relative_path, changes in replacements.items():
+    path = root / relative_path
+    text = path.read_text(encoding="utf-8")
+    for old, new in changes.items():
+        assert old in text, f"{relative_path}: {old!r}"
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8")
 PY
 if PUBLIC_CONTRACT_REPO_ROOT="$broken_privacy_docs" "$CONTRACT_SCRIPT" >/tmp/public-contract-broken-privacy-docs.out 2>&1; then
   echo "Expected contract check to fail when privacy docs lose local ownership and redaction boundaries" >&2
@@ -1457,31 +1465,51 @@ if PUBLIC_CONTRACT_REPO_ROOT="$broken_privacy_docs" "$CONTRACT_SCRIPT" >/tmp/pub
 fi
 grep -q "privacy docs must preserve local-first redacted-upload boundary" \
   /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must name ottto-service as local owner" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must prohibit duplicate setup/repair logic" \
-  /tmp/public-contract-broken-privacy-docs.out
 grep -q "privacy docs must prohibit uploading raw private local data" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must scope email to named status display fields" \
   /tmp/public-contract-broken-privacy-docs.out
 grep -q "privacy docs must keep credentials local" \
   /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must keep live telemetry source-level opt-in" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must preserve opt-out local cleanup ordering" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must keep terminal repair setup-run bound" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must require browser approval for auth-adjacent repair" \
-  /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must bound verify repair to Codex/Claude WriteConfig drift" \
+grep -q "privacy docs must preserve hashed workspace identity wording" \
   /tmp/public-contract-broken-privacy-docs.out
 grep -q "privacy docs must require diagnostics upload approval, retention, and authorization" \
   /tmp/public-contract-broken-privacy-docs.out
 grep -q "privacy docs must list diagnostics redaction categories before display/upload" \
   /tmp/public-contract-broken-privacy-docs.out
-grep -q "privacy docs must prohibit pasting full diagnostics payloads" \
+grep -q "service architecture must name ottto-service as local owner" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must keep control token storage daemon-owned" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must keep diagnostics redaction daemon-owned" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must keep agents and apps as clients" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must prohibit duplicate setup/repair logic" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must prohibit uploading raw private local data and local paths" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must scope email to named status display fields" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must require derived/redacted snapshot fields" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must preserve display-safe account evidence" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must preserve opt-out local cleanup ordering" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must preserve fix authority metadata" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must keep terminal repair setup-run bound" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must require browser approval for auth-adjacent repair" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must keep verify repair narrower than fix" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must bound verify repair to Codex/Claude WriteConfig drift" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must preserve patch-disabled repair block" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must prohibit pasting full diagnostics payloads" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "support runbook must require redaction review before sharing diagnostics JSON" \
   /tmp/public-contract-broken-privacy-docs.out
 
 broken_connector_docs="$tmp_dir/broken-connector-docs"

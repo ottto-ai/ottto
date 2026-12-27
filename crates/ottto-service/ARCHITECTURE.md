@@ -1795,7 +1795,7 @@ placement and the three flat lists; it does not measure visibility or imports.
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
   which resolves auto-compact and runtime defaults together for each Claude
   config folder when requested and also posts the Claude desktop scheduled task lists,
-  with inventory upload limits described in [privacy](../../docs/privacy.md)),
+  with the limits under [Folder inventory limits](#folder-inventory-limits)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
@@ -2016,6 +2016,75 @@ server capability or the replay directive; the upload filter applies them at sen
 keep the full upload context. A setting or capability flip therefore reads and sends nothing for a
 file whose delivery is fully proven: it owes delivery, paid on the file's next ordinary read, and
 applies to bodies from then on, never retroactively.
+
+### Local ownership
+
+`ottto-service` owns:
+
+- account binding metadata;
+- setup-run binding metadata;
+- source/app health;
+- local control token storage;
+- repair planning and backups;
+- diagnostics redaction;
+- update and uninstall state.
+
+Agents, the CLI, the macOS app, and the web app are clients. They should not
+duplicate local setup or repair logic.
+
+### Account and usage fields in uploads
+
+The local platform must not upload raw prompts, raw responses, tool output,
+command output, browser cookies, OAuth credentials, API keys, passwords,
+absolute local paths. MCP tool descriptions and input schemas are the exception:
+they are sent verbatim as the MCP server reported them, so they can contain
+whatever text the server put there, including paths. Ottto does not add paths to
+them.
+
+Raw provider account and organization ids are identifiers, not credentials.
+Agent status uploads carry them on the account block and on plan observations,
+next to their domain-separated hashes, so the backend can recompute those
+hashes from the original roles:
+
+- Claude: the provider account UUID and the selected organization UUID.
+- Codex: the ChatGPT user id and the selected ChatGPT workspace (account) id.
+
+Only plain ids (ASCII letters, digits and `-`, at most 128 characters) are
+sent; anything else is dropped.
+
+The same agent-status carrier sends already-acquired account email and account
+and organization/workspace display labels for account cards. Each field belongs
+to its own account or plan observation; missing text stays missing. Safe text is
+sent unmasked and unchanged, bounded to 320 characters for the account email and
+255 for display labels. Unsafe or longer values are dropped, never truncated.
+Paths, secret-shaped values and control characters remain excluded. Display text
+does not establish account identity, payer, subscription selection, or historical
+session ownership. This changes no collection permissions or provider calls.
+
+The backend's existing accepted status fact retains these fields for replay into
+its SOURCE account display read model. This forward path does not copy labels
+into historical sessions or create a historical backfill. Other upload fields,
+credit-balance labels, diagnostics, logs and support receipts retain their
+existing redaction rules; email is permitted only in the named status display
+fields. Tokens and credentials stay local.
+
+Local usage snapshots use derived and redacted fields such as session ids,
+timestamps, usage totals, model usage, hashed workspace identity, and
+display-safe account or plan evidence.
+
+### Folder inventory limits
+
+The folder inventory reads up to 256 KiB per settings file. Agent status reads
+up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot
+be read, the folder omits both groups of settings but can still report the day.
+The inventory includes all eligible per-model efforts and up to 16 per-model
+windows per folder. If the summaries alone exceed the 1 MiB upload budget,
+the daemon skips the entire inventory upload for that pass.
+
+### Turning live telemetry off
+
+Opt-out must remove fenced
+local config or Keychain state before backend setup-key revocation completes.
 
 ## Collector approval continuity
 

@@ -9,8 +9,8 @@ CLI and `ottto-service` daemon, not private development scripts.
 - [Install](install.md): install owners, service start, update, and uninstall.
 - [Setup](setup.md): browser setup, headless setup, account commands, and app
   verification.
-- [Privacy](privacy.md): local data boundaries, telemetry modes, redaction, and
-  opt-out behavior.
+- [Privacy](privacy.md): what Ottto sends, what you can switch off, what is never
+  uploaded, and how to stop.
 - [Diagnostics](diagnostics.md): local-only diagnostics and approved support
   uploads.
 - [Support Runbook](support.md): public-safe triage, diagnostics, escalation,

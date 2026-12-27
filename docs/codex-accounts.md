@@ -255,7 +255,9 @@ While it is off:
   scan, and no once-a-day same-login read. The setting is read on every
   scheduler wake and checked again under the settings lock right before each
   read; switching it back on wakes the scheduler at once;
-- a person's **Refresh limits**, setup and sign-in checks still read;
+- a person's **Refresh limits**, setup and sign-in checks still read. With
+  **Account reads from Anthropic and OpenAI** off in your Ottto settings on the
+  web, only the checks that finish a sign-in you started do;
 - saved readings are still served and age as usual: shown stale after 60
   minutes (the account slot then shows as unavailable and starts no session),
   and not shown past the last-known cap;
