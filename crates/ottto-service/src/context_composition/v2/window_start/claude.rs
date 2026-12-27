@@ -477,12 +477,13 @@ impl Starts {
             path,
             parts: Parts::default(),
             labels: false,
+            skills_named: true,
             servers: BTreeMap::new(),
             calls: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
         walk.name_parts();
-        let labels = walk.labels;
+        let labels = walk.labels && walk.skills_named;
         let places = walk.parts.fit(reply.measured_input, true)?;
         let mut cut = waiting.skills_cut;
         if let Some(cut) = cut.as_mut().filter(|_| !labels) {
@@ -560,6 +561,8 @@ struct Walk<'w, R, P> {
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
+    /// The same for each text that shows a skill list.
+    skills_named: bool,
     /// The names the instruction updates this request shows give the ids of
     /// claude.ai connectors. Two names for one id are none.
     servers: BTreeMap<Box<str>, Option<Box<str>>>,
@@ -978,6 +981,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// A text cut by the fields of the attachment logged for it.
     fn fields(&mut self, att: Att, at: Option<At>, text: &str) -> Option<()> {
+        self.skills_named &= self.labels || att != Att::Skills;
         let line;
         let owned: Option<String>;
         let mut names_servers = false;
@@ -1378,6 +1382,7 @@ fn skills_cut(list: &Value, labels: bool) -> Option<Parts> {
     let logged: BTreeSet<&str> = strs(list, "names").into_iter().collect();
     let (rows, noted) = match text.rsplit_once('\n') {
         Some((rows, note)) if note.contains(CUT_NOTE) => (rows, true),
+        _ if text.lines().any(|line| line.trim_end().ends_with('…')) => return None,
         _ => (text, false),
     };
     let (mut cut, mut known) = (Parts::default(), false);

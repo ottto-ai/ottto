@@ -850,7 +850,7 @@ fn the_cut_skill_list_waits_for_the_server() {
             ..hint("a", 12)
         });
         e.run(false);
-        let unit = &columns::tests::decode(&e.relay.bodies[0])["units"][0];
+        let unit = &e.relay.bodies[0]["units"][0];
         assert!(unit["start_parts"][0].as_u64().unwrap() > 0);
         assert_eq!(unit.get("skill_list_cut").is_some(), live);
     }

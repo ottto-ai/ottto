@@ -21,6 +21,7 @@ fn count(text: &str) -> u64 {
 struct File {
     bytes: Vec<u8>,
     starts: Starts,
+    skills_cut: Option<Parts>,
 }
 
 impl File {
@@ -75,7 +76,9 @@ impl File {
             String::from_utf8(line.to_vec()).ok()
         };
         let path = |raw: &str| raw.strip_prefix(root).map(Into::into);
-        Some(self.starts.reply(&reply, read, path)?.0)
+        let (places, skills_cut) = self.starts.reply(&reply, read, path)?;
+        self.skills_cut = skills_cut;
+        Some(places)
     }
 }
 
@@ -982,7 +985,8 @@ fn repeated_instructions_check_the_current_file() {
 }
 
 /// [behaviour] A line without a time of its own names nothing, even after a
-/// line that may be named. Only a body goes by the line before it.
+/// line that may be named. Only a body goes by the line before it. A cut
+/// skill has a name only where its row in the request has one.
 #[test]
 fn a_line_without_a_time_names_nothing() {
     let _pass = start_token_meter::PassMeter::open();
@@ -991,7 +995,11 @@ fn a_line_without_a_time_names_nothing() {
     let listing = "- pack: Does it.\n";
     let lines = [
         shape("s", "", tools.clone()),
-        attachment(json!({"type":"skill_listing","names":["pack"]}), listing),
+        attachment(
+            json!({"type":"skill_listing","names":["pack"],"isInitial":true,
+                "content":format!("- pack: Does…\n{CUT_NOTE}")}),
+            listing,
+        ),
         body("b", "user", json!(listing)),
         request("r", "s", &["b"]),
     ];
@@ -1001,26 +1009,32 @@ fn a_line_without_a_time_names_nothing() {
         + count(listing)
         + MESSAGE_TOKENS
         + 2 * BLOCK_TOKENS;
-    let names = |undated: Option<usize>| {
+    let names = |changed: Option<usize>, labels: Option<bool>| {
         let mut file = File::default();
         file.starts.open(false);
         file.feed(&[user("Ask")]);
         for (index, line) in lines.iter().enumerate() {
-            file.feed_dated(
-                line,
-                line["type"] != "api-request-blob" && undated != Some(index),
-            );
+            let labels = match changed == Some(index) {
+                true => labels,
+                false => (line["type"] != "api-request-blob").then_some(true),
+            };
+            file.feed_as(&line.to_string(), labels);
         }
-        let Places(Parts(parts)) = file.reply("r", whole, true).unwrap();
-        parts
-            .iter()
-            .filter(|(key, _)| matches!(key, Key::Start(_, _, Some(_))))
-            .count()
+        let places = file.reply("r", whole, true).unwrap();
+        let named = |Parts(parts): &Parts| {
+            let name = |(key, _): &&(Key, u64)| matches!(key, Key::Start(_, _, Some(_)));
+            parts.iter().filter(name).count()
+        };
+        let cut = file.skills_cut.unwrap();
+        assert_eq!(cut.0.len(), 1);
+        (named(&places.0), named(&cut))
     };
-    assert_eq!(names(None), 2);
+    assert_eq!(names(None, None), (2, 1));
     for undated in [0, 1, 3] {
-        assert_eq!(names(Some(undated)), 0, "line {undated}");
+        assert_eq!(names(Some(undated), None), (0, 0), "line {undated}");
     }
+    // The body that shows the list is from before names were allowed.
+    assert_eq!(names(Some(2), Some(false)), (1, 0));
 }
 
 /// [behaviour] The client lists a row for most names, not for all. A row
@@ -1552,6 +1566,7 @@ fn a_first_list_tells_which_descriptions_it_cuts_short() {
         ("- one: Reads … a file.\n- two: Short.", &names, some(&[])),
         // One of the two signs alone, and a cut row without one sure name.
         (rows, &names, None),
+        ("- one: A…\n\nShortened.", &names, None),
         (format!("- two: Short.{note}").as_str(), &names, None),
         (noted, &json!(["one", "two"]), None),
         (
