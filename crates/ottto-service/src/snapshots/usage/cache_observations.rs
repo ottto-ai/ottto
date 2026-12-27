@@ -12,8 +12,9 @@ pub(crate) fn event_id(session_ref: &str, request_ref: &str) -> String {
     format!("cache:{:x}", Sha256::digest(identity))
 }
 
-// Server-enforced bounds (the backend's cache observation schema): at most
-// MAX_OPERATIONS operations and MAX_PATCH_BYTES per uploaded patch, and
+// A patch of at most MAX_OPERATIONS operations and MAX_PATCH_BYTES goes whole
+// on every upload of its session; a longer one sends only what the server
+// lacks. Server-enforced bounds (the backend's cache observation schema):
 // MAX_ROWS rows and MAX_STATE_BYTES per session's accepted state. The
 // detector itself keeps every row; the upload sends what these bounds admit.
 pub const MAX_OPERATIONS: usize = 64;
@@ -90,13 +91,18 @@ impl CacheObservations {
         self.schema_version == 1
             && matches!(self.coverage.as_str(), "complete" | "partial" | "unknown")
             && (self.omitted_observation_count.unwrap_or(0) == 0 || self.coverage == "partial")
-            && self.operations.len() <= MAX_OPERATIONS
             && self.operations.iter().all(|operation| {
                 ids.insert(match operation {
                     Operation::Upsert { observation } => &observation.event_id,
                     Operation::Retract { event_id } => event_id,
                 })
             })
+    }
+
+    /// Valid, and small enough to go whole on every upload of its session.
+    pub(crate) fn goes_whole(&self) -> bool {
+        self.operations.len() <= MAX_OPERATIONS
+            && self.validate()
             && serde_json::to_value(self).is_ok_and(|value| {
                 crate::canonical_json::canonicalize(&value)
                     .is_ok_and(|bytes| bytes.len() <= MAX_PATCH_BYTES)

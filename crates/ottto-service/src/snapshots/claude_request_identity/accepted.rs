@@ -639,6 +639,10 @@ impl AcceptedBuckets {
     pub(crate) fn set_item_cap(&mut self, item_cap: usize) {
         self.3 = item_cap;
     }
+    /// This pass's receiver cap; the default one while none is set.
+    pub(crate) fn item_cap(&self) -> usize {
+        self.3.max(MAX_ITEM_BYTES)
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
