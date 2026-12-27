@@ -381,15 +381,16 @@ fn an_answer_without_a_first_day_hides_only_what_goes_out() {
 }
 
 /// [privacy] A first day hides a saved name from before counting began, also
-/// one that is not older than that day.
+/// one that is not older than that day, and also while the clock is unreadable.
 #[test]
 fn a_first_day_hides_a_saved_name_from_before_counting_began() {
-    for source in SOURCES {
+    for (source, unreadable) in SOURCES.into_iter().flat_map(|s| [(s, false), (s, true)]) {
         let (mut index, mut state) = began(FirstRead::Imported);
         read(source, &mut state, &[("early_tool", Some(NOON - HOUR))]);
         let mut state = save(&mut state, 1, 30);
         assert!(counts(&state).contains("early_tool"));
         index.gate.observe(from(day(8)), NOON + HOUR);
+        index.gate.clock_unreadable = unreadable;
         assert!(state.counts[0].apply_labels(&index.gate));
         assert!(state.counts[0].withheld);
         assert!(!counts(&save(&mut state, 2, 30)).contains("early_tool"));

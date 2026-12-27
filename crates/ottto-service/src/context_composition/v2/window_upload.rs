@@ -1005,8 +1005,12 @@ impl Gate {
     }
     /// From when on a line may give a name; `None` while none may.
     fn names_since(&self) -> Option<i128> {
+        self.names_from().filter(|_| !self.clock_unreadable)
+    }
+    /// The same for a name already saved, whether or not the clock is readable.
+    fn names_from(&self) -> Option<i128> {
         let (on, confirmed) = self.current.labels_on_since.zip(self.labels_confirmed_at)?;
-        let first = (self.current.names_first_day).filter(|_| !self.clock_unreadable)?;
+        let first = self.current.names_first_day?;
         if first == super::upload::ALL_DAYS {
             return Some(day_start(first));
         }
@@ -1200,7 +1204,7 @@ impl Record {
         }
         let stamp = gate.current.labels_on_since;
         let early = gate
-            .names_since()
+            .names_from()
             .is_some_and(|since| self.names_first < since);
         if self.labels_on_since == stamp
             && self.labels_confirmed_at == gate.labels_confirmed_at
