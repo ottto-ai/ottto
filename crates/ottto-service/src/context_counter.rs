@@ -1655,6 +1655,17 @@ impl Window {
         self.whole[WAITING] = whole;
     }
 
+    /// One more call on a row, without a result of its own.
+    pub(crate) fn call(&mut self, key: Key, status: CallStatus) {
+        let index = self.index(key);
+        let failed = u64::from(status == CallStatus::Failed);
+        let unknown = u64::from(status == CallStatus::Unknown);
+        let counts = [1, failed, 0, 0, unknown, 0];
+        for (held, by) in self.rows[index].held.iter_mut().zip(counts) {
+            bump(held, by);
+        }
+    }
+
     /// Keep each raw definition until compaction. A checkpoint without hashes
     /// can identify an existing definition only by its displayed name.
     pub(crate) fn listed(&mut self, hash: u64, name: Box<str>, size: u64) {

@@ -1552,7 +1552,12 @@ when masked. Each open window keeps a local 64-bit hash of each raw tool
 name alongside its displayed name, latest definition size and load flag.
 Only displayed names and their summed sizes and loads enter daily counts.
 A request credits each new definition once. Compaction clears the hashes.
-Completions attach to the last open call. The item ID only determines
+Completions attach to the last open call and share its result's tokens. The
+item ID does not change that. An item with an ID of its own (`exec-`) ran inside
+a code cell and is one call on its own row. One that ends when no call is open
+adds its call and no tokens. A result adds one call only for its own call or
+for an item without such an ID. A cell that returns before the command in its
+text ended is a call without a command name. The item ID also determines
 whether to read a surface tag. It must match that call unless the call
 is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.

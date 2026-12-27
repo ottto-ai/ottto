@@ -649,6 +649,8 @@ pub(super) enum SavedItem {
     Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner: bool,
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
@@ -661,6 +663,8 @@ pub(super) enum SavedItem {
     Mcp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner: bool,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -680,12 +684,16 @@ pub(super) enum SavedItem {
     Extension {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner: bool,
         name: String,
         output_chars: u64,
     },
     WebSearch {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner: bool,
         output_chars: u64,
     },
 }
@@ -697,6 +705,23 @@ impl SavedItem {
             | Self::Mcp { labels, .. }
             | Self::Extension { labels, .. }
             | Self::WebSearch { labels, .. } => *labels,
+        }
+    }
+
+    /// Ran inside another call, under an id of its own: one call itself.
+    pub(super) fn inner(&self) -> bool {
+        match self {
+            Self::Command { inner, .. }
+            | Self::Mcp { inner, .. }
+            | Self::Extension { inner, .. }
+            | Self::WebSearch { inner, .. } => *inner,
+        }
+    }
+
+    pub(super) fn status(&self) -> CallStatus {
+        match self {
+            Self::Command { status, .. } | Self::Mcp { status, .. } => *status,
+            Self::Extension { .. } | Self::WebSearch { .. } => CallStatus::Unknown,
         }
     }
 }

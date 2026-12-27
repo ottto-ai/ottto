@@ -379,6 +379,7 @@ pub(super) struct ItemView<'a> {
     #[serde(rename = "connectorId")]
     pub(super) connector_id: Raw<'a>,
     pub(super) status: Raw<'a>,
+    pub(super) source: Raw<'a>,
     #[serde(rename = "appName")]
     pub(super) app_name: Raw<'a>,
     pub(super) path: Raw<'a>,

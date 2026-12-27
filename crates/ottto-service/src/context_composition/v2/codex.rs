@@ -22,7 +22,8 @@ use super::decode::{
 use super::file::{result_key, tool_list, LineSink, Source};
 use super::window_start::codex::Input;
 use crate::composition_kinds::{
-    self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
+    self as kinds, Author, CallClass, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part,
+    Verdict,
 };
 use crate::context_counter::files::ResultFiles;
 use crate::context_counter::{CallStatus, Charge, Key, Usage, Window};
@@ -451,19 +452,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let rule = image_rule(out, state, copied);
             let (chars, images) = content_chars_and_images(payload.output, rule);
             let tokens = tokens_for_chars(chars);
-            let parsed: Vec<Vec<ParsedCommand>> = items
-                .iter()
-                .map(|item| match item {
-                    SavedItem::Command { parsed, .. } => parsed
-                        .iter()
-                        .map(|(kind, path)| ParsedCommand {
-                            kind,
-                            path: path.as_deref(),
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                })
-                .collect();
+            let parsed: Vec<Vec<ParsedCommand>> = items.iter().map(parsed_commands).collect();
             let inner: Vec<InnerItem> = items
                 .iter()
                 .zip(&parsed)
@@ -499,46 +488,23 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let mut results = std::collections::BTreeMap::new();
                 let has_files = files.iter().any(|list| !list.is_empty());
                 let mut status = CallStatus::Unknown;
+                // The item of the first share, the call's own item and the calls inside it.
+                let (mut first, mut own, mut calls) = (None, None, Vec::new());
                 let parts = lengths.into_iter().zip(weights);
                 for (i, ((item, part), (length, weight))) in
                     items.iter().zip(&inner).zip(parts).enumerate()
                 {
                     let labels = labels && item.labels();
-                    let class = part.class(&class);
-                    let command = match item {
-                        SavedItem::Command { command, .. } => {
-                            Some(kinds::names::command_name(command))
-                        }
-                        _ => None,
-                    };
-                    let mut key = result_key(&class, labels, command, images.count);
-                    match item {
-                        SavedItem::Mcp {
-                            surface: Some(f), ..
-                        } => key.1 = Some(f.id().into()),
-                        SavedItem::Mcp { remote: true, .. } => {
-                            let name = "codex_apps/connector_openai_browser";
-                            key.1 = Some(kinds::names::visible(name, labels));
-                        }
-                        SavedItem::Mcp {
-                            app: Some(app),
-                            tool,
-                            ..
-                        } => {
-                            key.0 = "connector".into();
-                            let op = connector_tool(app, tool);
-                            let name = kinds::names::connector_name(app, op);
-                            key.1 = Some(kinds::names::visible(&name, labels));
-                        }
-                        _ => {}
-                    }
+                    let key = item_key(item, part, &class, labels, images.count);
                     let screen = images.count > 0
                         && producer.map_or(&*key.0 == "screenshots", |i| i == shares.len());
-                    if (shares.is_empty() || screen)
-                        && let SavedItem::Mcp { status: s, .. }
-                        | SavedItem::Command { status: s, .. } = item
-                    {
-                        status = *s;
+                    if shares.is_empty() || screen {
+                        (first, status) = (Some(i), item.status());
+                    }
+                    if item.inner() {
+                        calls.push((i, key.clone(), item.status()));
+                    } else if own.is_none() {
+                        own = Some((key.clone(), item.status()));
                     }
                     // Bind the original item before image producers move to the front.
                     if has_files {
@@ -554,7 +520,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         shares.push((key, length, weight));
                     }
                 }
-                if let Some(ext) = view_type.filter(|_| images.count > 0) {
+                let view_type = view_type.filter(|_| images.count > 0);
+                let viewed = view_type.is_some();
+                if let Some(ext) = view_type {
                     let mut key = Key::part("file_tool");
                     key.1 = Some("view_image".into());
                     key.3 = Some(ext);
@@ -564,10 +532,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         (0, 0)
                     };
                     shares.insert(0, (key, len, share));
-                    status = CallStatus::Unknown;
+                    (first, status) = (None, CallStatus::Unknown);
                 }
-                if shares.is_empty() {
-                    let mut key = result_key(&class, labels, command, images.count);
+                let own_key = || {
+                    let mut key = result_key(&class, labels, command.clone(), images.count);
                     if key.1.is_none()
                         && let Some(name) = payload.name.str()
                     {
@@ -575,7 +543,29 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                             .unwrap_or_else(|| name.into_owned());
                         key.1 = Some(kinds::names::visible(&tool, labels));
                     }
-                    shares.push((key, tokens, weight));
+                    key
+                };
+                let mut call = None;
+                if !calls.is_empty() && !viewed && !is_cell(&class) {
+                    // A cell's late items share this result, not this call.
+                    let (key, s) = own.unwrap_or_else(|| (own_key(), CallStatus::Unknown));
+                    (call, status) = (Some(key), s);
+                } else if items.is_empty()
+                    && !viewed
+                    && is_cell(&class)
+                    && command.is_some()
+                    && view.ordinal.u64().is_some()
+                {
+                    // The command in the cell's text has not ended. It counts
+                    // when it does, so this call is the cell's.
+                    let cell = kinds::codex_call(&ctx, Some("exec"), "");
+                    call = Some(result_key(&cell, labels, None, 0));
+                } else {
+                    // The result's one call is its first item's.
+                    calls.retain(|(i, ..)| Some(*i) != first);
+                }
+                if shares.is_empty() {
+                    shares.push((own_key(), tokens, weight));
                 }
                 if items.is_empty() && has_files {
                     results.insert(
@@ -601,7 +591,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         });
                     (key, len, w, w, files)
                 });
-                w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
+                w.tool_result_weighted(call, shares, status, hidden, whole, images.count);
+                for (_, key, status) in calls {
+                    w.call(key, status);
+                }
             }
             let class = producer
                 .or((inner.len() == 1).then_some(0))
@@ -661,9 +654,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             // Attachment follows the transcript. Only tag eligibility depends on the ID.
             let last = state.last_call.as_deref();
             let call = last.and_then(|id| state.open_calls.get_mut(id));
-            let tagged = call.as_ref().is_some_and(|c| {
-                view.id.str().as_deref() == last || matches!(c.class.tool.as_str(), "exec" | "wait")
-            });
+            let tagged = call
+                .as_ref()
+                .is_some_and(|c| view.id.str().as_deref() == last || is_cell(&c.class));
             let item = saved_item(&view, counting, labels, tagged, &mut view_type);
             if let Some(call) = call {
                 // Its names go out with the call, so they need the same day.
@@ -672,8 +665,21 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 if view_type.is_some() {
                     call.view_type = view_type;
                 }
-            } else if item.is_some() {
-                out.stats.dropped_items += 1;
+            } else if let Some(item) = item {
+                // It ended after its cell returned. The result it is part of
+                // is not known, so it adds its call and no tokens.
+                if item.inner()
+                    && let Some(w) = out.counter(state, copied)
+                {
+                    let class = kinds::codex_call(&ctx, Some("exec"), "");
+                    let parsed = parsed_commands(&item);
+                    let image = matches!(item, SavedItem::Mcp { image: true, .. });
+                    let part = inner_item(&item, &parsed);
+                    let key = item_key(&item, &part, &class, labels, image.into());
+                    w.call(key, item.status());
+                } else {
+                    out.stats.dropped_items += 1;
+                }
             }
         }
         "session_meta" | "compacted" | "" => {}
@@ -1387,6 +1393,59 @@ fn item_status(view: &ItemView<'_>) -> CallStatus {
     }
 }
 
+/// The two calls whose result holds what a code cell ran.
+fn is_cell(class: &CallClass) -> bool {
+    matches!(class.tool.as_str(), "exec" | "wait")
+}
+
+/// The row of one finished item.
+fn item_key(
+    item: &SavedItem,
+    part: &InnerItem<'_>,
+    class: &CallClass,
+    labels: bool,
+    images: u64,
+) -> Key {
+    let class = part.class(class);
+    let command = match item {
+        SavedItem::Command { command, .. } => Some(kinds::names::command_name(command)),
+        _ => None,
+    };
+    let mut key = result_key(&class, labels, command, images);
+    match item {
+        SavedItem::Mcp {
+            surface: Some(f), ..
+        } => key.1 = Some(f.id().into()),
+        SavedItem::Mcp { remote: true, .. } => {
+            let name = "codex_apps/connector_openai_browser";
+            key.1 = Some(kinds::names::visible(name, labels));
+        }
+        SavedItem::Mcp {
+            app: Some(app),
+            tool,
+            ..
+        } => {
+            key.0 = "connector".into();
+            let op = connector_tool(app, tool);
+            let name = kinds::names::connector_name(app, op);
+            key.1 = Some(kinds::names::visible(&name, labels));
+        }
+        _ => {}
+    }
+    key
+}
+
+fn parsed_commands(item: &SavedItem) -> Vec<ParsedCommand<'_>> {
+    let SavedItem::Command { parsed, .. } = item else {
+        return Vec::new();
+    };
+    let commands = parsed.iter().map(|(kind, path)| ParsedCommand {
+        kind,
+        path: path.as_deref(),
+    });
+    commands.collect()
+}
+
 /// Keep status and product only when counting this item's call.
 fn saved_item(
     item: &ItemView<'_>,
@@ -1404,10 +1463,19 @@ fn saved_item(
     if counting && kind.as_deref() == Some("ImageView") {
         *view_type = Some(super::file::file_type(item.path.str().as_deref()));
     }
+    // A call made directly writes its item under the call's own id. What a
+    // person ran, or input to a running command, is no call.
+    let source = item.source.str();
+    let inner = item.id.str().is_some_and(|id| id.starts_with("exec-"))
+        && !matches!(
+            source.as_deref(),
+            Some("user_shell" | "unified_exec_interaction")
+        );
     let output = item.aggregated_output.str();
     let saved = match kind.as_deref()? {
         "CommandExecution" => SavedItem::Command {
             labels,
+            inner,
             fingerprint: output.as_deref().filter(|_| counting).map(Fingerprint::new),
             status,
             cwd: item.cwd.str().map(Cow::into_owned),
@@ -1454,6 +1522,7 @@ fn saved_item(
                 .unwrap_or_default();
             SavedItem::Mcp {
                 labels,
+                inner,
                 fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
                 status,
                 app: (counting && labels && !remote)
@@ -1477,11 +1546,13 @@ fn saved_item(
             if name == "web.search" {
                 SavedItem::WebSearch {
                     labels,
+                    inner,
                     output_chars,
                 }
             } else {
                 SavedItem::Extension {
                     labels,
+                    inner,
                     name,
                     output_chars,
                 }
