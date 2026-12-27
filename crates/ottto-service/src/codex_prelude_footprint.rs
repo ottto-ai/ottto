@@ -10,11 +10,12 @@
 //!
 //! Codex records what it injected in `world_state` (cli >= 0.159; older
 //! rollouts are not supported): `state.agents_md` holds the loaded AGENTS.md
-//! text and `state.host_skills.body` the skills listing. The project part of
-//! the AGENTS.md text is split back into its files with a metadata-only `stat`
-//! of the root-to-cwd chain, mirroring Codex's own loader: files joined by a
-//! blank line, the total capped at `project_doc_max_bytes` (32 KiB by default)
-//! with the tail silently dropped ([`agents_md_cut`]).
+//! text. The skills listing is the rendered request-1 message labeled
+//! `host_skills.instructions`. The project part of the AGENTS.md text is split
+//! back into its files with a metadata-only `stat` of the root-to-cwd chain,
+//! mirroring Codex's own loader: files joined by a blank line, the total capped
+//! at `project_doc_max_bytes` (32 KiB by default) with the tail silently
+//! dropped ([`agents_md_cut`]).
 //!
 //! Legacy sizes are UTF-16 character counts. Skill rows can also carry exact
 //! o200k line counts, and the request can report the renderer's skill budget.
@@ -87,6 +88,8 @@ pub(crate) const HOST_SKILLS_KIND: &str = "host_skills.instructions";
 /// The developer copy of `session_meta.base_instructions`; count one of them.
 pub(crate) const BASE_INSTRUCTIONS_KIND: &str = "model.base_instructions";
 const HOOK_CONTEXT_KIND: &str = "hooks.additional_context";
+const SKILLS_TAGS: (&str, &str) = ("<skills_instructions>", "</skills_instructions>");
+const SKILLS_HEADING: &str = "### Available skills";
 const DEFERRED_NAMESPACES_KIND: &str = "tools.deferred_namespaces";
 /// Ids, paths and model names longer than this are treated as absent, so a
 /// held parser has a fixed size beside its AGENTS.md cap.
@@ -173,6 +176,7 @@ pub(crate) struct CodexPrelude {
     /// The AGENTS.md text was longer than the parser keeps; `agents_md` holds
     /// its prefix.
     pub(crate) agents_md_capped: bool,
+    /// The rendered skills listing, without its tags.
     pub(crate) skills_body: Option<String>,
 }
 
@@ -303,7 +307,7 @@ impl CodexPreludeParser {
     fn observe_inner(
         &mut self,
         value: &Value,
-        on_block: impl FnMut(BlockKind, &str),
+        mut on_block: impl FnMut(BlockKind, &str),
         skills_cap: usize,
         capped: &mut bool,
     ) -> PreludeStep {
@@ -355,23 +359,6 @@ impl CodexPreludeParser {
                             text: text[..end].to_string(),
                         });
                     }
-                    if self.keep_skills_body {
-                        // World-state host skills are rendered against the
-                        // model window. Thread-context skill text is separate.
-                        prelude.skills_body = state
-                            .get("host_skills")
-                            .and_then(|skills| skills.get("body"))
-                            .and_then(Value::as_str)
-                            .map(|text| {
-                                let mut end = text.len().min(skills_cap);
-                                while !text.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                *capped = end < text.len();
-                                text[..end].to_string()
-                            })
-                            .or_else(|| prelude.skills_body.take());
-                    }
                 }
             }
             "token_usage_record" => {
@@ -413,7 +400,26 @@ impl CodexPreludeParser {
                 return PreludeStep::Done;
             }
             "response_item" => match classify_response_item(payload) {
-                ResponseItem::InputMessage => note_message(prelude, payload, on_block),
+                ResponseItem::InputMessage => {
+                    let keep = self.keep_skills_body;
+                    let mut listing = None;
+                    note_message(prelude, payload, |kind, text| {
+                        if keep && kind == BlockKind::Skills && text.contains(SKILLS_HEADING) {
+                            let text = text.strip_prefix(SKILLS_TAGS.0).unwrap_or(text);
+                            let text = text.strip_suffix(SKILLS_TAGS.1).unwrap_or(text);
+                            let mut end = text.len().min(skills_cap);
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            *capped = end < text.len();
+                            listing = Some(text[..end].to_string());
+                        }
+                        on_block(kind, text);
+                    });
+                    if listing.is_some() {
+                        prelude.skills_body = listing;
+                    }
+                }
                 ResponseItem::AssistantMessage
                 | ResponseItem::UnknownRoleMessage
                 | ResponseItem::ModelOutput => prelude.input_closed = true,
@@ -521,7 +527,7 @@ pub(crate) fn labeled_text<'a>(block: &'a Value, label: &Value) -> Option<(Block
 
 /// Harness text outside `world_state`, by its `content_item_kinds` label.
 /// Every supported rollout labels its message blocks; unlabeled blocks are
-/// not counted. AGENTS.md and the skills listing come from `world_state`.
+/// not counted. AGENTS.md comes from `world_state`.
 /// Until the model's first output the blocks also go to `block_chars`, but
 /// only from a message labeled one string per block.
 fn note_message(
@@ -547,7 +553,7 @@ fn note_message(
         let chars = char_count(text);
         match kind {
             BlockKind::Hooks => prelude.hook_chars += chars,
-            // Counted from world_state / session_meta, or the user's own text.
+            // Counted from their own source, or the user's own text.
             BlockKind::AgentsMd
             | BlockKind::Skills
             | BlockKind::BaseInstructions
@@ -1030,7 +1036,7 @@ fn skill_list_lines(body: &str) -> impl Iterator<Item = SkillListLine<'_>> {
     let mut upload_items = 0;
     body.lines().filter_map(move |line| {
         if line.starts_with("### ") {
-            in_skills = line.starts_with("### Available skills");
+            in_skills = line.starts_with(SKILLS_HEADING);
             return None;
         }
         let entry = line.strip_prefix("- ")?;

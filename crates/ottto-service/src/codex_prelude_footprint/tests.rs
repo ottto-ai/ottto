@@ -47,6 +47,17 @@ fn message(role: &str, kind: Option<&str>, text: &str) -> Value {
     json!({"type": "response_item", "payload": payload})
 }
 
+/// The rendered skills listing of request 1.
+fn skills_message(body: &str) -> Value {
+    let text = format!("<skills_instructions>{body}</skills_instructions>");
+    message("developer", Some(HOST_SKILLS_KIND), &text)
+}
+
+/// A listing of exactly the most bytes the feed keeps.
+fn longest_listing() -> String {
+    format!("{:s<98304}", "### Available skills\n")
+}
+
 fn usage(input: u64) -> Value {
     json!({"type": "token_usage_record", "payload": {"usage": {"input_tokens": input}}})
 }
@@ -60,14 +71,10 @@ fn prelude_reads_world_state_and_stops_at_first_request() {
         json!({"type": "turn_context", "payload": {"model": "gpt-6.1-sol"}}),
         json!({"type": "world_state", "payload": {"full": true, "state": {
             "agents_md": {"directory": "/repo", "text": "GLOBAL"},
-            "host_skills": {"body": SKILLS_BODY},
+            "host_skills": {"entries": {}},
         }}}),
         message("developer", Some("permissions.instructions"), "PERMS"),
-        message(
-            "developer",
-            Some("host_skills.instructions"),
-            "<skills_instructions>\nX\n</skills_instructions>",
-        ),
+        skills_message(SKILLS_BODY),
         message("developer", Some("hooks.additional_context"), "HOOK"),
         message(
             "user",
@@ -119,7 +126,7 @@ fn startup_instructions_and_skills_survive_split_state() {
     let text = "user\n\n--- project-doc ---\n\nproject";
     let rendered = format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>");
     let agents = json!({"directory": workspace, "text": text});
-    let skills = json!({"body": SKILLS_BODY});
+    let skills = json!({"entries": {}});
     let full = json!({"host_skills": skills, "agents_md": agents});
     let update = json!({"type": "world_state", "payload": {"state": {
         "agents_md": agents, "environments": []
@@ -134,6 +141,7 @@ fn startup_instructions_and_skills_survive_split_state() {
     ] {
         let mut rows = vec![
             meta(json!({"cwd": workspace, "timestamp": "2026-10-18T08:00:00Z"})),
+            skills_message(SKILLS_BODY),
             json!({"type": "world_state", "payload": {"full": true, "state": first}}),
             message("user", Some(AGENTS_MD_KIND), &rendered),
         ];
@@ -442,7 +450,7 @@ fn skill_list_matches_renderer_budget_units_and_omissions() {
     assert_eq!(full.approx_tokens, full.budget_tokens);
 }
 
-/// [behaviour] Only the world-state body is measured. Counting finishes before
+/// [behaviour] Only the labeled listing is measured. Counting finishes before
 /// the lend closes, and a withheld row cannot shift the emitted row counts.
 #[test]
 fn skill_line_o200k_counts_survive_feed_and_wire() {
@@ -466,7 +474,7 @@ fn skill_line_o200k_counts_survive_feed_and_wire() {
             Some("skills"),
             "### Available skills\n- unrelated: Other skill",
         ),
-        json!({"type":"world_state","payload":{"state":{"host_skills":{"body":body}}}}),
+        skills_message(&body),
         usage(7),
     ];
     let view = fixture_view(&workspace.join("fixture"), DeliveryMode::Full, 0);
@@ -834,6 +842,73 @@ fn newest_session_start_wins_over_recent_activity() {
     assert_eq!(newer[0].0.started_at, Some(1_792_321_200));
 }
 
+/// [regress] The listing is read from the message in each form Codex records
+/// beside it. A start that names a listing but shows none is not sent, and
+/// neither is an older one in its place.
+#[test]
+fn skills_come_from_the_rendered_listing_in_every_recorded_form() {
+    let home = ScratchDir::new("codex-skill-forms");
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let roots = [sessions.clone()];
+    let support = home.join("support");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let listing = |name: &str| {
+        format!("\n## Skills\nText.\n### Skill roots\n- `r0` = `/x/skills`\n### Available skills\n- {name}: Does it. (file: r0/{name}/SKILL.md)\n")
+    };
+    let body = |name: &str| json!({"body": listing(name)});
+    let entries = |name: &str| {
+        json!({"version": 1, "instructionsSent": true, "roots": {"r0": "/x/skills"},
+            "entries": {format!("/x/skills/{name}"): {"fingerprint": "f", "shown": true}}})
+    };
+    let heading = |name: &str| format!("\n## Host skills{}", listing(name));
+    let forms = [
+        ("0.178.0", body("terminal"), Some(listing("terminal"))),
+        ("0.179.0", entries("desktop"), Some(heading("desktop"))),
+        ("0.180.0", entries("later"), Some(heading("later"))),
+        ("0.180.0", entries("unshown"), None),
+        ("0.180.0", Value::Null, None),
+    ];
+    let mut names = Vec::new();
+    for (n, (version, state, shown)) in forms.into_iter().enumerate() {
+        let feed = Arc::new(CodexPreludeFeed::default());
+        let start = |hour: usize, state: &Value, shown: Option<&str>| {
+            let mut rows = vec![meta(json!({
+                "cwd": home.to_path_buf(), "cli_version": version,
+                "timestamp": format!("2026-10-18T{hour:02}:00:00Z"),
+            }))];
+            rows.extend(shown.map(skills_message));
+            rows.push(json!({"type": "world_state", "payload": {"state": {"host_skills": state}}}));
+            rows.push(usage(3));
+            let file = format!("rollout-{n}-{hour}.jsonl");
+            write_rollout(&feed, &roots, &sessions, &file, &rows);
+        };
+        start(8, &body("older"), Some(&listing("older")));
+        start(9, &state, shown.as_deref());
+        let chosen = select_candidates(&feed, &roots, &support, "dest", deadline);
+        names.push(chosen.first().map(|start| {
+            let request = request_json(&start.0, &home, &home).unwrap();
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            let skills = request["skills"].as_array().unwrap();
+            skills
+                .iter()
+                .map(|skill| skill["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }));
+    }
+    let named = |name: &str| Some(vec![name.to_string()]);
+    assert_eq!(
+        names,
+        [
+            named("terminal"),
+            named("desktop"),
+            named("later"),
+            None,
+            Some(vec![])
+        ]
+    );
+}
+
 #[test]
 fn existing_footprint_disable_file_also_disables_codex() {
     let support = ScratchDir::new("codex-session-start-disable");
@@ -915,11 +990,7 @@ pub(crate) fn deliver_start_in(
     let sessions = codex_home.join("sessions");
     let started = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     let mut rows = vec![meta(json!({"cwd": workspace, "timestamp": started}))];
-    rows.extend(skills.map(|body| {
-        json!({"type": "world_state", "payload": {"full": true, "state": {
-            "host_skills": {"body": body},
-        }}})
-    }));
+    rows.extend(skills.map(skills_message));
     rows.push(usage(3));
     let roots = [sessions.clone()];
     write_rollout(feed, &roots, &sessions, "rollout-start.jsonl", &rows);
@@ -986,8 +1057,8 @@ fn observer_oracle_requests_and_none_outcomes() {
             let records = vec![
                 m,
                 json!({"type":"world_state","payload":{"state":{
-                "agents_md":{"directory":workspace,"text":text},
-                "host_skills":{"body":SKILLS_BODY}}}}),
+                "agents_md":{"directory":workspace,"text":text}}}}),
+                skills_message(SKILLS_BODY),
                 message("developer", Some("hooks.additional_context"), "hook"),
                 usage(0),
                 usage(123),
@@ -1163,7 +1234,11 @@ fn text_caps_are_utf8_safe_and_unuploadable_newest_still_suppresses_old() {
         };
         let rows = [
             meta(json!({"cwd":workspace,"timestamp":at})),
-            json!({"type":"world_state","payload":{"state":{"agents_md":{"text":text},"host_skills":{"body":if n==0 { String::from("small") } else { "€".repeat(40000) }}}}}),
+            json!({"type":"world_state","payload":{"state":{"agents_md":{"text":text}}}}),
+            skills_message(&format!(
+                "### Available skills\n{}",
+                "€".repeat(if n == 0 { 1 } else { 40000 })
+            )),
             usage(7),
         ];
         deliver(&feed, &roots, full, &rows, DeliveryEnd::Complete);
@@ -1268,7 +1343,8 @@ fn pending_eviction_capacity_and_repeated_unseen_streams_stay_bounded() {
     let feed = Arc::new(CodexPreludeFeed::default());
     let rows = [
         meta(json!({})),
-        json!({"type":"world_state","payload":{"state":{"agents_md":{"text":"a".repeat(128*1024)},"host_skills":{"body":"s".repeat(96*1024)}}}}),
+        json!({"type":"world_state","payload":{"state":{"agents_md":{"text":"a".repeat(128*1024)}}}}),
+        skills_message(&longest_listing()),
     ];
     let first = fixture_view(&dir.join("file0"), DeliveryMode::Full, 0);
     let (_, next) = deliver(&feed, &roots, first, &rows, DeliveryEnd::Complete);
@@ -1570,7 +1646,8 @@ fn uploader_selection_and_request_do_not_acquire_sources_after_eviction_or_feed_
     let pending = [
         meta(json!({})),
         json!({"type":"world_state","payload":{"state":{
-        "agents_md":{"text":"a".repeat(128*1024)},"host_skills":{"body":"s".repeat(96*1024)}}}}),
+        "agents_md":{"text":"a".repeat(128*1024)}}}}),
+        skills_message(&longest_listing()),
     ];
     for i in 0..48 {
         let view = fixture_view(&dir.join(format!("pressure{i}")), DeliveryMode::Full, 0);

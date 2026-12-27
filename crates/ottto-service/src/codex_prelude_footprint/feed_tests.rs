@@ -133,6 +133,7 @@ fn large_small_mix_has_independent_charges_and_byte_pressure_below_count_caps() 
                 next: 42,
                 terminal: false,
                 status: StartStatus::Ready,
+                names_skills: false,
                 skill_tokens: SkillTokenCounts::default(),
             })),
         };
