@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::composition_kinds::names::is_codex_shell;
+use crate::composition_kinds::names::ends_as_codex_item;
 use crate::snapshots::cache_observations::{self, OwnedRequest};
 use crate::snapshots::scan::json_fields::{string_at, u64_at};
 use crate::snapshots::scan_index::file_set_digest::sha256_hex;
@@ -580,8 +580,8 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
         }
     }
     // Paginated history, whose lines carry an ordinal, records each command and
-    // MCP call as an item when it finishes; its call is not counted as well.
-    let items = value.get("ordinal").is_some();
+    // MCP call as an item when it finishes, and the item is what counts.
+    let items = u64_at(value, &["ordinal"]).is_some();
     if string_eq_at(value, &["type"], "response_item") {
         let payload_type = string_at(value, &["payload", "type"]);
         if matches!(
@@ -608,7 +608,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
                         accumulator.codex_dictionary_slots.open_calls.note(&call_id);
                         accumulator.activity_mcp_call_ids.insert(call_id, false);
                     }
-                } else if !(items && is_codex_shell(&name)) {
+                } else if !(items && ends_as_codex_item(&name)) {
                     accumulator.note_activity_tool(&name);
                     if let Some(call_id) = call_id {
                         accumulator.codex_dictionary_slots.open_calls.note(&call_id);
@@ -658,18 +658,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
             // of the end events above, which it no longer writes.
             Some("item_completed") => {
                 if let Some(item) = raw_value_at(value, &["payload", "item"]) {
-                    // The agent's commands only: not one the person typed, and
-                    // not input written to a command that is already counted.
-                    if items
-                        && string_eq_at(item, &["type"], "CommandExecution")
-                        && !matches!(
-                            string_at(item, &["source"]).as_deref(),
-                            Some("user_shell" | "unified_exec_interaction")
-                        )
-                    {
-                        accumulator.note_activity_tool("exec_command");
-                    }
-                    note_codex_completed_item(accumulator, timestamp.as_deref(), item);
+                    note_codex_completed_item(accumulator, timestamp.as_deref(), item, items);
                 }
             }
             _ => {}
@@ -789,9 +778,21 @@ fn note_codex_completed_item(
     accumulator: &mut SnapshotAccumulator,
     timestamp: Option<&str>,
     item: &Value,
+    items: bool,
 ) {
     let text = |key: &str| item.get(key).and_then(Value::as_str);
     match text("type") {
+        // The agent's commands only: not one the person typed, and not input
+        // written to a command that is already running.
+        Some("CommandExecution")
+            if items
+                && !matches!(
+                    text("source"),
+                    Some("user_shell" | "unified_exec_interaction")
+                ) =>
+        {
+            accumulator.note_activity_tool("exec_command");
+        }
         Some("McpToolCall") => note_codex_mcp_completion(
             accumulator,
             timestamp,

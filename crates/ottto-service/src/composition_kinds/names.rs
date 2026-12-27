@@ -70,6 +70,12 @@ pub(crate) fn is_codex_shell(name: &str) -> bool {
     name == "exec_command" || super::v2::CODEX_SHELLS.contains(&name)
 }
 
+/// Whether paginated Codex history records the end of this tool's calls as an
+/// item: a shell command or an MCP call.
+pub(crate) fn ends_as_codex_item(name: &str) -> bool {
+    is_codex_shell(name) || name.starts_with("mcp__")
+}
+
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
     use super::v2;
     if name == "exec" {

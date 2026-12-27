@@ -1016,9 +1016,9 @@ fn codex_counted_alignment_round_trips_a_restart() {
     assert!(sizes.restore_request_indices(vec![None; 3]).is_ok());
 }
 
-/// [regress] Paginated history counts each command and MCP call once, from the
-/// item that records its end, whatever its call names. A read that stops
-/// between any two lines and goes on from its saved state counts the same.
+/// [regress] Paginated history counts each command and MCP call when an item
+/// records its end, whatever its call names. A read that stops between any two
+/// lines has counted what ended so far, and goes on from its saved state.
 #[test]
 fn codex_finished_commands_count_once_at_every_restart() {
     let call = |payload| json!({"type":"response_item","payload":payload});
@@ -1028,6 +1028,7 @@ fn codex_finished_commands_count_once_at_every_restart() {
         item(json!({"type":"CommandExecution","id":id,"source":source,"status":"completed"}))
     };
     let mut all = lines(1);
+    let base = all.len();
     all.extend(
         [
             exec("await tools.exec_command({}); await tools.write_stdin({})"),
@@ -1041,6 +1042,8 @@ fn codex_finished_commands_count_once_at_every_restart() {
             command("f", "agent"),
             exec("await tools.mcp__docs__search({})"),
             item(json!({"type":"McpToolCall","id":"g","server":"docs","tool":"search"})),
+            call(json!({"type":"custom_tool_call","name":"mcp__docs__read","input":"{}"})),
+            item(json!({"type":"McpToolCall","id":"h","server":"docs","tool":"read"})),
         ]
         .into_iter()
         .enumerate()
@@ -1051,7 +1054,12 @@ fn codex_finished_commands_count_once_at_every_restart() {
         }),
     );
     let count = |name: &str, count: u64| (name.to_string(), count);
-    let base = lines(1).len();
+    let ended = |lines: &[String]| {
+        let agents = lines
+            .iter()
+            .filter(|line| line.contains("\"agent\"") || line.contains("_startup"));
+        agents.count() as u64
+    };
     for cut in base..=all.len() {
         let (reduction, certificate) = parse(&all[..cut]);
         let mut acc = loaded(&stage_reduction::<Codex>(
@@ -1059,6 +1067,14 @@ fn codex_finished_commands_count_once_at_every_restart() {
             &certificate,
             &identity(),
         ));
+        assert_eq!(
+            acc.activity_tool_counts
+                .get("exec_command")
+                .copied()
+                .unwrap_or_default(),
+            ended(&all[base..cut]),
+            "cut {cut}"
+        );
         for line in &all[cut..] {
             apply_codex_line(&serde_json::from_str(line).unwrap(), &mut acc);
         }
@@ -1074,7 +1090,7 @@ fn codex_finished_commands_count_once_at_every_restart() {
         );
         assert_eq!(
             acc.activity_mcp_tool_counts,
-            [count("docs.search", 1)].into(),
+            [count("docs.read", 1), count("docs.search", 1)].into(),
             "cut {cut}"
         );
     }

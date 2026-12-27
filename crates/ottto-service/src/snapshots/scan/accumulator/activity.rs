@@ -2,7 +2,7 @@
 //! and the activity summary.
 
 use super::{ActivityCallTool, SnapshotAccumulator};
-use crate::composition_kinds::names::{is_codex_shell, named_by_id};
+use crate::composition_kinds::names::{ends_as_codex_item, named_by_id};
 use crate::snapshots::{
     activity_bucket_from_timestamp, bounded_activity_counts, bounded_activity_label,
     bounded_tool_usage_name, codex_dictionary_slots, for_each_skill_md_reference,
@@ -116,11 +116,11 @@ impl SnapshotAccumulator {
         }
     }
 
-    /// The tools a call's text names. With `items`, commands and MCP calls are
-    /// left to the items that record them when they finish.
+    /// The tools a call's text names. With `items`, those an item records are
+    /// left to it.
     pub(in crate::snapshots) fn note_activity_tools(&mut self, material: &str, items: bool) {
         for name in nested_unified_exec_tools(material) {
-            if !(items && (is_codex_shell(&name) || name.starts_with("mcp__"))) {
+            if !(items && ends_as_codex_item(&name)) {
                 self.note_activity_tool(&name);
             }
         }
