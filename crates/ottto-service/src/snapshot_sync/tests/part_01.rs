@@ -1709,9 +1709,10 @@ fn combined_revision_wire_uses_same_scan_index_and_ack_predecessor() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
-/// [money] A cache list never holds its body back. A long list that does not
-/// fit the item beside the body stays out of that upload and out of the
-/// reserve the Claude fitting uses; the same list goes with a smaller body.
+/// [money] A cache list never holds its body back. For a long list that does
+/// not fit the item beside the body, the upload says only that rows are
+/// missing; a long list reserves no room in the Claude fitting; the same list
+/// goes with a smaller body.
 #[test]
 fn a_long_cache_list_that_does_not_fit_beside_its_body_stays_out() {
     use crate::snapshots::cache_observations::{Operation, MAX_OPERATIONS};
@@ -1741,9 +1742,16 @@ fn a_long_cache_list_that_does_not_fit_beside_its_body_stays_out() {
     large.status = "x".repeat(MAX_ITEM_BYTES - item_bytes(&bare) - 1_024);
     assert!(item_bytes(&large) > MAX_ITEM_BYTES);
     let sent = projected(&large);
-    assert!(sent.cache_observations.is_none() && sent.cache_observations_state.is_none());
+    let note = sent.cache_observations.as_ref().unwrap();
+    assert!(note.operations.is_empty());
+    assert_eq!(
+        (note.coverage.as_str(), note.omitted_observation_count),
+        ("partial", None)
+    );
     assert!(item_bytes(&sent) <= MAX_ITEM_BYTES, "the body goes");
-    assert_eq!(identity_cache_wire_reserve(&large, &progress, false), 0);
+    for body in [&large, &item] {
+        assert_eq!(identity_cache_wire_reserve(body, &progress, false), 0);
+    }
 
     let rows = |item: &SnapshotItem| item.cache_observations.as_ref().unwrap().operations.len();
     assert_eq!(rows(&projected(&item)), MAX_OPERATIONS + 1, "a smaller body");

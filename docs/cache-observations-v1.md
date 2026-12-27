@@ -38,9 +38,11 @@ one upload, the rows the server lacks. Cumulative state permits 512 rows and
 accepted evidence; it does not silently evict rows or introduce another
 uploader.
 
-A list never holds its body back. A list too long to go whole that does not fit
-the item beside its body stays out of that upload: the body goes, the receiver
-keeps the rows it holds, and an upload of a body with room brings the list.
+A list never holds its body back. For a list too long to go whole that does not
+fit the item beside its body, the upload carries an empty partial patch: the
+body goes, the receiver keeps the rows it holds and records partial coverage,
+and an upload of a body with room brings the list. A list that long reserves no
+room when account tags are fitted.
 
 A session with more observations than the cumulative state permits sends the
 earliest ones in owned session order plus the exact number of later
