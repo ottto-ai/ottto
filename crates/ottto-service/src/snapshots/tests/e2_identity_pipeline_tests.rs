@@ -738,9 +738,9 @@ struct E2DesktopCase<'a> {
     saved: bool,
     /// The last request's telemetry contradicts itself.
     contradictory: bool,
-    /// Later requests carry no cost or speed, so they share a usage row with
-    /// a first request of the same hour.
-    shared_row: bool,
+    /// The last request has no telemetry either. It shares a usage row with a
+    /// first request.
+    later_gap: bool,
 }
 
 fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
@@ -751,7 +751,7 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
         twin,
         saved,
         contradictory,
-        shared_row,
+        later_gap,
     } = case;
     claude_request_money::e2::with_fixture_birth(1_785_542_400_000_000_000, || {
         let (dir, root, _) = claude_account_family_fixture(false);
@@ -777,11 +777,6 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
         let later_from = if first == E2First::Untraced { 1 } else { 2 };
         for (n, row) in api[..4].iter_mut().enumerate().skip(later_from) {
             row.account_identifier_hash = Some(later.into());
-            if shared_row {
-                row.cost_usd_micros = None;
-                row.speed = "".into();
-                row.effort = "".into();
-            }
             let disposition = if contradictory && n == 3 {
                 "conflict"
             } else {
@@ -809,6 +804,7 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
             }
             E2First::Untraced => drop(trace.remove(0)),
         }
+        api.retain(|row| !later_gap || row.request_id != "req_4");
         e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, &root, &api);
         e2_write_rows(
             &support,
@@ -993,61 +989,63 @@ fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
 }
 
 /// [money] A session already accepted without the Desktop record moves its
-/// first requests to the record's account at its next upload. One that shares
-/// an accepted usage row with the later account is sent without an account.
-/// Usage and cost do not change, and the next upload is the same.
+/// first requests to the record's account at its next upload. A later request
+/// without telemetry in the same usage row keeps the later account. Usage and
+/// cost do not change, and the upload after that is byte for byte the same.
 #[test]
 fn e2_pipeline_accepted_first_requests_move_to_the_desktop_record() {
+    use AccountSource::{CarriedBackward, CarriedForward};
     let (a, b) = (e2_account(), "b".repeat(64));
-    for shared_row in [false, true] {
+    for later_gap in [false, true] {
         let pages = e2_desktop_pages(E2DesktopCase {
             records: &[None, Some("complete"), Some("complete")],
             later: &b,
-            shared_row,
+            later_gap,
             ..Default::default()
         });
         let [first, next, again] = &pages[..] else {
             unreachable!()
         };
+        let counts = |start| {
+            let mut counts = BTreeMap::from([(start, 2), ((Some(b.clone()), None), 2)]);
+            if later_gap {
+                counts.insert((Some(b.clone()), None), 1);
+                counts.insert((Some(b.clone()), Some(CarriedForward)), 1);
+            }
+            counts
+        };
         assert_eq!(
             e2_source_counts(first),
-            BTreeMap::from([
-                ((Some(b.clone()), Some(AccountSource::CarriedBackward)), 2),
-                ((Some(b.clone()), None), 2),
-            ]),
-            "shared_row={shared_row}"
+            counts((Some(b.clone()), Some(CarriedBackward))),
+            "later_gap={later_gap}"
         );
-        let mut expected = BTreeMap::from([((Some(b.clone()), None), 2)]);
-        if shared_row {
-            expected.extend([((Some(a.clone()), None), 1), ((None, None), 1)]);
-        } else {
-            expected.insert((Some(a.clone()), None), 2);
-        }
+        assert_eq!(
+            e2_source_counts(next),
+            counts((Some(a.clone()), None)),
+            "later_gap={later_gap}"
+        );
+        assert_eq!(next.request_identity_refusals, 0);
+        assert_eq!(e2_record_disposition(next), Some("complete"));
+        assert_eq!(
+            (
+                next.request_count,
+                next.input_tokens,
+                next.output_tokens,
+                &next.cost
+            ),
+            (
+                first.request_count,
+                first.input_tokens,
+                first.output_tokens,
+                &first.cost
+            ),
+            "later_gap={later_gap}"
+        );
         assert_eq!(
             serde_json::to_value(again).unwrap(),
             serde_json::to_value(next).unwrap(),
-            "shared_row={shared_row}"
+            "later_gap={later_gap}"
         );
-        for item in [next, again] {
-            assert_eq!(e2_source_counts(item), expected, "shared_row={shared_row}");
-            assert_eq!(item.request_identity_refusals, u64::from(shared_row));
-            assert_eq!(e2_record_disposition(item), Some("complete"));
-            assert_eq!(
-                (
-                    item.request_count,
-                    item.input_tokens,
-                    item.output_tokens,
-                    &item.cost
-                ),
-                (
-                    first.request_count,
-                    first.input_tokens,
-                    first.output_tokens,
-                    &first.cost
-                ),
-                "shared_row={shared_row}"
-            );
-        }
     }
 }
 
