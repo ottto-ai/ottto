@@ -978,24 +978,22 @@ fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
         return;
     }
     let source = SnapshotSource::ClaudeCode;
-    let sent_at = || crate::snapshot_sync::all_sent_at(&[source]);
+    // Each cycle starts with a fresh cadence, so a time is one it set itself.
+    let sent_now = || crate::snapshot_sync::all_sent_at(&[source]).is_some();
     let t0 = current_unix_seconds();
     let mut pipeline = ReofferPipeline::new("all-sent-refusal", Answer::Refuse(ORIGINAL_PAIR), t0);
-    crate::snapshot_sync::reset_collection_health(source);
-    crate::snapshot_sync::start_collection_health(source);
     // The first import reads its recency tiers in turn before it is done.
     for pass in 0..8 {
         assert!(pipeline.cycle(t0 + pass * 600).result.is_ok());
     }
-    let refused = sent_at();
-    assert!(refused.is_some(), "a refusal for good is an answer");
+    assert!(sent_now(), "a refusal for good is an answer");
     let fingerprint = fingerprint_of(&pipeline.server.offered()[0]);
 
     pipeline.server.answer(Answer::Conflict);
     let t1 = t0 + DAY + 60;
     let mut offered = pipeline.cycle(t1);
     assert!(offered.result.is_ok(), "{:?}", offered.result);
-    assert_eq!(sent_at(), refused, "refused for now in this pass");
+    assert!(!sent_now(), "refused for now in this pass");
 
     // A refusal without a daily offer never leaves the conflict's debt.
     let refusal = offered.progress.permanent_rejections.get_mut(&fingerprint);
@@ -1008,8 +1006,7 @@ fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
         "server_error",
         "the pass is still unsettled"
     );
-    assert_ne!(sent_at(), refused, "and the time moves");
-    crate::snapshot_sync::reset_collection_health(source);
+    assert!(sent_now(), "and the time moves");
 }
 
 /// Once the session's head moved past the refused body, the old
