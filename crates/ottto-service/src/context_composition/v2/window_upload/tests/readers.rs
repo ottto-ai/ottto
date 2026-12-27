@@ -1584,6 +1584,9 @@ fn page_record(
     }
     fs::write(&path, &text).unwrap();
     let (mut index, mut state) = enabled();
+    // Lines from before counting began give no name.
+    index.gate.current.names_first_day = Some(names::day(0));
+    state.counts[0].names_since = index.gate.names_since();
     let mut offset = 0;
     let boundary: u64 = lines[..split]
         .iter()
