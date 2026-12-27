@@ -160,6 +160,57 @@ fn source_collection_latches_the_effective_shed_deadline_at_the_setter() {
     });
 }
 
+/// A round without a pass keeps the last answer until a file changes, and the
+/// oldest source decides.
+#[test]
+fn all_sent_at_is_the_oldest_source_and_stands_until_a_file_changes() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    crate::scan_clock::with_clock(0, || {
+        let (one, two) = (SnapshotSource::Codex, SnapshotSource::Pi);
+        for source in [one, two] {
+            start_collection_health(source);
+            with_source_cadence_state(source, |cadence| {
+                cadence.record_scan_success(crate::scan_clock::now(), 0)
+            });
+        }
+        note_all_sent(one, None);
+        assert_eq!(all_sent_at(&[one]), None, "no pass has sent anything yet");
+        note_all_sent(one, Some(true));
+        let first = all_sent_at(&[one]);
+        assert!(first.is_some());
+        assert_eq!(all_sent_at(&[one, two]), None, "one source is unknown");
+        assert_eq!(all_sent_at(&[]), None, "no source is on");
+        note_all_sent(two, Some(true));
+        assert_eq!(all_sent_at(&[two, one]), first);
+
+        note_all_sent(one, None);
+        assert_ne!(all_sent_at(&[one]), first, "nothing changed since");
+        // The server's count of recent records is no change on this machine.
+        with_source_cadence_state(one, |cadence| {
+            cadence.record_backend_hint(crate::scan_clock::now(), 5, true, true)
+        });
+        let before_hint = all_sent_at(&[one]);
+        note_all_sent(one, None);
+        let waited = all_sent_at(&[one]);
+        assert_ne!(waited, before_hint, "a repeated server count");
+        with_source_cadence_state(one, |cadence| {
+            cadence.record_file_event(crate::scan_clock::now())
+        });
+        note_all_sent(one, None);
+        assert_eq!(all_sent_at(&[one]), waited, "a file changed");
+        note_all_sent(one, Some(true));
+        let sent = all_sent_at(&[one]);
+        assert_ne!(sent, waited, "the next pass sent it");
+        note_all_sent(one, Some(false));
+        note_all_sent(one, None);
+        assert_eq!(all_sent_at(&[one]), sent, "a pass left something");
+        reset_collection_health(one);
+        assert_eq!(all_sent_at(&[one]), None, "paused");
+    });
+}
+
 /// [behaviour] A failed status round names each app's cause in fixed words: a
 /// running upload backoff, a refused relay token or a refused status upload.
 /// The two requests add their status family and whether a retry can help, and

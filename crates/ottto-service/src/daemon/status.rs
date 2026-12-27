@@ -197,6 +197,7 @@ pub(crate) fn status_from_state_with_relay_finding(
         status.relay.last_error = relay_finding.clone();
     }
     status.sources = state.sources.clone();
+    let mut sending_sources = Vec::new();
     for health in &mut status.sources {
         crate::source_health::withhold_limits(health);
         let source = snapshot_sync::snapshot_source_of_kind(&health.source);
@@ -212,15 +213,15 @@ pub(crate) fn status_from_state_with_relay_finding(
             && marker.is_none()
             && health.state != SourceState::NotFound
             && state.reconciliation_enabled(&health.source) != Some(false);
+        let collecting = applicable && state.tracking_confirmation.policy_allows(&health.source);
         health.tracking_confirmation = state
             .tracking_confirmation
             .project(&health.source, applicable);
-        health.collection = snapshot_sync::collection_health(
-            source,
-            applicable && state.tracking_confirmation.policy_allows(&health.source),
-            &status.generated_at,
-        );
+        health.collection =
+            snapshot_sync::collection_health(source, collecting, &status.generated_at);
+        sending_sources.extend(collecting.then_some(source));
     }
+    status.all_sent_at = snapshot_sync::all_sent_at(&sending_sources);
     status.local_health_events = state.local_health_events.clone();
     status.command_ledger = state.command_ledger.clone();
     refresh_canonical_local_health_with_started_at(

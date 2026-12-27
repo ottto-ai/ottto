@@ -42,6 +42,7 @@ pub fn empty_status(machine: MachineIdentity, now: impl Into<String>) -> DaemonS
         runtime_heartbeat: None,
         local_health_events: Vec::new(),
         command_ledger: Vec::new(),
+        all_sent_at: None,
         generated_at: now.into(),
     }
 }

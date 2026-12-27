@@ -328,6 +328,10 @@ pub(super) fn fold_local_evidence(
 /// detected-uses cache, then the two backfill markers in order, each under its
 /// own condition, with a best-effort first-read tier save between them. A
 /// marker write failure fails the pass before upload progress is retired.
+///
+/// Returns whether the pass left work it could do for a later one: a page or a
+/// file cut at its budget, or a first import that can go on. Held and refused
+/// entities are not such work.
 pub(super) fn settle_pass_and_markers(
     env: &FinishEnv<'_>,
     scan_result: &SourceScanResult,
@@ -335,7 +339,7 @@ pub(super) fn settle_pass_and_markers(
     upload_progress: &SnapshotUploadProgress,
     local_holds: &LocalHoldSettlement,
     end: PassEnd<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let FinishEnv {
         source,
         device,
@@ -390,6 +394,10 @@ pub(super) fn settle_pass_and_markers(
         cadence.retry_account_wait(retry_wait.is_some(), accepted)
     }) == Some(true);
     let power = continuation::MacPlatformSignals::default().power();
+    let mut left_for_later = scan_result.continuation_ticket().is_some()
+        || (scan_result.page_byte_budget_hit && scan_result.census_status.pending_work)
+        || existing
+        || (first_read_bootstrap && runnable);
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
@@ -463,6 +471,7 @@ pub(super) fn settle_pass_and_markers(
         ) {
             // Every participant reads the next tier now; the final at background QoS.
             Ok(Some((wake, first_import))) => {
+                left_for_later = true;
                 env.daemon.wake_composition_history();
                 let import_gap = crate::backfill::load_backfill_state(support_dir)
                     .first_import_battery_gap(upload_destination_namespace);
@@ -499,7 +508,7 @@ pub(super) fn settle_pass_and_markers(
             env.daemon.wake_composition_history();
         }
     }
-    Ok(())
+    Ok(left_for_later)
 }
 
 /// Retires this pass's upload progress after the index save and any marker

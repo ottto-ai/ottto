@@ -163,6 +163,35 @@ pub(crate) fn reset_collection_health(source: SnapshotSource) {
     }
 }
 
+/// Records whether a pass left nothing to send. `None` is a round without a
+/// pass: the last answer stands, unless a file event withdrew it.
+pub(crate) fn note_all_sent(source: SnapshotSource, all_sent: Option<bool>) {
+    with_source_cadence_state(source, |cadence| {
+        if let Some(pulse) = cadence.collection.as_mut() {
+            pulse.all_sent = all_sent.unwrap_or(pulse.all_sent);
+            if pulse.all_sent {
+                pulse.all_sent_at = Some(OffsetDateTime::now_utc());
+            }
+        }
+    });
+}
+
+/// When every one of `sources` last had nothing to send; `None` if unknown.
+pub(crate) fn all_sent_at(sources: &[SnapshotSource]) -> Option<String> {
+    let cadences = source_cadences().lock().ok()?;
+    let sent = sources
+        .iter()
+        .map(|source| {
+            cadences
+                .get(source.api_slug())?
+                .collection
+                .as_ref()?
+                .all_sent_at
+        })
+        .collect::<Option<Vec<_>>>()?;
+    sent.into_iter().min()?.format(&Rfc3339).ok()
+}
+
 pub(crate) fn collection_health(
     source: SnapshotSource,
     applicable: bool,

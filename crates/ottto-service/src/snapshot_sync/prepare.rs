@@ -929,8 +929,11 @@ pub(super) fn prepare_sync_source_inner(
             with_source_cadence(source, |cadence| cadence.ordinary_interval().min(MAX_CYCLE_INTERVAL))
                 .unwrap_or(SNAPSHOT_SYNC_INTERVAL).as_secs()
         );
+        // The server answered this round, and nothing is known to be unsent.
+        super::note_all_sent(source, None);
         return Ok(None);
     }
+    super::note_all_sent(source, Some(false));
     crate::local_resource_diagnostics::prepare_due(due);
 
     let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
