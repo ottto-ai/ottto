@@ -1422,15 +1422,28 @@ A tool call kept after a compaction goes by its tool's name. Its result takes
 the name of the call with its id in the same request, when both lines allow
 names. The walk holds the ids only until it ends.
 
-The Claude app logs a claude.ai connector by id. Its listed tools, its
-instructions and its loaded tools take the server name a terminal session
-gives it (`claude_ai_<Name>`, one `_` for each run of other characters). The
-name is the one the app wrote beside that id in an instruction update the
-request shows (`names::connector_server`). An update from a client older
-than that sentence names nothing, because there the same words would be the
-connector's own, and an id with two names has none. The id is neither saved
-nor sent: the parts hold it only until the walk ends, where every one takes
-its name or none (`Walk::name_parts`).
+The Claude app logs a claude.ai connector by id and writes the connector's name
+beside that id in an instruction update (`names::connector_server`). The name
+takes the form a terminal session gives that server (`claude_ai_<Name>`, one `_`
+for each run of other characters). An update from a client older than that
+sentence names nothing, because there the same words would be the connector's
+own. An id with two names has none.
+
+Names come from two places. A start takes those of the instruction updates its
+request shows, then those of the file. The file's own updates, on lines that may
+give a name, fill a table in its counting record (`v2/connectors.rs`). A call
+logged under an id is read as the same tool of that named server, so its call,
+its result and its daily totals count like those of a terminal session, and a
+loaded definition goes by the same name. The name is fixed at the call. A
+definition keeps its first name until a compaction. Two ids with one name are
+one server. Without a name, with one that cannot be sent, or with a tool whose
+name reads as a public product's, the row keeps the words it has for an id. The
+table stays on this Mac. The next sweep of the folder empties it after labels
+are turned off or the first day that may be named moves past a line that gave a
+name, also when the folder has no session day (`Index::window_masks`). A new
+count starts without one. No id is sent: a start holds it only until the walk
+ends, where every part takes its name or none (`Walk::name_parts`). A skill
+that a connector serves has no name.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

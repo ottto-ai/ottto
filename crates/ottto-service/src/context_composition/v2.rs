@@ -24,6 +24,7 @@ mod aggregate;
 mod checkpoint;
 mod claude;
 mod codex;
+mod connectors;
 mod decode;
 mod file;
 mod harvest;

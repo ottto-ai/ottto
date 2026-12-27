@@ -19,8 +19,10 @@
 //!
 //! A claude.ai connector is logged by id. Its parts hold the id until the
 //! walk ends, where each takes the name the app wrote beside that id in an
-//! instruction update this request shows, or none (`Walk::name_parts`).
+//! instruction update this request shows, else in an earlier one of the file,
+//! or none (`Walk::name_parts`).
 
+use super::super::connectors::{self, Connectors};
 use super::super::decode::{decode_view, line_timestamp, Raw, ToolView};
 use super::super::file::loaded_name;
 use super::memory::Cut;
@@ -30,7 +32,6 @@ use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
 use crate::context_composition::image_size::ImageRule;
-use crate::homebrew_step_aside::version_at_least;
 use crate::start_token_meter::count_claude;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,6 +173,8 @@ pub(in super::super) struct Starts {
 
 /// The window's first accepted reply.
 pub(in super::super) struct Reply<'a> {
+    /// The names the file's own lines up to the reply give connector ids.
+    pub(in super::super) connectors: &'a Connectors,
     /// The reply's `requestRef`.
     pub(in super::super) request: &'a str,
     /// Input, cache read and cache write tokens.
@@ -478,7 +481,7 @@ impl Starts {
             parts: Parts::default(),
             labels: false,
             skills_named: true,
-            servers: BTreeMap::new(),
+            servers: Connectors::default(),
             calls: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
@@ -564,8 +567,8 @@ struct Walk<'w, R, P> {
     /// The same for each text that shows a skill list.
     skills_named: bool,
     /// The names the instruction updates this request shows give the ids of
-    /// claude.ai connectors. Two names for one id are none.
-    servers: BTreeMap<Box<str>, Option<Box<str>>>,
+    /// claude.ai connectors. They go before the file's.
+    servers: Connectors,
     /// The tool of each call by the call's id, until its first result. A call
     /// that may not be named has none, and so has an id two calls share.
     calls: BTreeMap<Box<str>, Option<Box<str>>>,
@@ -740,25 +743,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         Some(())
     }
 
-    /// Keep the names an instruction update writes beside connector ids.
-    fn name_servers(&mut self, raw: &str) {
-        let fields: Value = serde_json::from_str(raw).unwrap_or_default();
-        let blocks = strs(&fields, "addedBlocks").into_iter();
-        for (id, block) in strs(&fields, "addedNames").into_iter().zip(blocks) {
-            let name = names::connector_server(id, block);
-            let known = self.servers.entry(id.into());
-            let known = known.or_insert_with(|| name.clone());
-            if *known != name {
-                *known = None;
-            }
-        }
-    }
-
     /// Name each loaded tool like the rows of its calls, and put each
     /// claude.ai connector's name, or none, in place of its id. Every part
     /// passes here before it leaves the walk.
     fn name_parts(&mut self) {
-        let named = |id: &str| self.servers.get(id).cloned().flatten();
+        let tables = [&self.servers, self.reply.connectors];
         for (key, _) in &mut self.parts.0 {
             let Key::Start(_, kind, name) = key else {
                 continue;
@@ -769,13 +758,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             *name = match kind {
                 // Without a name it counts as a refused one.
                 Kind::ServerListed | Kind::ServerInstructions if crate::hex::is_uuid(raw) => {
-                    named(raw).or_else(names::refused)
+                    let name = connectors::server(&tables, raw);
+                    name.map(Into::into).or_else(names::refused)
                 }
-                Kind::ToolFull => {
-                    let by_name = split_mcp_name(raw)
-                        .and_then(|(id, tool)| Some(format!("mcp__{}__{tool}", named(id)?)));
-                    Some(loaded_name(by_name.as_deref().unwrap_or(raw), true))
-                }
+                Kind::ToolFull => Some(tool_name(&tables, raw)),
                 _ => continue,
             };
         }
@@ -811,7 +797,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             "tool_use" => {
                 let name = block.name.str()?;
                 let named = self.labels && !name.is_empty();
-                let tool = named.then(|| loaded_name(&name, true));
+                let tables = [&self.servers, self.reply.connectors];
+                let tool = named.then(|| tool_name(&tables, &name));
                 if let Some(id) = block.id.str() {
                     let known = self.calls.entry(id.into());
                     let known = known.and_modify(|tool| *tool = None);
@@ -992,10 +979,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 if view.kind.str()? != "attachment" {
                     return None;
                 }
-                names_servers = self.labels
-                    && view.version.str().is_some_and(|version| {
-                        version_at_least(&version, CONNECTOR_SENTENCE_SINCE)
-                    });
+                names_servers =
+                    self.labels && connectors::written_by(view.version.str().as_deref());
                 view.attachment.text()?
             }
             None => "null",
@@ -1017,7 +1002,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             }
         })?;
         if names_servers && att == Att::Notes {
-            self.name_servers(raw);
+            let update = serde_json::from_str(raw).unwrap_or_default();
+            self.servers.learn(&update);
         }
         Some(())
     }
@@ -1353,13 +1339,17 @@ fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
     }
 }
 
-/// The first Claude Code version that writes the sentence naming a claude.ai
-/// connector. In an older block the same words are the connector's own.
-const CONNECTOR_SENTENCE_SINCE: &str = "2.1.341";
+/// A tool's name, by its connector's name when it is logged by an id.
+fn tool_name(tables: &[&Connectors], raw: &str) -> Box<str> {
+    loaded_name(
+        connectors::tool(tables, raw).as_deref().unwrap_or(raw),
+        true,
+    )
+}
 
 /// A listed server's name. A claude.ai connector's id stays as the file
-/// wrote it until the walk ends (`Walk::name_parts`), where this
-/// start's own text names it or it gets no name. No id leaves the walk.
+/// wrote it until the walk ends (`Walk::name_parts`), where the connector's
+/// name takes its place or none does. No id leaves the walk.
 fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
     if labels && crate::hex::is_uuid(raw) {
         return Some(raw.into());
