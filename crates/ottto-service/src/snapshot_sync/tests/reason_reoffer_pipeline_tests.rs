@@ -983,7 +983,10 @@ fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
     let mut pipeline = ReofferPipeline::new("all-sent-refusal", Answer::Refuse(ORIGINAL_PAIR), t0);
     crate::snapshot_sync::reset_collection_health(source);
     crate::snapshot_sync::start_collection_health(source);
-    assert!(pipeline.cycle(t0).result.is_ok());
+    // The first import reads its recency tiers in turn before it is done.
+    for pass in 0..8 {
+        assert!(pipeline.cycle(t0 + pass * 600).result.is_ok());
+    }
     let refused = sent_at();
     assert!(refused.is_some(), "a refusal for good is an answer");
     let fingerprint = fingerprint_of(&pipeline.server.offered()[0]);
