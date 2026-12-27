@@ -6,12 +6,12 @@ use crate::snapshots::discovery::candidate_open::open_path_beneath_root;
 use crate::snapshots::usage::cache_observations::upload::cache_state_within_limits;
 use crate::snapshots::{
     cache_state_from_patch, claude_index_path_member_ref, claude_request_identity, ScanIndex,
-    ScanIndexEntry, SnapshotItem, SourceScanResult,
+    SnapshotItem, SourceScanResult,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const TOOLS: &str = "claude_tools_changed";
@@ -26,8 +26,6 @@ pub(in crate::snapshots) fn condition(value: &str) -> Option<&'static str> {
 
 impl SourceScanResult {
     /// Freeze the projection once, before both no-op selection and upload.
-    /// There is no line offset per reply. A suffix could miss the first
-    /// reason, so only read whole files within this page's shared allowance.
     pub(crate) fn prepare_claude_cache_rows(
         &mut self,
         index: &ScanIndex,
@@ -69,7 +67,7 @@ impl SourceScanResult {
                 read_reasons(
                     root,
                     path,
-                    entry,
+                    entry.size_bytes,
                     item.claude_file_birth.opened(),
                     &mut remaining,
                     wanted,
@@ -192,13 +190,13 @@ fn change_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CacheChange, D:
 fn read_reasons(
     root: &Path,
     path: &Path,
-    entry: &ScanIndexEntry,
+    end: u64,
     opened: ClaudeOpenedBirth,
     remaining: &mut u64,
     wanted: &mut Reasons<'_>,
 ) -> Option<()> {
-    let size = entry.size_bytes;
-    if size > *remaining || opened.inode == 0 {
+    let size = end.min(2 * 1024 * 1024);
+    if size > *remaining || opened.inode == 0 || opened.birth == 0 {
         return None;
     }
     #[cfg(test)]
@@ -207,22 +205,32 @@ fn read_reasons(
     let stable = |file: &std::fs::File| {
         file.metadata().is_ok_and(|m| {
             m.is_file()
-                && entry.same_listing_stamp_as(&m)
-                && ClaudeOpenedBirth::from_metadata(&m) == opened
+                && m.len() >= end
+                && ClaudeOpenedBirth::from_metadata(&m)
+                    == ClaudeOpenedBirth {
+                        size: m.len(),
+                        ..opened
+                    }
         })
     };
     if !stable(&file) {
         return None;
     }
+    // The writer may already have appended the next reply.
+    file.seek(SeekFrom::Start(end - size)).ok()?;
     *remaining -= size;
     let mut bytes = vec![0; size as usize];
     file.read_exact(&mut bytes).ok()?;
     if !stable(&file) {
         return None;
     }
-    for line in std::str::from_utf8(&bytes)
-        .ok()?
-        .lines()
+    // Discard a split line before decoding, even if the cut bisects UTF-8.
+    let mut lines = bytes.split(|b| *b == b'\n');
+    if size < end {
+        lines.next();
+    }
+    for line in lines
+        .filter_map(|s| std::str::from_utf8(s).ok())
         .filter(|s| s.contains("cache_miss_reason"))
     {
         let Ok(reply) = serde_json::from_str::<Reply<'_>>(line) else {
@@ -242,4 +250,49 @@ fn read_reasons(
         });
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// [behaviour] Read the scanned tail once, excluding the cut record and later growth.
+    #[test]
+    fn claude_cache_reason_large_growing_file() {
+        let dir = crate::test_scratch::ScratchDir::new("cache-tail");
+        let root = dir.as_ref().canonicalize().unwrap();
+        let path = root.join("root.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let line = |request| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"assistant","sessionId":"root","requestId":request,
+                "message":{"diagnostics":{"cache_miss_reason":{"type":"system_changed"}}}})
+            )
+        };
+        let end = 10 * 1024 * 1024;
+        file.write_all(line("old").as_bytes()).unwrap();
+        file.seek(SeekFrom::Start(end - 2 * 1024 * 1024)).unwrap();
+        file.write_all(line("cut").as_bytes()).unwrap();
+        let inside = format!("\n{}", line("inside"));
+        file.seek(SeekFrom::Start(end - inside.len() as u64))
+            .unwrap();
+        file.write_all(inside.as_bytes()).unwrap();
+        let opened = ClaudeOpenedBirth::from_metadata(&file.metadata().unwrap());
+        file.write_all(line("later").as_bytes()).unwrap();
+        let mut wanted = ["old", "cut", "inside", "later"]
+            .map(|id| (id, (id, None)))
+            .into_iter()
+            .collect();
+        let mut remaining = 8 * 1024 * 1024;
+        read_reasons(&root, &path, end, opened, &mut remaining, &mut wanted).unwrap();
+        assert_eq!(remaining, 6 * 1024 * 1024);
+        assert_eq!(wanted["inside"].1, Some(SYSTEM));
+        for id in ["old", "cut", "later"] {
+            assert_eq!(wanted[id].1, None);
+        }
+        file.set_len(end - 1).unwrap();
+        assert!(read_reasons(&root, &path, end, opened, &mut remaining, &mut wanted).is_none());
+    }
 }

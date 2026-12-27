@@ -426,7 +426,12 @@ fn claude_cache_reason_after_restart_before_first_upload() {
     let meta = path.metadata().unwrap();
     let entry = route.index.files.get_mut(&local_index_key(&path)).unwrap();
     entry.size_bytes = meta.len();
-    entry.modified_unix_nanos = unix_nanos(meta.modified().unwrap());
+    // The writer has moved the live tail past the scanned reply.
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(meta.len() + 3 * 1024 * 1024).unwrap();
     scan.prepare_claude_cache_rows(
         &route.index,
         std::slice::from_ref(&route.dir),

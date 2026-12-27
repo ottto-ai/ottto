@@ -42,12 +42,13 @@ For Claude, a changed row can carry one more supporting condition,
 `claude_tools_changed`, `claude_system_changed` or `claude_messages_changed`.
 The detector and usage totals ignore these conditions. An unchanged accepted
 row keeps its exact conditions. An update that supplies the next request
-reuses the accepted reason. Otherwise, the upload step can read the original
-root transcript once for all outgoing rows, within 8 MiB total per scan page.
-It requires the same opened file and listing stamp. It skips files that
-exceed the remaining budget because a suffix can miss the first recognized
-reason. Missing evidence leaves the row alone. The optional conditions yield
-to patch, completed state and item byte limits. Only the existing accepted row stores the condition.
+reuses the accepted reason. The upload can look up a reason in the last
+2 MiB of the root transcript at the scanned size. It ignores a leading
+partial line and any later appends. The device, inode and file birth must
+still match, and the file must still contain the scanned extent. All rows
+share one read per session, with 8 MiB available per scan page. Missing
+evidence never delays an upload or schedules a retry. Optional conditions
+yield to patch, completed state and item byte limits.
 The provider's token estimate stays out of these rows.
 
 A list never holds its body back. For a list too long to go whole that does not
