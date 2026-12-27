@@ -13,7 +13,7 @@
 //! files and `MEMORY.md` are never read through a link; every file is opened
 //! non-blocking and must be a regular, downloaded file.
 
-use super::load_rule::{load_counts, LOAD_RULE};
+use super::load_rule::{loaded_text, LOAD_RULE};
 use super::wire::{
     AutoCompactRow, AutoMemory, AutoMemorySource, FolderFacts, IndexRow, NoteRow, NoteType,
     RootKind, RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
@@ -614,20 +614,20 @@ fn index_counts(memory: &Path, size: u64) -> Result<IndexRow, SkipReason> {
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut text)
         .map_err(|error| io_reason(&error))?;
-    if let Some(counts) = measure_bytes(&text, true, None) {
-        row.bytes = counts.file_bytes;
+    let whole = (text.as_slice(), LIMIT_RULE);
+    let loaded = (text.len() <= MAX_FILE_BYTES)
+        .then(|| std::str::from_utf8(&text).ok().and_then(loaded_text))
+        .flatten();
+    let (counted, rule) = loaded
+        .as_ref()
+        .map_or(whole, |loaded| (loaded.as_bytes(), LOAD_RULE));
+    if let Some(counts) = measure_bytes(counted, true, None) {
+        row.bytes = Some(text.len() as u64);
         row.lines = counts.file_lines;
         row.chars_utf16 = counts.file_chars;
         row.loaded_lines = counts.loaded_lines;
         row.truncated_by_limit = counts.truncated_by_limit;
-        row.limit_rule = Some(LIMIT_RULE);
-        if let Some(counts) = std::str::from_utf8(&text).ok().and_then(load_counts) {
-            row.lines = Some(counts.lines);
-            row.chars_utf16 = Some(counts.chars_utf16);
-            row.loaded_lines = Some(counts.loaded_lines);
-            row.truncated_by_limit = Some(counts.loaded_lines < counts.lines);
-            row.limit_rule = Some(LOAD_RULE);
-        }
+        row.limit_rule = Some(rule);
     }
     Ok(row)
 }
