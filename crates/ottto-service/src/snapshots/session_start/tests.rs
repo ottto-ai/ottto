@@ -758,11 +758,13 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-parity");
     put_files(&dir, &["docs/guide.md"]);
     let cwd: &Path = &dir;
+    let kind = codex_prelude_footprint::HOST_SKILLS_KIND;
+    let listing = (kind, "### Available skills\nBODY");
     let rows = |malformed: bool| {
         let mut rows = vec![
             json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": cwd, "cli_version": "0.160.0",
                 "base_instructions": "BASE"}}),
-            codex_message("developer", &[("permissions.instructions", "PERMS")]),
+            codex_message("developer", &[("permissions.instructions", "PERMS"), listing]),
             // The rendered copy differs from the loaded body in world_state.
             codex_message(
                 "user",
@@ -772,8 +774,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
                 ],
             ),
             json!({"type": "world_state", "payload": {"full": true, "state": {
-                "agents_md": {"directory": "/w/repo", "text": "Body names docs/guide.md"},
-                "host_skills": {"body": "SKILLS BODY"}}}}),
+                "agents_md": {"directory": "/w/repo", "text": "Body names docs/guide.md"}}}}),
             codex_message("developer", &[("hooks.additional_context", "HOOK")]),
             json!({"type": "response_item", "payload": {"type": "additional_tools", "tools": [{"name": "x"}]}}),
             codex_message("user", &[("user.text", "go")]),
@@ -818,7 +819,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
     // The footprint's prelude totals run to the first usage record;
     // request-1 parts stop at the model's first output.
     assert_eq!((read.hook_chars, read.chars(BlockKind::Hooks)), (8, 4));
-    assert_eq!(read.skills_body.as_deref(), Some("SKILLS BODY"));
+    assert_eq!(read.skills_body.as_deref(), Some(listing.1));
     // The snapshot keeps no skills body; everything else is identical.
     assert_eq!(
         decoded(&rows(false)),
@@ -840,7 +841,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
         Some(read.chars(BlockKind::Hooks) + read.chars(BlockKind::Environment))
     );
     assert_eq!(start.start_chars_prompt, Some(2));
-    assert_eq!(start.start_chars_skills, Some(0));
+    assert_eq!(start.start_chars_skills, Some(25));
     assert_eq!(start.start_chars_tools, Some(13));
     // Paths match the loaded body, not its rendered copy.
     start.apply_upload_policy(true, false);
