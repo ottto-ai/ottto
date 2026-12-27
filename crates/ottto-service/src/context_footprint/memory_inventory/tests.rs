@@ -1,3 +1,4 @@
+use super::load_rule::LOAD_RULE;
 use super::scan::{
     checked, claude_project_folder, parse_frontmatter, sensitive_text, Frontmatter, Limits,
     RootSpec, LIMITS,
@@ -376,7 +377,7 @@ fn names_on_lists_safe_frontmatter_and_never_paths_or_text() {
     assert_eq!(store.store_id.len(), 16);
     assert!(store.index.present);
     assert_eq!(store.index.lines, Some(2));
-    assert_eq!(store.index.limit_rule, Some(LIMIT_RULE));
+    assert_eq!(store.index.limit_rule, Some(LOAD_RULE));
     assert!(store.index.modified_day.is_some());
     let row = |file: &str| store.notes.iter().find(|row| row.file == file).unwrap();
     let style = row("feedback_style.md");

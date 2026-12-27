@@ -39,3 +39,4 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 - For supported inline images and models, Claude Code and Codex now estimate
   image tokens from dimensions. In our sample, Claude Code image estimates
   averaged about 66% of the previous level. Measured token totals stay the same.
+- The lines and characters of Claude Code's `MEMORY.md` are now counted as Claude Code loads the file: without its frontmatter, comment blocks and blank lines at both ends. A file where that cannot be told is counted whole, as before.

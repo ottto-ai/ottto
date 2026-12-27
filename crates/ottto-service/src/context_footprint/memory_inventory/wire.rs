@@ -11,7 +11,8 @@ pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
 pub(super) const BODY_BUDGET_BYTES: usize = 1024 * 1024;
 /// The receiver's bound on listed notes per store; `note_count` stays exact.
 pub(super) const MAX_NOTE_ROWS_PER_STORE: usize = 2_000;
-/// `MEMORY.md` counts come from the measure `/context` uploads use.
+/// `MEMORY.md` counts of the whole file, from the measure `/context` uploads
+/// use; [`super::load_rule::LOAD_RULE`] names the counts as loaded.
 pub(super) const LIMIT_RULE: &str = "context-footprint-measure.v1";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
