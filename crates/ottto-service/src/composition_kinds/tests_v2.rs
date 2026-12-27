@@ -1929,6 +1929,16 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     std::fs::create_dir_all(fake.join(".git/objects")).unwrap();
     std::fs::create_dir_all(fake.join(".git/refs")).unwrap();
     assert!(repository_hash(&fake).is_some());
+    // Git cannot open it with a damaged `HEAD`. The entries are there, so it
+    // goes by its folder, under the same checks of owner and place.
+    std::fs::write(fake.join(".git/HEAD"), "damaged\n").unwrap();
+    let identity = crate::context_footprint::resolve_repository_identity(&fake, true);
+    assert_eq!(identity.repository_hash, None);
+    assert_eq!(identity.repository_label, None);
+    let name = |home: &Path, user| repository(&fake, Some(home), user).unwrap().name;
+    assert_eq!(name(&home, user()).as_deref(), Some("fake"));
+    assert_eq!(name(&home, user() + 1), None);
+    assert_eq!(name(&home.join("fake"), user()), None);
     // A pointer without the space after `gitdir:` is not one git reads.
     let pointer = scratch.join("pointer");
     std::fs::create_dir_all(&pointer).unwrap();

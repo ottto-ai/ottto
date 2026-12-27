@@ -1243,8 +1243,8 @@ the main checkout, or of the file's own checkout when the shared git folder is
 not called `.git`; the place checked below is then that git folder itself.
 In a checkout as git lays it out, id and name equal those of
 `resolve_repository_identity`. Git's config file is not read, so a folder named
-by `core.worktree` is not seen, nor that git itself would refuse a checkout, for
-example for a damaged `HEAD`. Id and name come from the folders and the small
+by `core.worktree` is not seen, and a repository that git cannot open is named
+by its folder. Id and name come from the folders and the small
 files git keeps in a checkout, never from a remote address. Git is not run, and
 the disk is asked about the same paths as for a file of the session's own
 repository, once a scan for each path a file or checkout is named by. It stays
