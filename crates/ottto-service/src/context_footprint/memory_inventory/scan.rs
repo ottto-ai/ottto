@@ -13,6 +13,7 @@
 //! files and `MEMORY.md` are never read through a link; every file is opened
 //! non-blocking and must be a regular, downloaded file.
 
+use super::load_rule::{load_counts, LOAD_RULE};
 use super::wire::{
     AutoCompactRow, AutoMemory, AutoMemorySource, FolderFacts, IndexRow, NoteRow, NoteType,
     RootKind, RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
@@ -590,7 +591,8 @@ fn read_store(
     Ok(Some((store, index)))
 }
 
-/// `MEMORY.md` counts. A cloud placeholder or a file over the measure's size
+/// `MEMORY.md` counts, as Claude Code loads the file where its load rule can
+/// be followed ([`LOAD_RULE`]), else of the whole file. A cloud placeholder or a file over the measure's size
 /// is counted by size only and never opened; a read refused or failed skips
 /// the root.
 fn index_counts(memory: &Path, size: u64) -> Result<IndexRow, SkipReason> {
@@ -619,6 +621,13 @@ fn index_counts(memory: &Path, size: u64) -> Result<IndexRow, SkipReason> {
         row.loaded_lines = counts.loaded_lines;
         row.truncated_by_limit = counts.truncated_by_limit;
         row.limit_rule = Some(LIMIT_RULE);
+        if let Some(counts) = std::str::from_utf8(&text).ok().and_then(load_counts) {
+            row.lines = Some(counts.lines);
+            row.chars_utf16 = Some(counts.chars_utf16);
+            row.loaded_lines = Some(counts.loaded_lines);
+            row.truncated_by_limit = Some(counts.loaded_lines < counts.lines);
+            row.limit_rule = Some(LOAD_RULE);
+        }
     }
     Ok(row)
 }

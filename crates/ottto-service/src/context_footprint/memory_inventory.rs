@@ -14,6 +14,7 @@
 //! a device-salted store id. Nothing stays resident between passes but the
 //! lifecycle generation ([`LIFECYCLE`]).
 
+mod load_rule;
 mod scan;
 pub(crate) use scan::{checked_home_label, open_regular, plain_text, volume_is_local};
 mod scheduled_tasks;
