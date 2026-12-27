@@ -18,7 +18,8 @@ use std::sync::Arc;
 /// The carry rule, within one transcript in native order: a gap (a request with no
 /// telemetry row) takes the account the latest earlier request's own
 /// telemetry named, marked `carried_forward`; gaps before the first such
-/// request take it, marked `carried_backward`. Only own telemetry seeds, never
+/// request take it, marked `carried_backward`, unless the Desktop record names
+/// another login (`desktop_start`). Only own telemetry seeds, never
 /// a fill (marker, start, bound, retained, root) or a copied request. A row
 /// naming no valid account blocks the carry on both sides.
 struct Carry<'o> {
@@ -63,6 +64,15 @@ impl Carry<'_> {
             account_source: Some(source),
             ..own.clone()
         };
+        Self::shared(keys, key, over_cap)
+    }
+
+    /// `key`, sharing the item's key cap.
+    fn shared(
+        keys: &mut Vec<Arc<AuthorityKey>>,
+        key: AuthorityKey,
+        over_cap: &mut bool,
+    ) -> AccountPartition {
         if let Some(known) = keys.iter().find(|known| ***known == key) {
             return Some(Arc::clone(known));
         }
@@ -138,24 +148,30 @@ impl Carry<'_> {
         }
     }
 
-    /// Backward fill once the walk is done: the first seed's marked twin, or
-    /// Unknown (noted) when there is none or a block cut the gap off.
+    /// Gaps still wait for backward fill, not cut off by a block.
+    fn waiting(&self) -> bool {
+        self.pending.len() > self.closed
+    }
+
+    /// Backward fill once the walk is done: the Desktop record's `start`, else
+    /// the first seed's marked twin, or Unknown (noted) when there is none or
+    /// a block cut the gap off.
     fn finish(
         mut self,
         keys: &mut Vec<Arc<AuthorityKey>>,
+        start: Option<AuthorityKey>,
         mut place: impl FnMut(&mut crate::snapshots::ClaudeTranscriptUsageOccurrence, AccountPartition),
     ) -> CarryCounts {
         let backward = self
             .first
             .take()
-            .filter(|_| self.pending.len() > self.closed)
+            .filter(|_| self.waiting())
             .and_then(|first| {
-                Self::marked(
-                    keys,
-                    &first,
-                    AccountSource::CarriedBackward,
-                    &mut self.counts.keys_over_cap,
-                )
+                let over_cap = &mut self.counts.keys_over_cap;
+                match start {
+                    Some(start) => Self::shared(keys, start, over_cap),
+                    None => Self::marked(keys, &first, AccountSource::CarriedBackward, over_cap),
+                }
             });
         for (index, occurrence) in self.pending.into_iter().enumerate() {
             let requests = occurrence.usage.request_count;
@@ -421,6 +437,43 @@ impl RequestAccounts {
     }
 }
 
+/// The login the session's Desktop record names, when it is not `first`, the
+/// login of the first request with telemetry: the session's first requests
+/// used that account. Only a complete record counts, and only when no request
+/// of the session has contradictory telemetry.
+fn desktop_start(
+    item: &SnapshotItem,
+    evidence: &ScanEvidence<'_>,
+    first: &AuthorityKey,
+) -> Option<AuthorityKey> {
+    let login = evidence
+        .originals?
+        .get(&item.source_session_id)
+        .filter(|record| record.identity_disposition == Some("complete"))?
+        .account_identifier_hash
+        .as_deref()
+        .filter(|login| wire_login_is_valid(login) && first.login.as_deref() != Some(*login))?;
+    let root = crate::snapshots::claude_snapshot_family_root_ref(item);
+    let clean = item.claude_usage_request_ids.iter().all(|request| {
+        match evidence.requests.get(&(root, request.as_str())) {
+            None => true,
+            Some(None) => false,
+            Some(Some(row)) => row.request_identity.as_ref().map_or(true, |identity| {
+                !matches!(
+                    identity.disposition,
+                    ClaudeIdentityDisposition::Conflict | ClaudeIdentityDisposition::Invalid
+                )
+            }),
+        }
+    });
+    clean.then(|| AuthorityKey {
+        login: Some(login.to_owned()),
+        org: None,
+        basis: TELEMETRY_LOGIN,
+        account_source: None,
+    })
+}
+
 /// Own exact telemetry uses the existing request classifier, with the same
 /// standing as an own credential_org. Only missing evidence is filled: by a
 /// marker or the `Carry` rule, else (before own evidence) the start/binding;
@@ -527,6 +580,8 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
             })
             .map(|(_, occurrence)| occurrence.sequence);
         let mut keys: Vec<Arc<AuthorityKey>> = Vec::new();
+        // The account that filled requests before the first own telemetry.
+        let mut filled: AccountPartition = None;
         // Recompute local clocks at their final accounts. Id-less records do
         // not prove an exact request identity and cannot decide current login.
         for grain in fold.entity.grains.values_mut() {
@@ -662,6 +717,9 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                         .or_else(|| accounts.fallback.clone())
                         .or_else(|| accounts.bound.clone()),
                 };
+                if !carry.seen_own && filled.is_none() {
+                    filled = account.clone();
+                }
                 backward = !blocked && carry.placed(gap, &account, occurrence.usage.request_count);
                 account
             };
@@ -687,7 +745,18 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                 carry.pending.push(occurrence);
             }
         }
-        accounts.carried = carry.finish(&mut keys, |occurrence, account| {
+        // The Desktop record decides the first requests: those still waiting
+        // take its login, and a later login does not make it contradictory
+        // when they already had it.
+        let start = carry
+            .first
+            .as_ref()
+            .and_then(|first| desktop_start(item, evidence, first))
+            .filter(|start| {
+                carry.waiting() || filled.as_ref().is_some_and(|key| key.login == start.login)
+            });
+        let starts_at_record = start.is_some();
+        accounts.carried = carry.finish(&mut keys, start, |occurrence, account| {
             place_request_identity(
                 &mut fold,
                 occurrence,
@@ -701,6 +770,14 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
         accounts.reconciled = true;
         fold.accounts = Some(accounts);
         item.claude_money = Some(fold);
+        if let Some(record) = item
+            .session_account_evidence
+            .as_mut()
+            .filter(|record| starts_at_record && record.identity_disposition == Some("conflict"))
+        {
+            record.identity_disposition = Some("complete");
+            item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+        }
     }
 }
 

@@ -72,6 +72,17 @@ fn e2_page_with(
     index: &mut ScanIndex,
     accepted: Option<&claude_request_identity::AcceptedBuckets>,
 ) -> (Vec<SnapshotItem>, ClaudeUsageAuthorityDisposition, bool) {
+    e2_page_prepared(dirs, support, index, accepted, |_| {})
+}
+
+/// `e2_page_with` whose scanned items `prepare` changes before the evidence stage.
+fn e2_page_prepared(
+    dirs: &[PathBuf],
+    support: &Path,
+    index: &mut ScanIndex,
+    accepted: Option<&claude_request_identity::AcceptedBuckets>,
+    prepare: impl FnOnce(&mut [SnapshotItem]),
+) -> (Vec<SnapshotItem>, ClaudeUsageAuthorityDisposition, bool) {
     {
         let mut scan = scan_source_roots_with_test_limit(
             SnapshotSource::ClaudeCode,
@@ -82,6 +93,7 @@ fn e2_page_with(
             100,
         )
         .unwrap();
+        prepare(&mut scan.snapshots);
         claude_request_identity::retain_root_accounts(
             &mut scan.snapshots,
             index,
@@ -696,6 +708,245 @@ fn e2_pipeline_carry_moves_gap_shares_and_keeps_totals() {
             .iter()
             .any(|part| part.account_identifier_hash.is_none())
             && parts.iter().any(|part| part.account_identifier_hash == b))));
+}
+
+/// A session whose first requests have no telemetry (unless `first_own`) and
+/// whose later requests name account B, scanned once per entry of `records`:
+/// the disposition of a Desktop record naming account A, or no record. The
+/// first request is in an hour of its own. `saved` binds the session to A and
+/// `contradictory` makes the last request's telemetry contradict itself.
+fn e2_desktop_pages(
+    records: &[Option<&'static str>],
+    later: &str,
+    first_own: bool,
+    saved: bool,
+    contradictory: bool,
+) -> Vec<SnapshotItem> {
+    claude_request_money::e2::with_fixture_birth(1_785_542_400_000_000_000, || {
+        let (dir, root, _) = claude_account_family_fixture(false);
+        let support = dir.join("support");
+        let path = dir.join(format!("{root}.jsonl"));
+        let native = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            native.replacen("2026-08-02T07:00:00Z", "2026-08-02T06:00:00Z", 1),
+        )
+        .unwrap();
+        let (mut api, trace) = e2_family_evidence(&root);
+        for (n, row) in api[2..4].iter_mut().enumerate() {
+            row.account_identifier_hash = Some(later.into());
+            let disposition = if contradictory && n == 1 {
+                "conflict"
+            } else {
+                "complete"
+            };
+            row.request_identity = Some(std::sync::Arc::new(
+                serde_json::from_value(json!({
+                    "identity_hash_scheme": "provider-sha256:v1", "disposition": disposition,
+                    "account": {"origin": "log_record", "disposition": disposition,
+                        "log_record_hash": later},
+                    "organization": {"origin": "log_record", "disposition": "complete",
+                        "log_record_hash": "d".repeat(64)}
+                }))
+                .unwrap(),
+            ));
+            e2_resign(row);
+        }
+        if !first_own {
+            api.drain(..2);
+        }
+        e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, &root, &api);
+        e2_write_rows(
+            &support,
+            "local-otel/claude-code-trace-ownership",
+            &root,
+            &trace,
+        );
+        let mut accepted = claude_request_identity::AcceptedBuckets::for_test();
+        let pages = records
+            .iter()
+            .map(|disposition| {
+                let mut index = ScanIndex::default();
+                if saved {
+                    index.session_account_bindings.insert(
+                        sha256_hex(&["session_owner:v1", "e2-identity-machine", &root]),
+                        SessionAccountBinding {
+                            account_identifier_hash: e2_account(),
+                            workspace_identifier_hash: None,
+                        },
+                    );
+                }
+                let (items, _, failed) = e2_page_prepared(
+                    std::slice::from_ref(&dir),
+                    &support,
+                    &mut index,
+                    Some(&accepted),
+                    |items| {
+                        let item = items
+                            .iter_mut()
+                            .find(|item| item.source_session_id == root)
+                            .unwrap();
+                        item.session_account_evidence =
+                            disposition.map(|disposition| SessionAccountEvidence {
+                                provider: "anthropic",
+                                account_identifier_hash: Some(e2_account()),
+                                provider_workspace_hash: Some("d".repeat(64)),
+                                identity_hash_scheme: "provider-sha256:v1",
+                                evidence_source: "claude_desktop_original:v1",
+                                identity_disposition: Some(disposition),
+                                source_created_at: Some("2026-08-02T05:59:00Z".into()),
+                            });
+                    },
+                );
+                assert!(!failed);
+                for item in &items {
+                    accepted.record(&serde_json::to_value(item).unwrap());
+                }
+                items
+                    .into_iter()
+                    .find(|item| item.source_session_id == root)
+                    .unwrap()
+            })
+            .collect();
+        fs::remove_dir_all(dir).unwrap();
+        pages
+    })
+}
+
+fn e2_record_disposition(item: &SnapshotItem) -> Option<&'static str> {
+    item.session_account_evidence
+        .as_ref()
+        .and_then(|record| record.identity_disposition)
+}
+
+/// The upload body without the Desktop record and the hash over it.
+fn e2_body_without_record(item: &SnapshotItem) -> Value {
+    let mut body = serde_json::to_value(item).unwrap();
+    let fields = body.as_object_mut().unwrap();
+    fields.remove("session_account_evidence");
+    fields.remove("snapshot_fingerprint");
+    body
+}
+
+/// [money] The first requests of a Claude Desktop session use the account in
+/// the Desktop record, with and without an account saved for the session, and
+/// the record stays complete. Usage and cost do not change.
+#[test]
+fn e2_pipeline_first_requests_use_the_desktop_record() {
+    let (a, b) = (e2_account(), "b".repeat(64));
+    let without = e2_desktop_pages(&[None], &b, false, false, false).remove(0);
+    let usage = |item: &SnapshotItem| {
+        (
+            item.request_count,
+            item.input_tokens,
+            item.output_tokens,
+            item.cache_read_tokens,
+            item.cost.clone(),
+        )
+    };
+    for saved in [false, true] {
+        let pages = e2_desktop_pages(&[Some("complete"); 2], &b, false, saved, false);
+        for item in &pages {
+            assert_eq!(
+                e2_source_counts(item),
+                BTreeMap::from([((Some(a.clone()), None), 2), ((Some(b.clone()), None), 2)]),
+                "saved={saved}"
+            );
+            assert_eq!(e2_record_disposition(item), Some("complete"));
+            assert_eq!(item.request_identity_refusals, 0);
+            assert_eq!(usage(item), usage(&without), "saved={saved}");
+        }
+    }
+}
+
+/// [money] The Desktop record changes nothing else in the body when no later
+/// request names another account, when every request has its own telemetry,
+/// when the record is a conflict already, and when a request's telemetry
+/// contradicts itself.
+#[test]
+fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
+    use AccountSource::CarriedBackward;
+    let (a, b) = (e2_account(), "b".repeat(64));
+    for (case, record, later, first_own, contradictory, sent) in [
+        ("one account", "complete", &a, false, false, "complete"),
+        ("own telemetry", "complete", &b, true, false, "conflict"),
+        ("two session ids", "conflict", &b, false, false, "conflict"),
+        ("contradiction", "complete", &b, false, true, "conflict"),
+    ] {
+        let pages = e2_desktop_pages(
+            &[None, Some(record)],
+            later,
+            first_own,
+            false,
+            contradictory,
+        );
+        let [without, with] = &pages[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            e2_body_without_record(with),
+            e2_body_without_record(without),
+            "{case}"
+        );
+        assert_eq!(e2_record_disposition(with), Some(sent), "{case}");
+        assert_eq!(
+            e2_source_counts(with).get(&(Some(later.clone()), Some(CarriedBackward))),
+            (!first_own).then_some(&2),
+            "{case}"
+        );
+    }
+}
+
+/// [money] A session already accepted without the Desktop record moves its
+/// first hour to the record's account at its next upload. In an hour that
+/// also holds the later account the first request is sent without an account.
+/// Usage and cost do not change, and the next upload is the same.
+#[test]
+fn e2_pipeline_accepted_first_hour_moves_to_the_desktop_record() {
+    let (a, b) = (e2_account(), "b".repeat(64));
+    let pages = e2_desktop_pages(
+        &[None, Some("complete"), Some("complete")],
+        &b,
+        false,
+        false,
+        false,
+    );
+    let [first, next, again] = &pages[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        e2_source_counts(first),
+        BTreeMap::from([
+            ((Some(b.clone()), Some(AccountSource::CarriedBackward)), 2),
+            ((Some(b.clone()), None), 2),
+        ])
+    );
+    assert_eq!(
+        e2_source_counts(next),
+        BTreeMap::from([
+            ((Some(a), None), 1),
+            ((None, None), 1),
+            ((Some(b), None), 2),
+        ])
+    );
+    assert_eq!(e2_source_counts(again), e2_source_counts(next));
+    for item in [next, again] {
+        assert_eq!(e2_record_disposition(item), Some("complete"));
+        assert_eq!(
+            (
+                item.request_count,
+                item.input_tokens,
+                item.output_tokens,
+                &item.cost
+            ),
+            (
+                first.request_count,
+                first.input_tokens,
+                first.output_tokens,
+                &first.cost
+            )
+        );
+    }
 }
 
 /// [behaviour] A telemetry row naming no account blocks the carry: it stays

@@ -2061,6 +2061,8 @@ pub(crate) struct ScanEvidence<'a> {
     invalid_logins: BTreeSet<(&'a str, &'a str)>,
     accepted_buckets: Option<&'a AcceptedBuckets>,
     wire_budget: WireBudget<'a>,
+    /// The page's Desktop records as read, before any request was compared.
+    originals: Option<&'a BTreeMap<String, super::SessionAccountEvidence>>,
 }
 
 /// Each request id named by healthy API or trace rows, as its SHA-256, with
@@ -2193,6 +2195,14 @@ impl<'a> ScanEvidence<'a> {
 
     pub(crate) fn with_accepted_buckets(mut self, accepted: Option<&'a AcceptedBuckets>) -> Self {
         self.accepted_buckets = accepted;
+        self
+    }
+
+    pub(crate) fn with_originals(
+        mut self,
+        originals: &'a BTreeMap<String, super::SessionAccountEvidence>,
+    ) -> Self {
+        self.originals = Some(originals);
         self
     }
 
