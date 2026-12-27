@@ -649,8 +649,8 @@ pub(super) enum SavedItem {
     Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inner: bool,
+        #[serde(default, skip_serializing_if = "with_result")]
+        call: ItemCall,
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
@@ -663,8 +663,8 @@ pub(super) enum SavedItem {
     Mcp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inner: bool,
+        #[serde(default, skip_serializing_if = "with_result")]
+        call: ItemCall,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,16 +684,16 @@ pub(super) enum SavedItem {
     Extension {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inner: bool,
+        #[serde(default, skip_serializing_if = "with_result")]
+        call: ItemCall,
         name: String,
         output_chars: u64,
     },
     WebSearch {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         labels: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inner: bool,
+        #[serde(default, skip_serializing_if = "with_result")]
+        call: ItemCall,
         output_chars: u64,
     },
 }
@@ -708,13 +708,12 @@ impl SavedItem {
         }
     }
 
-    /// Ran inside another call, under an id of its own: one call itself.
-    pub(super) fn inner(&self) -> bool {
+    pub(super) fn call(&self) -> ItemCall {
         match self {
-            Self::Command { inner, .. }
-            | Self::Mcp { inner, .. }
-            | Self::Extension { inner, .. }
-            | Self::WebSearch { inner, .. } => *inner,
+            Self::Command { call, .. }
+            | Self::Mcp { call, .. }
+            | Self::Extension { call, .. }
+            | Self::WebSearch { call, .. } => *call,
         }
     }
 
@@ -724,6 +723,22 @@ impl SavedItem {
             Self::Extension { .. } | Self::WebSearch { .. } => CallStatus::Unknown,
         }
     }
+}
+
+/// Which call an item stands for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum ItemCall {
+    /// The call its result answers.
+    #[default]
+    Result,
+    /// Its own, inside another call: counted when its line was read.
+    Counted,
+    /// None: a person's command, or input to a running one.
+    Nobody,
+}
+
+fn with_result(call: &ItemCall) -> bool {
+    *call == ItemCall::Result
 }
 
 fn status_unknown(status: &CallStatus) -> bool {

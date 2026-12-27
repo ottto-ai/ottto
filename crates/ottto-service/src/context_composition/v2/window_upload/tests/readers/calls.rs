@@ -125,11 +125,64 @@ fn a_late_finish_counts_once_without_tokens() {
     let direct = with(command("git status", "late"), "id", json!("call_1"));
     assert_eq!(day(Some(direct)), (before.clone(), tokens.clone()));
 
-    // What a person ran, and input to a running command, is no call.
-    for source in ["user_shell", "unified_exec_interaction"] {
-        let item = ran(with(command("git status", "x"), "source", json!(source)), 2);
-        assert_eq!(day(Some(item)), (before.clone(), tokens.clone()));
+    let search = json!({"type":"Extension","kind":"web.search","results":[],"status":"failed"});
+    let (counted, _) = day(Some(ran(search, 2)));
+    let sums = counted.iter().map(|row| [row.1, row.2]);
+    assert_eq!(sums.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]), [2, 1]);
+}
+
+/// [behaviour] What a person ran, and input to a running command, is no call:
+/// late, and inside a result, where the cell's own call stays. The session
+/// reader's test `codex_finished_commands_count_once_at_every_restart` has
+/// the same sources.
+#[test]
+fn a_command_counts_by_its_source() {
+    for (source, counts) in [
+        (json!("unified_exec_startup"), true),
+        (json!("agent"), true),
+        (Value::Null, true),
+        (json!("later_kind"), true),
+        (json!("user_shell"), false),
+        (json!("unified_exec_interaction"), false),
+    ] {
+        for late in [true, false] {
+            let item = ran(
+                with(command("git status", "clean"), "source", source.clone()),
+                1,
+            );
+            let mut lines = vec![cell(1, "c1"), usage(2, 1, 100, 10, 0)];
+            lines.push(cell_output(4, "c1", &["clean"]));
+            lines.insert(if late { 3 } else { 2 }, inner(3, item));
+            lines.push(usage(5, 2, 200, 0, 0));
+            let own = if late { "other" } else { "exec" };
+            let rows = match (late, counts) {
+                (true, true) => vec![("git status", 1, 0), (own, 1, 0)],
+                (false, true) => vec![("git status", 1, 0)],
+                (_, false) => vec![(own, 1, 0)],
+            };
+            assert_eq!(
+                calls(&both_ways(&lines)).0,
+                expected(&rows),
+                "{source} {late}"
+            );
+        }
     }
+}
+
+/// [behaviour] The turn ends before the cell returned: what had ended counts.
+#[test]
+fn an_item_counts_without_its_result() {
+    let lines = [
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, ran(command("git status", "clean"), 1)),
+        event(4, json!({"type":"turn_aborted"})),
+        usage(5, 2, 200, 0, 0),
+    ];
+    assert_eq!(
+        calls(&both_ways(&lines)).0,
+        expected(&[("git status", 1, 0)])
+    );
 }
 
 /// [behaviour] Six connector calls end one after the other, after their cell
@@ -145,19 +198,23 @@ fn six_late_connector_calls_count_six() {
     lines.push(usage(5, 2, 200, 0, 0));
     lines.push(usage(6, 3, 200, 0, 0));
     let (counted, _) = calls(&both_ways(&lines));
-    assert_eq!(counted, expected(&[("exec", 1, 0), ("notes/search", 6, 0)]));
+    assert_eq!(
+        counted,
+        expected(&[("notes/search", 6, 0), ("other", 1, 0)])
+    );
 }
 
 /// [behaviour] A cell names its command and returns before that ended. The
 /// command counts when it ends, not twice. Lines without an ordinal have no
-/// items, so there the text is the call.
+/// items, so there the text is the call. The result's row keeps all but the call.
 #[test]
 fn a_command_named_in_a_cell_counts_when_it_ends() {
     let day = |ordinal: bool, late: bool| {
         let call = json!({"type":"custom_tool_call","name":"exec","call_id":"c1","input":
             "const r = await tools.exec_command({cmd: \"git status\", workdir: \"/w\"});"});
         let output = json!({"type":"custom_tool_call_output","call_id":"c1","output":[
-            {"type":"input_text","text":"Script running"}]});
+            {"type":"input_text","text":"Warning: truncated output (original token count: 5000)\n\nabc"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")}]});
         let line = |second, payload| {
             let mut line: Value = serde_json::from_str(&item(second, payload)).unwrap();
             if ordinal {
@@ -172,15 +229,20 @@ fn a_command_named_in_a_cell_counts_when_it_ends() {
         lines.push(usage(5, 2, 200, 0, 0));
         lines.push(usage(6, 3, 200, 0, 0));
         let sums = both_ways(&lines);
-        assert!(row(&sums, "git").2[1] > 0);
-        calls(&sums).0
+        let cells = row(&sums, "git").2;
+        assert!(cells[1] > 0 && cells[5] == 1 && cells[6] > 0 && cells[10] == 1);
+        let (counted, mut rest) = calls(&sums);
+        rest.retain(|(_, cells)| cells.iter().any(|n| *n > 0));
+        (counted, rest)
     };
-    assert_eq!(day(true, false), expected(&[("exec", 1, 0)]));
+    let (counted, rest) = day(false, false);
+    assert_eq!(counted, expected(&[("git status", 1, 0)]));
     assert_eq!(
-        day(true, true),
-        expected(&[("exec", 1, 0), ("git status", 1, 0)])
+        day(true, false),
+        (expected(&[("exec", 1, 0)]), rest.clone())
     );
-    assert_eq!(day(false, false), expected(&[("git status", 1, 0)]));
+    let both = expected(&[("exec", 1, 0), ("git status", 1, 0)]);
+    assert_eq!(day(true, true), (both, rest));
 }
 
 /// [behaviour] A cell's command ends while a direct call runs. Each counts on
@@ -223,6 +285,23 @@ fn copied_late_items_add_no_call() {
     let copied = inner(1, ran(command("git status", "late"), 1));
     let own = [usage(2, 10, 100, 10, 0), usage(3, 11, 200, 0, 0)];
     let day = |lines: Vec<String>| read(Source::Codex, lines, true, CopiedMode::BeforeOrdinal(10));
-    let with_copy = [vec![copied], own.to_vec()].concat();
+    let with_copy = [vec![copied.clone()], own.to_vec()].concat();
     assert_eq!(day(with_copy), day(own.to_vec()));
+
+    // Nor do they take the call of a result that is this session's own.
+    let result = cell_output(2, "c1", &["late"]);
+    let mut result: Value = serde_json::from_str(&result).unwrap();
+    result["ordinal"] = json!(10);
+    let lines = [
+        cell(1, "c1"),
+        copied.clone(),
+        copied,
+        own[0].clone(),
+        result.to_string(),
+        own[1].clone(),
+    ];
+    assert_eq!(
+        calls(&day(lines.to_vec())).0,
+        expected(&[("git status", 1, 0)])
+    );
 }

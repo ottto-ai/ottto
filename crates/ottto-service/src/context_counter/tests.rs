@@ -559,6 +559,46 @@ fn naming_the_first_share_preserves_checkpoint_and_wire_bytes() {
     assert_eq!(run(Some(Key::part("a"))), run(None));
 }
 
+/// [money] A call counted apart takes no place among the rows, which decide
+/// where a rounded token lands. Its first request is known once.
+#[test]
+fn a_call_counted_apart_moves_no_token() {
+    let run = |apart: bool| {
+        let mut w = opened_window();
+        if apart {
+            w.call(Key::part("b"), CallStatus::Failed);
+        }
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(100), Some(0), None));
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        let shares = [(Key::part("a"), 1), (Key::part("b"), 1)];
+        w.tool_result(shares, CallStatus::Ok, None, false, 0);
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(101), Some(0), None));
+        w.tool_result([(Key::part("b"), 1)], CallStatus::Ok, None, false, 0);
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(102), None, None));
+        w.close();
+        w.drain().remove(0)
+    };
+    let (mut with, mut without) = (run(true), run(false));
+    let b = Key::part("b");
+    let counted = *with.cells(1, &b, &None);
+    assert_eq!((counted[CALLS], counted[FAILED], counted[FIRST]), (2, 1, 2));
+    let plain = *without.cells(1, &b, &None);
+    assert_eq!((plain[CALLS], plain[FAILED], plain[FIRST]), (1, 0, 4));
+    let cells = with.cells(1, &b, &None);
+    for slot in [CALLS, FAILED, FIRST] {
+        cells[slot] = plain[slot];
+    }
+    let rows = |day: DaySums| {
+        let mut rows = day.wire_rows();
+        rows.sort_by_key(|row| format!("{:?}", row.1));
+        json!(rows)
+    };
+    assert_eq!(rows(with), rows(without));
+}
+
 #[test]
 fn separate_call_key_keeps_growth_exact_across_save_and_drain() {
     let run = |call: Option<Key>| {
