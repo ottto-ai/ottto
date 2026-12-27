@@ -999,13 +999,9 @@ fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
     let refusal = offered.progress.permanent_rejections.get_mut(&fingerprint);
     refusal.unwrap().reoffer = None;
     offered.progress.save(&offered.progress_path).unwrap();
-    assert!(pipeline.cycle(t1 + 600).result.is_ok());
+    let later = pipeline.cycle(t1 + 600).result;
+    assert!(later.is_err(), "the debt still fails the pass");
     assert_eq!(pipeline.server.offered().len(), 2, "nothing was offered");
-    assert_eq!(
-        pipeline.server.last_terminal()["last_error_code"],
-        "server_error",
-        "the pass is still unsettled"
-    );
     assert!(sent_now(), "and the time moves");
 }
 

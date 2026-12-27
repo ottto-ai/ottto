@@ -2041,6 +2041,10 @@ pub(super) fn finish_sync_source(
         },
     )?;
 
+    // A refusal for good is an answer, and a hold keeps its own reason. A
+    // conflict retained under such a refusal can wait a day or more for its
+    // next offer, so only what this pass offered counts. The report below still fails the pass for it.
+    super::note_all_sent(source, Some(!left_for_later && !refused_for_now));
     report_and_arm(
         &env,
         &upload_progress,
@@ -2048,12 +2052,7 @@ pub(super) fn finish_sync_source(
         &scan_result,
         walk_idle_pass,
         end,
-    )?;
-    // A refusal for good is an answer, and a hold keeps its own reason. A
-    // conflict retained under such a refusal can wait a day or more for its
-    // next offer, so only what this pass offered counts.
-    super::note_all_sent(source, Some(!left_for_later && !refused_for_now));
-    Ok(())
+    )
 }
 
 /// The state a failed upload's terminal receipt carries, and the context its
