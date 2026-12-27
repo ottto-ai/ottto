@@ -37,14 +37,19 @@ fn began(first: FirstRead) -> (Index, ParseState) {
 }
 
 pub(super) fn open(index: &mut Index, first: FirstRead) -> ParseState {
+    let state = open_first(index, Some(first));
+    assert_eq!(state.counts[0].start, 0);
+    state
+}
+
+fn open_first(index: &mut Index, first: Option<FirstRead>) -> ParseState {
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(first), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, first, 1, 100)
         .unwrap();
-    assert_eq!(state.counts[0].start, 0);
     state
 }
 
@@ -462,5 +467,69 @@ fn a_days_totals_are_the_same_with_names_from_part_way() {
         assert!(json!(mixed).to_string().contains("late_tool"));
         assert_eq!(named.head, mixed.head);
         assert_eq!(by_type(&named), by_type(&mixed));
+    }
+}
+
+/// Where counting starts in a file of 30 bytes that is read for the first time.
+pub(super) fn start_in(gate: &Gate, first: Option<FirstRead>) -> u64 {
+    let mut index = Index::new(0);
+    index.gate = gate.clone();
+    open_first(&mut index, first).counts[0].start
+}
+
+/// Counting for "a" begins with the clock `ahead` of noon. After `change`,
+/// the clock reads noon and counting for "b" begins at `begins`.
+fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
+    for source in SOURCES {
+        let support = ScratchDir::new("count-start");
+        let dir = state_dir(&support);
+        fs::create_dir_all(&dir).unwrap();
+        install(&dir, source, 0, true).unwrap();
+        write_json(&dir.join(CLOCK_FILE), &ClockMark { nanos: NOON }).unwrap();
+        let at_noon = |destination| Hint {
+            at: NOON,
+            ..hint(destination, 12)
+        };
+        let gate = refresh_at(&dir, source, NOON + ahead, at_noon("a"));
+        assert_eq!(gate.since_nanos, NOON + ahead);
+        change(&dir, source);
+        let gate = refresh_at(&dir, source, NOON, at_noon("b"));
+        assert_eq!(gate.since_nanos, begins, "{source:?}");
+        assert_eq!(start_in(&gate, Some(Born(begins - 1))), 30);
+        assert_eq!(start_in(&gate, Some(Born(begins))), 0);
+        // The same destination keeps its beginning.
+        let gate = refresh_at(&dir, source, NOON + 48 * HOUR, at_noon("b"));
+        assert_eq!(gate.since_nanos, begins);
+    }
+}
+
+#[test]
+fn a_new_destination_counts_from_the_highest_saved_clock() {
+    let change = |dir: &Path, _| change_account(dir);
+    counts_from(HOUR, NOON + HOUR, change);
+    // At most a day after the server's time, also without a readable mark.
+    counts_from(48 * HOUR, NOON + 24 * HOUR, change);
+    counts_from(HOUR, NOON + 24 * HOUR, |dir, _| {
+        change_account(dir);
+        let mark = dir.join(CLOCK_FILE);
+        fs::remove_file(&mark).unwrap();
+        std::os::unix::fs::symlink(CLOCK_FILE, &mark).unwrap();
+    });
+}
+
+#[test]
+fn a_new_record_counts_from_the_highest_saved_clock() {
+    counts_from(HOUR, NOON + HOUR, |dir, source| {
+        fs::remove_file(install_path(dir, source.label())).unwrap();
+    });
+}
+
+#[test]
+fn a_file_born_after_the_clock_is_counted_from_its_end() {
+    let (index, _) = began(Born(NOON));
+    let at = |nanos: i64| std::time::UNIX_EPOCH + Duration::from_nanos(nanos as u64);
+    let now = NOON + HOUR;
+    for (birth, start) in [(NOON, 0), (now, 0), (now + 1_000, 30), (NOON - 1_000, 30)] {
+        assert_eq!(start_in(&index.gate, born(at(birth), at(now))), start);
     }
 }

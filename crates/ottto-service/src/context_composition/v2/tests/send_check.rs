@@ -23,7 +23,8 @@ struct Pass {
     credential: &'static str,
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
-    session_days: usize,
+    /// The bodies with session days, in the order sent.
+    session_days: Vec<Value>,
     /// The days of every session day body, in the order sent.
     days_sent: Vec<String>,
     /// Uploads fail.
@@ -58,11 +59,11 @@ impl Uploader for Pass {
         !self.paused.get()
     }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
-        self.session_days += 1;
         let body: Value = serde_json::from_slice(body)?;
         let units = body["units"].as_array().unwrap().iter();
         self.days_sent
             .extend(units.map(|unit| unit["day"].as_str().unwrap().to_owned()));
+        self.session_days.push(body);
         anyhow::bail!("not answered")
     }
     fn daily_names(&self) -> DailyNames {
@@ -178,7 +179,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         credential: account,
         signed_in: signed_in.clone(),
         sent: Vec::new(),
-        session_days: 0,
+        session_days: Vec::new(),
         days_sent: Vec::new(),
         refuse: false,
         pause_after: None,
@@ -258,7 +259,8 @@ fn change_during_a_pass(source: Source) {
 
     assert_eq!(pass.sent[0].signed_in, "a");
     assert_eq!(has(&pass.sent[0].body, 1, BEFORE), (true, true));
-    assert_eq!(pass.session_days, 0, "session days check the account again");
+    let days = pass.session_days.len();
+    assert_eq!(days, 0, "session days check the account again");
     let late: Vec<_> = pass.sent[1..]
         .iter()
         .map(|sent| {
@@ -308,7 +310,7 @@ fn pause_during_a_pass(source: Source) {
     pass.pause_after = Some(1);
     run_pass(&env, source, 0, "device-a", &mut pass);
     assert_eq!((pass.sent.len(), pass.attempts), (1, 1));
-    assert_eq!(pass.session_days, 0);
+    assert!(pass.session_days.is_empty());
     let named = |pass: &Pass| {
         [BEFORE, AFTER].map(|word| pass.sent.iter().any(|sent| has(&sent.body, 0, word).1))
     };
@@ -841,6 +843,7 @@ fn codex_starts_again_when_switched_back() {
 }
 
 mod counts;
+mod first_read;
 mod lists_first_day;
 mod names_day;
 mod names_from_day;

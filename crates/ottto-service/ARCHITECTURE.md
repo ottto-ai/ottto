@@ -1465,7 +1465,12 @@ Both products share one wall-clock high-water mark in `v2/wall-clock.json`.
 At each due pass start, around each hint fetch and before confirmation, the
 worker samples the Mac's clock. Under the composition directory lock, it
 saves each rise immediately by syncing a temporary file, renaming it
-and syncing the directory. The stored mark never decreases. Legacy install
+and syncing the directory. The stored mark never decreases. When counting
+begins for a destination, the worker caps the mark in memory at the hint's
+server time plus 24 hours; an unknown or unreadable mark counts as that limit.
+Counting begins at the later of this value and the Mac's current time. Where a
+file's birth time decides whether it counts from its first line, that time must
+not be before this beginning or after the clock at the first read. Legacy install
 and run marks are ignored. With no mark or temporary file, the worker
 checks both products' install records and indexes for counting history
 under the same lock. A counting era in either index rules out first use.
