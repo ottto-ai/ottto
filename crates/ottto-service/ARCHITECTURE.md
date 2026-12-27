@@ -1665,17 +1665,18 @@ Prepare, finish, server minima, upload backoff and background QoS still apply.
 During a first backfill (not a replay revision bump), a Codex page that spent a byte budget with
 work still queued also requests a paced pass.
 While destination bootstrap is pending, runnable bounded-walk work or an owed clean follow-up
-keeps the same first-import pacing, on AC and on battery. With no such work, bodies the server
-refused until it knows their account ask for a pass when the first may be sent again, at most
-five times in a row without an accepted upload; then they wait for ordinary cadence. Every request made during the first import
-carries the first-import flag, so on AC its pages keep the thread's ordinary QoS instead of
-background; battery and steady-state passes stay at background. When a source first sees an
-upload destination while its first import there is owed, it requests one such paced pass at once
-instead of waiting out the tier it carried from before. The request uses the
-index after upload settlement, including a first offer's final-page conflict. Metadata-only
+keeps the same first-import pacing, on AC and on battery. With no such work, sessions the server
+refused until it knows their account ask for a pass when the first may be sent again. They ask at
+most five times in a row; an accepted upload starts the count again. Then they wait for ordinary
+cadence. Every request made during the first import carries the first-import flag, so on AC its
+pages keep the thread's ordinary QoS instead of background; battery and steady-state passes stay
+at background. When a source first sees an upload destination while its first import there is
+owed, it requests one paced pass at once, on battery at the ordinary battery gap, instead of
+waiting out the tier it carried from before. The request uses the index after upload settlement, including a first offer's final-page conflict. Metadata-only
 retention, decode holds and unchanged held or conflicted debt grant no follow-up urgency;
 queued unblocked siblings can still advance. Terminal-unhealthy walks use the scanner's own
-retry eligibility. An AC request already issued may wake once after unplugging. Clean retirement or bootstrap completion ends this request.
+retry eligibility. An AC request already issued may wake once after unplugging. Clean retirement
+or bootstrap completion ends this request.
 
 All scan-index saves use SQLite. A bound route with no published native store
 publishes an empty graph at generation zero. The bounded fence sniff

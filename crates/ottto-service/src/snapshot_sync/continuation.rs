@@ -219,7 +219,7 @@ pub(super) fn request_on_destination_change(
         changed
     });
     if changed {
-        with_source_cadence(source, |cadence| cadence.account_wait_passes = 0);
+        with_source_cadence(source, SourceCadence::clear_account_wait);
     }
     if !changed || resident_pacing(power, None).is_none() || !bootstrap_pending() {
         return false;
@@ -227,6 +227,21 @@ pub(super) fn request_on_destination_change(
     let first_import = power == PlatformState::Allowed;
     request_resident_scan_on_power(source, first_import, power, None, Duration::ZERO);
     true
+}
+/// How long until the early pass that sessions waiting for their account ask
+/// for. Without power for one, nothing is asked for and no try is spent.
+pub(super) fn account_wait(
+    source: SnapshotSource,
+    waiting: bool,
+    accepted: u64,
+    power: PlatformState,
+) -> Option<Duration> {
+    let waiting = waiting && resident_pacing(power, None).is_some();
+    let now = super::current_unix_seconds();
+    with_source_cadence(source, |cadence| {
+        cadence.retry_account_wait(waiting, accepted, now)
+    })
+    .flatten()
 }
 #[cfg(test)]
 pub(super) fn request_resident_scan(source: SnapshotSource, first_import: bool) {
