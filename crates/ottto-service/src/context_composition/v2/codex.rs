@@ -334,9 +334,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         w.note_time(ts_ms);
         if compacted {
             let history = payload.replacement_history.elements().unwrap_or_default();
-            tool_list(w, history, labels, Source::Codex, &Connectors::new());
+            tool_list(w, history, labels, Source::Codex, &Connectors::default());
         } else if payload_type == "additional_tools" {
-            tool_list(w, [view.payload], labels, Source::Codex, &Connectors::new());
+            tool_list(
+                w,
+                [view.payload],
+                labels,
+                Source::Codex,
+                &Connectors::default(),
+            );
         }
     }
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());

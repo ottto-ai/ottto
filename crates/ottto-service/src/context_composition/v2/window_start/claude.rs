@@ -481,7 +481,7 @@ impl Starts {
             parts: Parts::default(),
             labels: false,
             skills_named: true,
-            servers: Connectors::new(),
+            servers: Connectors::default(),
             calls: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
@@ -1002,10 +1002,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             }
         })?;
         if names_servers && att == Att::Notes {
-            connectors::learn(
-                &mut self.servers,
-                &serde_json::from_str(raw).unwrap_or_default(),
-            );
+            let update = serde_json::from_str(raw).unwrap_or_default();
+            self.servers.learn(&update);
         }
         Some(())
     }

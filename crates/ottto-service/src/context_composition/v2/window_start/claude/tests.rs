@@ -339,7 +339,8 @@ fn kept_calls_and_results_go_by_their_tool() {
         for (call_labels, result_labels) in [(true, true), (false, true), (true, false)] {
             let mut file = File::default();
             let id = "1a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f";
-            (file.connectors).insert(id.into(), Some("claude_ai_Slack".into()));
+            file.connectors.learn(&json!({"addedNames":[id],
+                "addedBlocks":[format!("## {id}\nThis connector is named \"Slack\".")]}));
             file.starts.open(true);
             for (line, labels) in lines.iter().zip([true, call_labels, result_labels, true]) {
                 file.feed_as(&line.to_string(), Some(labels));

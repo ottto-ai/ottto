@@ -1101,7 +1101,7 @@ fn attachment(
         && connectors::written_by(outer.as_ref().and_then(|v| v.version.str()).as_deref())
         && let Some(record) = out.counting_record(&mut state.counts, copied)
     {
-        connectors::learn(&mut record.connectors, &att);
+        record.connectors.learn(&att);
     }
     let counting = weighs_text(out.counter(state, copied));
     let rendered = outer

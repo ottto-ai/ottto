@@ -1,5 +1,6 @@
 //! One synthetic Claude file through the session-day and folder senders.
 use super::*;
+use crate::context_composition::v2::connectors::Connectors;
 use crate::start_token_meter::{count_claude, with_test_lend};
 use window_upload::tests::{change_account, decode_columns, logout, typed_settings};
 
@@ -223,7 +224,9 @@ fn two_ids_with_one_name_are_one_connector() {
         assert_eq!(rows[0][1], TOOL);
     }
     let tools = unit["tools"].as_array().unwrap();
-    assert!(!tools.is_empty() && tools.iter().all(|tool| tool[0] == TOOL));
+    assert!(tools.iter().all(|tool| tool[0] == TOOL));
+    // One definition for each id: the second id's is not taken for the first's.
+    assert_eq!(tools.iter().map(|r| r[2].as_u64().unwrap()).sum::<u64>(), 2);
     assert_eq!((s.calls(TOOL), s.calls(OTHER)), (3, 0));
     assert!(s.receiver.daily.last().unwrap()["parts"]
         .to_string()
@@ -247,13 +250,14 @@ fn two_ids_with_one_name_are_one_connector() {
 
 /// [behaviour] A session that logs connectors by id counts exactly like the
 /// same session of a terminal, which logs them by name: every row, share and
-/// definition, beside other text of the same replies.
+/// definition, beside other text of the same replies. What a call weighs does
+/// not depend on the name: short names change nothing but the names.
 #[test]
 fn ids_count_like_a_terminal_session() {
     const LAST: &str = "claude_ai_SilverHarborOfTheEastBay";
     assert_eq!((SERVER.len(), LAST.len()), (ID.len(), 34));
     let last = format!("{LAST}ss");
-    let day = |servers: [&str; 2]| {
+    let day = |servers: [&str; 2], named: [&str; 2]| {
         let mut s = Session::new();
         let [a, b] = servers;
         let tools =
@@ -266,8 +270,8 @@ fn ids_count_like_a_terminal_session() {
             .unwrap()
             .insert(1, text);
         s.append(vec![
-            note(ID, NAME),
-            note(SECOND, &last["claude_ai_".len()..]),
+            note(ID, &named[0]["claude_ai_".len()..]),
+            note(SECOND, &named[1]["claude_ai_".len()..]),
             json!({"type":"api-request-shape","shape":{"tools":tools}}),
             reply(2, &[(b, "send")]),
             result(2, 1),
@@ -288,7 +292,12 @@ fn ids_count_like_a_terminal_session() {
         s.env.cleanup();
         seen
     };
-    assert_eq!(day([ID, SECOND]), day([SERVER, &last]));
+    let named = day([ID, SECOND], [SERVER, &last]);
+    assert_eq!(named, day([SERVER, &last], [SERVER, &last]));
+    let short = json!(named).to_string().replace(SERVER, "claude_ai_C");
+    let short = short.replace(&last, "claude_ai_S");
+    let other = day([ID, SECOND], ["claude_ai_C", "claude_ai_S"]);
+    assert_eq!(short, json!(other).to_string());
 }
 
 /// [behaviour] The start's own text goes before the file's earlier notes. Two
@@ -362,7 +371,9 @@ fn only_the_files_own_notes_name_and_a_definition_loads_once() {
     let window = unhashed.counts[0].window.as_mut().unwrap();
     let tools = shape["shape"].to_string();
     let tools = Raw(Some(serde_json::from_str(&tools).unwrap()));
-    let known = [(ID.into(), Some(SERVER.into()))].into();
+    let mut known = Connectors::default();
+    known.learn(&note(ID, NAME)["attachment"]);
+    assert!(!format!("{known:?}").contains(NAME));
     file::tool_list(window, [tools], true, SOURCE, &known);
     let loaded = json!(window)["tools"].clone();
     assert_eq!(
@@ -414,17 +425,25 @@ fn an_early_note_gives_no_name() {
 }
 
 /// [privacy] Labels off erase the names of a session that has no reply yet,
-/// without a new line in its file.
+/// without a new line in its file, also when the pass that read them stopped
+/// before it saved its index.
 #[test]
 fn labels_off_reach_a_session_without_a_day() {
-    let mut s = Session::new();
-    s.append(vec![note(ID, NAME)]);
-    assert!(json!(s.saved().counts).to_string().contains(NAME));
-    s.receiver.labels = false;
-    s.env.run(SOURCE, base_now(), Some(&mut s.receiver));
-    assert!(!json!(s.saved().counts).to_string().contains(NAME));
-    assert!(s.receiver.posts.is_empty());
-    s.env.cleanup();
+    for stopped in [false, true] {
+        let mut s = Session::new();
+        harvest::tests::set_crash_after(stopped.then_some(1));
+        s.append(vec![note(ID, NAME)]);
+        harvest::tests::set_crash_after(None);
+        assert!(json!(s.saved().counts).to_string().contains(NAME));
+        s.receiver.labels = false;
+        s.env.run(SOURCE, base_now(), Some(&mut s.receiver));
+        assert!(!json!(s.saved().counts).to_string().contains(NAME));
+        let erased = json!(s.saved());
+        s.env.run(SOURCE, base_now(), Some(&mut s.receiver));
+        assert_eq!(json!(s.saved()), erased);
+        assert!(s.receiver.posts.is_empty());
+        s.env.cleanup();
+    }
 }
 
 /// [privacy] After a sign-out, or a switch to another account, calls need a

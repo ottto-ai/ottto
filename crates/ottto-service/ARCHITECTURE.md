@@ -1436,14 +1436,14 @@ logged under an id is read as the same tool of that named server, so its call,
 its result and its daily totals count like those of a terminal session, and a
 loaded definition goes by the same name. The name is fixed at the call. A
 definition keeps its first name until a compaction. Two ids with one name are
-one server. Without a name, with one that cannot be sent, or with one that reads
-as a public connector, the row keeps the words it has for an id. The table stays
-on this Mac. It empties when labels are turned off or the first day that may be
-named moves past a line that gave a name, and a new count starts without one.
-Labels turned off reach a folder with a table even when it has no session day
-(`Index::window_masks`). No id is sent: a start holds it only until the walk
-ends, where every part takes its name or none (`Walk::name_parts`). A skill
-that a connector serves has no name.
+one server. Without a name, with one that cannot be sent, or with a tool whose
+name reads as a public product's, the row keeps the words it has for an id. The
+table stays on this Mac. It empties when labels are turned off or the first day
+that may be named moves past a line that gave a name, and a new count starts
+without one. Labels turned off reach a folder with a table even when it has no
+session day (`Index::window_masks`). No id is sent: a start holds it only until
+the walk ends, where every part takes its name or none (`Walk::name_parts`). A
+skill that a connector serves has no name.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

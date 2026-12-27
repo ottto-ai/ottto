@@ -1092,9 +1092,7 @@ pub(super) fn heap(records: &[Record]) -> usize {
         }
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.starts.heap_bytes();
-        for (id, name) in &r.connectors {
-            bytes += 64 + id.len() + name.as_deref().map_or(0, str::len);
-        }
+        bytes += r.connectors.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -1364,7 +1362,7 @@ impl Index {
                 turn_model_missing: false,
                 window: from_zero.then(|| Box::new(Window::file_start())),
                 starts: Saved::default(),
-                connectors: Connectors::new(),
+                connectors: Connectors::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,

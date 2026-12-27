@@ -163,6 +163,9 @@ fn reconcile_pins(
             {
                 index.owed_windows.insert(scope_id.clone());
             }
+            if (checkpoint.parse.counts.iter()).any(|r| !r.connectors.is_empty()) {
+                index.window_masks.entry(scope_id.clone()).or_default();
+            }
             let Some(pin) = index.files.get_mut(&key) else {
                 // Committed by a run that stopped before saving its pins:
                 // reading goes on from the checkpoint, in this scope.
