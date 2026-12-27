@@ -1032,13 +1032,9 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        let looked = upload_other_scopes(
+        upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
-        if looked && !incomplete && !stats.receipt_unread {
-            let waiting = stats.windows.get("uploads_start_lost").copied();
-            stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
-        }
         let upload_clock = || {
             #[cfg(test)]
             if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
@@ -1110,7 +1106,7 @@ fn process_scope(
     let mut scope = if let Some(day) = reset {
         // Finish moving any files left by a crash after the reset marker.
         let label = format!("{}-{day}", scope_file_stem(source, scope_id));
-        if set_scope_aside(run, source, scope_id, &path, &label, stats).is_err() {
+        if set_aside(&run.state_dir, &label, &scope_files(&path)).is_err() {
             stats.scopes_failed += 1;
             return None;
         }
@@ -1123,10 +1119,7 @@ fn process_scope(
         match load_scope(&path, source, scope_id) {
             Ok(Some(scope)) => scope,
             Ok(None) if !known => {
-                if forget_upload(run, source, scope_id, stats).is_err() {
-                    stats.scopes_failed += 1;
-                    return None;
-                }
+                forget_upload(&run.state_dir, source, scope_id);
                 Scope::new(scope_id, info)
             }
             _ => {
@@ -1469,7 +1462,7 @@ fn quarantine_scope(
         &today,
     )
     .inspect(|bytes| stats.state_bytes += bytes);
-    if marked.is_err() || set_scope_aside(run, source, scope_id, path, &label, stats).is_err() {
+    if marked.is_err() || set_aside(&run.state_dir, &label, &scope_files(path)).is_err() {
         stats.scopes_failed += 1;
     }
     for pin in index
@@ -1488,22 +1481,6 @@ fn quarantine_scope(
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     clear_scope_tracking(index, scope_id);
     stats.scopes_quarantined += 1;
-}
-
-/// Move a folder's saved state aside. A start its receipt names stays.
-fn set_scope_aside(
-    run: &Run,
-    source: Source,
-    scope_id: &str,
-    path: &Path,
-    label: &str,
-    stats: &mut SourceStats,
-) -> std::io::Result<()> {
-    let receipt = super::upload::ack_path(&run.state_dir, source, scope_id);
-    let kept = keep_start(&receipt, stats)?;
-    let mut files = scope_files(path);
-    files.retain(|file| !kept || *file != receipt);
-    set_aside(&run.state_dir, label, &files)
 }
 
 fn scope_quarantine_marker(state_dir: &Path, source: Source, scope_id: &str) -> PathBuf {
@@ -1953,38 +1930,9 @@ fn read_file(
 }
 
 /// A new or fallen-back scope: drop the upload acknowledgment so every day
-/// it holds is sent. A start it names stays.
-fn forget_upload(
-    run: &Run,
-    source: Source,
-    scope_id: &str,
-    stats: &mut SourceStats,
-) -> std::io::Result<()> {
-    let receipt = super::upload::ack_path(&run.state_dir, source, scope_id);
-    if !keep_start(&receipt, stats)? {
-        let _ = fs::remove_file(receipt);
-    }
-    Ok(())
-}
-
-/// The folder of this receipt starts over. A receipt that names a start stays,
-/// so that a lost start still shows, with nothing received by it: `true`. Any
-/// other, also one that cannot be read, is the caller's to remove. After an
-/// error it still counts the old days as received, so the folder must wait.
-fn keep_start(receipt: &Path, stats: &mut SourceStats) -> std::io::Result<bool> {
-    let saved = super::upload::UploadAck::load(receipt).ok().flatten();
-    let Some(ack) = saved.filter(super::upload::UploadAck::names_start) else {
-        return Ok(false);
-    };
-    // Not saved again when it already holds nothing.
-    if ack.generation != 0 || !ack.windows.is_empty() {
-        let start = super::upload::UploadAck {
-            destination: ack.destination,
-            ..Default::default()
-        };
-        stats.record_ack(window_upload::save_receipts(&start, receipt)?);
-    }
-    Ok(true)
+/// it holds is sent.
+fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
+    let _ = fs::remove_file(super::upload::ack_path(state_dir, source, scope_id));
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
@@ -2009,15 +1957,11 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
         UploadOutcome::Unchanged => stats.upload_unchanged += 1,
         UploadOutcome::Failed => stats.upload_failed += 1,
     }
-    if result.start_lost {
-        stats.count("uploads_start_lost", 1);
-    }
     if result.receipt_unread {
-        stats.receipt_unread = true;
         stats.count("receipt_unread", 1);
     }
     // Only a start whose first day has come leaves a folder out this way: before
-    // that day, and with an unclear start, no folder is looked at.
+    // that day no folder is looked at.
     stats.upload_left_no_day += u64::from(result.left_no_day);
     stats.upload_dropped_non_v2 += result.dropped_non_v2;
     stats.upload_dropped_unsafe += result.dropped_unsafe;
@@ -2025,7 +1969,7 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
 
 /// Scopes not read in this run: retry an unacknowledged change, or refresh
 /// a week-old upload. A scope no pin named for `KEEP_DAYS` is left alone.
-/// Whether the scopes were looked at: not before the start's first day.
+/// None is looked at before the start's first day, or in a pass that waits.
 fn upload_other_scopes(
     run: &Run,
     source: Source,
@@ -2034,13 +1978,11 @@ fn upload_other_scopes(
     target: &mut UploadTarget,
     window: Window,
     stats: &mut SourceStats,
-) -> bool {
-    // Until the start's first day, and in a pass that waits, each folder's
-    // receipt only remembers the start.
-    let waits = target.uploader.daily_names() == DailyNames::Wait
-        || target.start.is_some_and(|first| first > window.today);
-    if target.start.map_or(waits, |first| first == Day::MAX) {
-        return false;
+) {
+    if target.uploader.daily_names() == DailyNames::Wait
+        || target.start.is_some_and(|first| first > window.today)
+    {
+        return;
     }
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
@@ -2055,18 +1997,6 @@ fn upload_other_scopes(
             count_upload(source, UploadResult::unread(), stats);
             continue;
         };
-        if target.start_lost(saved.as_ref()) {
-            // Not loaded: it waits for a new sign-in.
-            stats.count("uploads_start_lost", 1);
-            continue;
-        }
-        if waits {
-            let begun = target.start_to_remember(saved.as_ref());
-            if let Some(Ok(write)) = begun.map(|ack| ack.save(&ack_path)) {
-                stats.record_ack(write);
-            }
-            continue;
-        }
         let ack = saved.filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
@@ -2103,5 +2033,4 @@ fn upload_other_scopes(
         );
         count_upload(source, result, stats);
     }
-    !waits
 }

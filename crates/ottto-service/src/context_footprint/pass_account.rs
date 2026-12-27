@@ -9,7 +9,6 @@
 
 use crate::snapshots::SnapshotSource;
 use ottto_core::LocalDeviceBinding;
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
@@ -36,14 +35,13 @@ pub(crate) struct PassAccount {
     device: LocalDeviceBinding,
     /// The signed-in organization and user ids.
     signed_in: (Option<String>, Option<String>),
-    /// The days this account takes when it started here without its earlier
-    /// history: from the first whole UTC day after that start to the day
-    /// the pass began on, by this Mac's clock (a use dated later was not
-    /// recorded by a clock that agrees with it, and a use made while the
-    /// pass runs waits for the next one). `None`: it takes every day. A start that
-    /// was saved but cannot be read, or was saved for another user, takes no
-    /// day.
-    days: Option<RangeInclusive<UtcDay>>,
+    /// The first whole UTC day after this account's start, when it started
+    /// here without its earlier history. `None`: it takes every day.
+    first: Option<UtcDay>,
+    /// The day the pass began on, by this Mac's clock: the last one a start
+    /// lets go. A use dated later was not recorded by a clock that agrees
+    /// with it, and a use made while the pass runs waits for the next one.
+    today: UtcDay,
     /// The last sign-in brought this Mac's whole history.
     full: bool,
     /// Set by the first check that fails: the pass sends nothing after it,
@@ -64,51 +62,44 @@ impl PassAccount {
         now: OffsetDateTime,
     ) -> Self {
         let signed_in = signed_in();
-        // A start file that is a link to nothing counts as one that cannot
-        // be read, not as "nothing saved".
-        let saved = crate::backfill::load_backfill_state_for_send(support_dir);
-        let first = crate::context_composition::saved_start(&saved, signed_in.1.as_deref());
+        let saved = crate::backfill::load_backfill_state(support_dir);
         Self {
             device: device.clone(),
             signed_in,
-            days: first.map(|first| first..=now.date().to_julian_day()),
+            first: saved.start(None).map(crate::backfill::first_whole_day),
+            today: now.date().to_julian_day(),
             full: saved.claim_backfill_policy_full,
             left: AtomicBool::new(false),
         }
     }
 
+    /// Goes by the start the server names too: the later of the two counts.
+    pub(crate) fn not_before(mut self, named: Option<OffsetDateTime>) -> Self {
+        self.first = self.first.max(named.map(crate::backfill::first_whole_day));
+        self
+    }
+
     /// Whether a use on `day` is this account's. A use with no known day is
     /// only when the account takes every day.
     pub(crate) fn takes(&self, day: Option<UtcDay>) -> bool {
-        match &self.days {
-            None => true,
-            Some(days) => day.is_some_and(|day| days.contains(&day)),
-        }
+        self.first
+            .is_none_or(|first| day.is_some_and(|day| (first..=self.today).contains(&day)))
     }
 
     /// Whether this Mac's whole history is this account's: a known person,
-    /// whose sign-in brought it, and no start saved.
+    /// whose sign-in brought it, and no start.
     pub(crate) fn takes_whole_history(&self) -> bool {
-        self.full && self.days.is_none() && self.signed_in.1.is_some()
+        self.full && self.first.is_none() && self.signed_in.1.is_some()
     }
 
-    /// What the pass's log line says about the saved start, for the check
+    /// What the pass's log line says about the account's start, for the check
     /// after an install: how many went (`sent`), how many the start left out
-    /// (`left_no_day`), whether nothing can go because the start is unclear,
-    /// and the first day that goes when one is known. An unclear start is a
-    /// first day that is no date, as in the daily context upload's line. It
-    /// leaves everything out, which its own field says once: the count is
-    /// then 0. Counts and that one date only.
+    /// (`left_no_day`), and the first day that goes when there is a start.
+    /// Counts and that one date only.
     pub(crate) fn log_fields(&self, prefix: &str, sent: usize, left_no_day: usize) -> String {
-        let first = self.days.as_ref().map(|days| *days.start());
-        let day = first.and_then(|day| time::Date::from_julian_day(day).ok());
-        let unclear = first.is_some() && day.is_none();
-        let left_no_day = if unclear { 0 } else { left_no_day };
-        let mut fields = format!(
-            "{prefix}_sent={sent} {prefix}_left_no_day={left_no_day} {prefix}_start_unclear={}",
-            u8::from(unclear)
-        );
-        if let Some(day) = day {
+        let mut fields = format!("{prefix}_sent={sent} {prefix}_left_no_day={left_no_day}");
+        let day = self.first.map(time::Date::from_julian_day);
+        if let Some(Ok(day)) = day {
             fields.push_str(&format!(" {prefix}_start_day={day}"));
         }
         fields

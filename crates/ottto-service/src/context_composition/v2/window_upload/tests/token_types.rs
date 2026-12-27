@@ -113,7 +113,6 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
             index.gate.fresh_hint = fresh;
             let sender = Sender {
                 start: None,
-                destination: "",
                 gate: &index.gate,
                 build: "test",
                 folders: None,
