@@ -831,7 +831,7 @@ advance returns the participants, and finish asks each for a paced pass. The cen
 cannot complete while deferred files are queued, so bootstrap completion follows the
 final tier. While the destination is in the final tier, paced requests carry
 `first_import = false`: those passes run at background QoS at the unchanged
-`PACED_AC`/`PACED_BATTERY` pace, while tiers 1 to 30 keep first-import QoS on AC.
+first-import pace, while tiers 1 to 30 keep first-import QoS on AC.
 `first_read_cutoff` keeps meaning 60 days; `tier_ready_cutoff` reports the highest
 completed tier that the source also finished on its own pass (`finished`, which a
 stop forgets), so a late, resumed or recovered source claims nothing until it
@@ -1548,15 +1548,18 @@ followed by a backward clock step, can also expose that one line's tool
 name on a deferred first read. With the clock more than a day fast, a line
 dated beyond the confirmation cap can become readable after correction.
 
-A line may contribute custom tool names only if dated at or after both
-the server timestamp and the saved confirmation, and no later than the
-Mac's time at read. Missing or invalid times mask
+A line may contribute custom tool names only while labels are on and
+confirmed, and only if dated no later than the Mac's time at read. With
+names for every day it may have any earlier date. With a first day for
+names it must be dated from that day on and at or after the moment counting
+began here. Missing or invalid times mask
 the line. Open calls and Codex inner items save their
 line's label permission separately from composition classification. A result
 can use a custom name only if the call, any contributing inner item and the
 result all qualify. Missing checkpoint permissions default to masked.
 Before reading or freezing a projection, a change or missing value in
-either timestamp permanently masks those names in accumulated
+either timestamp, or a first day that no longer allows the earliest named
+line, permanently masks those names in accumulated
 counts and open windows. Listed connectors retain a public provider ID
 when masked. Each open window keeps a local 64-bit hash of each raw tool
 name alongside its displayed name, latest definition size and load flag.
@@ -1664,7 +1667,8 @@ unit always progresses. Remaining selected work returns to the saved traversal w
 flags. This paces work without dropping data or claiming a hard process-memory bound. A saved
 resident deferral, or a selection that filled its file allowance while source work remains queued,
 requests another ordinary pass after 30 seconds on AC or 180 seconds on battery with Low Power
-Mode off. Unknown power and Low Power Mode retain ordinary cadence.
+Mode off. While a first import is owed, the battery gap is 30 seconds until the seven-day
+tier is read, then 90. Unknown power and Low Power Mode retain ordinary cadence.
 A same-process re-walk after completion or a clean-follow-up retirement keeps routine
 cadence. A terminal-unhealthy retry also runs at routine cadence when its problems are
 file-level only: no namespace loss, directory cap, rejected symlink or watcher overflow.
@@ -1676,17 +1680,19 @@ request pacing.
 Prepare, finish, server minima, upload backoff and background QoS still apply.
 During a first backfill (not a replay revision bump), a Codex page that spent a byte budget with
 work still queued also requests a paced pass.
-While destination bootstrap is pending, AC passes also keep runnable bounded-walk work or an
-owed clean follow-up on the same 30-second pacing. Every request made during the first import
-carries the first-import flag, so on AC its pages keep the thread's ordinary QoS instead of
-background; battery and steady-state passes stay at background. When a source first sees an
-upload destination while its first import there is owed, it requests one such paced pass at once
-instead of waiting out the tier it carried from before. The request uses the
-index after upload settlement, including a first offer's final-page conflict. Metadata-only
+While destination bootstrap is pending, runnable bounded-walk work or an owed clean follow-up
+keeps the same first-import pacing, on AC and on battery. With no such work, sessions the server
+refused until it knows their account ask for a pass when the first may be sent again. They ask at
+most five times in a row; an accepted upload starts the count again. Then they wait for ordinary
+cadence. Every request made during the first import carries the first-import flag, so on AC its
+pages keep the thread's ordinary QoS instead of background; battery and steady-state passes stay
+at background. When a source first sees an upload destination while its first import there is
+owed, it requests one paced pass at once, on battery at the ordinary battery gap, instead of
+waiting out the tier it carried from before. The request uses the index after upload settlement, including a first offer's final-page conflict. Metadata-only
 retention, decode holds and unchanged held or conflicted debt grant no follow-up urgency;
 queued unblocked siblings can still advance. Terminal-unhealthy walks use the scanner's own
-retry eligibility. Battery cannot renew this reason; an AC request already issued may wake
-once after unplugging. Clean retirement or bootstrap completion ends this request.
+retry eligibility. An AC request already issued may wake once after unplugging. Clean retirement
+or bootstrap completion ends this request.
 
 All scan-index saves use SQLite. A bound route with no published native store
 publishes an empty graph at generation zero. The bounded fence sniff

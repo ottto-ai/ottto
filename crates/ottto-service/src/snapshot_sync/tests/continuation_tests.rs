@@ -1349,7 +1349,7 @@ fn resident_pacing_selects_power_gap_and_preserves_cursor_ac_gate() {
         assert_eq!(power_state(answer), state);
         let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
         cadence.record_scan_success(now, 1);
-        if let Some(pacing) = resident_pacing(state) {
+        if let Some(pacing) = resident_pacing(state, None) {
             assert!(cadence.request_paced_scan(now, Duration::from_secs(103), pacing, false));
         }
         assert_eq!(
@@ -1366,7 +1366,7 @@ fn resident_pacing_selects_power_gap_and_preserves_cursor_ac_gate() {
         }
     }
     // LPM on AC and on battery has the same shim answer: no pacing request.
-    assert!(resident_pacing(power_state(0)).is_none());
+    assert!(resident_pacing(power_state(0), Some(Duration::from_secs(30))).is_none());
     let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
     cadence.record_scan_success(now, 1);
     cadence.request_paced_scan(now, Duration::from_secs(103), PACED_AC, false);
@@ -1470,7 +1470,7 @@ fn file_limit_full_pages_request_pacing_only_with_queued_work_and_allowed_power(
         let mut cadence = SourceCadence::new(CadenceConfig::cost_first(SNAPSHOT_SYNC_INTERVAL));
         cadence.record_scan_success(now, 1);
         if resident_scan_requested(&scan, false)
-            && let Some(pacing) = resident_pacing(power)
+            && let Some(pacing) = resident_pacing(power, None)
         {
             assert!(cadence.request_paced_scan(now, Duration::ZERO, pacing, false));
         }
@@ -1570,7 +1570,7 @@ fn first_import_open_walk_pacing_decision_table() {
                 let requested = walk_request(&scan, index, power);
                 assert_eq!(
                     requested,
-                    (runnable && power == PlatformState::Allowed).then_some(true),
+                    (runnable && resident_pacing(power, None).is_some()).then_some(true),
                     "{source:?} {name} {power:?}"
                 );
                 let runnable = index.runnable_walk_or_followup(
@@ -1771,12 +1771,10 @@ fn first_import_open_walk_pacing_obeys_upload_shed_deadline_and_unplug() {
         let now = crate::scan_clock::now();
         for source in ROTATION {
             with_source_cadence(source, |cadence| cadence.record_scan_success(now, 0));
-            let first_import = walk_request(&scan, &index, PlatformState::Allowed).unwrap();
-            assert!(
-                first_import,
-                "every first-import request carries the import flag"
-            );
-            request_resident_scan_on_power(source, first_import, PlatformState::Allowed);
+            let ac = PlatformState::Allowed;
+            let first_import = walk_request(&scan, &index, ac).unwrap();
+            assert!(first_import, "every first-import request has the flag");
+            request_resident_scan_on_power(source, first_import, ac, None, Duration::ZERO);
             with_source_cadence(source, |cadence| {
                 assert_eq!(
                     cadence.paced_scan_due(),
@@ -1788,8 +1786,8 @@ fn first_import_open_walk_pacing_obeys_upload_shed_deadline_and_unplug() {
                 );
                 assert_eq!(
                     walk_request(&scan, &index, PlatformState::Battery),
-                    None,
-                    "no renewal"
+                    Some(true),
+                    "an unplugged first import goes on"
                 );
                 cadence.set_server_min_interval(Some(Duration::from_secs(90)));
                 assert!(cadence.next_scan_after(now) >= Duration::from_secs(90));
@@ -2531,7 +2529,7 @@ impl crate::source_rotation::Owner for PacedOwner {
 }
 
 /// Owns the three process cadence slots and upload deadlines for one control.
-struct OwnedCadences(Vec<(&'static str, Option<SourceCadence>)>);
+pub(super) struct OwnedCadences(Vec<(&'static str, Option<SourceCadence>)>);
 const ROTATION: [SnapshotSource; 3] = [
     SnapshotSource::ClaudeCode,
     SnapshotSource::Codex,
@@ -2540,7 +2538,7 @@ const ROTATION: [SnapshotSource; 3] = [
 impl OwnedCadences {
     /// Codex has a due paced request, Claude a pending (not yet due) one and
     /// Pi none.
-    fn install() -> Self {
+    pub(super) fn install() -> Self {
         Self::install_with(false)
     }
     /// As [`OwnedCadences::install`], with each request's first-import reason.
@@ -2863,8 +2861,8 @@ fn first_import_recensus_and_no_progress_pages_take_import_qos_on_ac_only() {
         );
         assert_eq!(
             resident_scan_request_after_settlement(&scan, true, PlatformState::Battery, true),
-            None,
-            "battery keeps its own pacing, routine={routine}"
+            Some(true),
+            "battery asks too, routine={routine}"
         );
         assert_eq!(
             paced_pass_qos(PlatformState::Battery, true),

@@ -94,7 +94,17 @@ pub struct SourceCadence {
     continuation: Option<ContinuationRequest>,
     ordinary_pacing: Option<ContinuationPacing>,
     power_stretch: u32,
+    /// Early passes asked for in a row only for sessions that wait for their
+    /// account, since the last accepted upload (RAM-only).
+    pub(crate) account_wait_passes: u8,
+    /// When the first of those sessions may be sent again (UTC seconds,
+    /// RAM-only).
+    pub(crate) account_retry_at: Option<u64>,
 }
+
+/// Early passes in a row for sessions that wait for their account, while
+/// nothing is accepted. Then they wait for the ordinary cadence.
+const ACCOUNT_WAIT_PASSES: u8 = 5;
 
 impl SourceCadence {
     pub fn new(config: CadenceConfig) -> Self {
@@ -110,6 +120,8 @@ impl SourceCadence {
             continuation: None,
             ordinary_pacing: None,
             power_stretch: 1,
+            account_wait_passes: 0,
+            account_retry_at: None,
         }
     }
 
@@ -151,6 +163,20 @@ impl SourceCadence {
     pub fn record_account_switch(&mut self, now: Instant) {
         self.record_file_event(now);
         self.last_scan_at = None;
+        self.clear_account_wait();
+    }
+
+    /// Another account or destination: nothing of the earlier wait counts.
+    pub fn clear_account_wait(&mut self) {
+        self.account_wait_passes = 0;
+        self.account_retry_at = None;
+    }
+
+    /// The server refused sessions until it knows their account; the first may
+    /// be sent again at `retry_at`. An earlier time still ahead stays.
+    pub fn note_account_refusal(&mut self, retry_at: u64, now: u64) {
+        let ahead = self.account_retry_at.filter(|at| *at > now);
+        self.account_retry_at = Some(ahead.map_or(retry_at, |at| at.min(retry_at)));
     }
 
     pub fn set_power_stretch(&mut self, multiplier: u32) {
@@ -272,6 +298,27 @@ impl SourceCadence {
             request.first_import = first_import;
         }
         requested
+    }
+
+    /// How long a finished pass waits for an early one it asks for only
+    /// because sessions wait for their account; `None` asks for none. An
+    /// accepted upload starts the count again, so every waiting session gets
+    /// its turn.
+    pub fn retry_account_wait(
+        &mut self,
+        waiting: bool,
+        uploaded_count: u64,
+        now: u64,
+    ) -> Option<Duration> {
+        if uploaded_count > 0 {
+            self.account_wait_passes = 0;
+        }
+        if !waiting || self.account_wait_passes >= ACCOUNT_WAIT_PASSES {
+            return None;
+        }
+        self.account_wait_passes += 1;
+        let retry_at = self.account_retry_at.unwrap_or(now);
+        Some(Duration::from_secs(retry_at.saturating_sub(now)))
     }
 
     pub fn paced_scan_due(&self) -> Option<Instant> {
