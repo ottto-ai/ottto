@@ -1817,7 +1817,7 @@ pub(super) fn apply_claude_local_evidence_chunk(
         evidence
             .with_trace_discarded_roots(trace_discarded_roots)
             .with_accepted_buckets(accepted_identity_buckets)
-            .with_desktop_starts(&scan_result.snapshots)
+            .with_desktop_starts(&scan_result.snapshots, originals)
             .with_wire_budget(wire_budget)
     });
     drop(window);

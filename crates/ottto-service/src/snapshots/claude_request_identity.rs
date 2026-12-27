@@ -2199,12 +2199,15 @@ impl<'a> ScanEvidence<'a> {
         self
     }
 
-    /// `items` are the scanned items before their request accounts.
-    pub(crate) fn with_desktop_starts(mut self, items: &[SnapshotItem]) -> Self {
+    /// `originals` are the page's Desktop records as read.
+    pub(crate) fn with_desktop_starts(
+        mut self,
+        items: &[SnapshotItem],
+        originals: &BTreeMap<String, super::SessionAccountEvidence>,
+    ) -> Self {
         for item in items {
-            let login = item
-                .session_account_evidence
-                .as_ref()
+            let login = originals
+                .get(&item.source_session_id)
                 .filter(|record| record.identity_disposition == Some("complete"))
                 .and_then(|record| record.account_identifier_hash.clone())
                 .filter(|login| wire_login_is_valid(login));
