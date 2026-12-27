@@ -2024,16 +2024,20 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
         whole_history: false,
     };
     let managed = tree.base.join("managed.json");
+    // The key pattern's scratch memory is shared by all threads and kept: while
+    // another test uses it, this thread gets a new one, which no warm-up prevents.
     let (outcome, stats) = crate::retry_allocation_probe::measure(|| {
         let specs: Vec<RootSpec> = specs.iter().map(copy_spec).collect();
-        run(
-            &pass,
-            || Ok(specs),
-            BTreeMap::new,
-            &no_owners,
-            now,
-            &managed,
-        )
+        crate::key_shapes::without_the_rule(|| {
+            run(
+                &pass,
+                || Ok(specs),
+                BTreeMap::new,
+                &no_owners,
+                now,
+                &managed,
+            )
+        })
     });
     assert_eq!(outcome.status, "uploaded");
     let body = request_body(server.join().unwrap());
