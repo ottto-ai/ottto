@@ -103,17 +103,11 @@ base URLs. This repository has four parts:
 - **Uploads nothing about your usage until you connect** this Mac to an Ottto account. Then it
   sends usage metadata, never your transcripts, code, tool output or sign-in tokens
   ([what is sent](#privacy)).
-- **Sends session titles, repository names and MCP tool details by default.** Every few hours it
-  starts the local MCP servers your agents use, lists their tools, and sends each tool's name,
-  description and input schema. Remote MCP servers are listed by name only and never contacted.
-  In the web dashboard, **Readable labels** turns all of these off,
-  and **MCP inventory harvesting** only the MCP part.
 - **Keeps track of your plan limits** for every login, if you want it to: through Claude Code for
   Anthropic and through the Codex CLI for Codex, using the sign-ins those tools already have. Ottto
-  never signs in for you. Each can be turned off.
+  never signs in for you.
 - **Runs short agent commands.** To keep your Claude logins signed in, it runs `claude -p /usage`
-  near token expiry; this sends no prompt and uses no plan limits, and **Keep my Claude accounts
-  signed in** turns it off.
+  near token expiry; this sends no prompt and uses no plan limits.
 - **Collects Claude Code's telemetry on your Mac** for a complete picture of your usage. Setup
   points Claude Code's telemetry to a receiver on 127.0.0.1 (in `~/.claude/settings.json` only)
   and adds Ottto's status line, which shows how full the context window
@@ -125,22 +119,40 @@ uploads no usage itself. Details: [docs/privacy.md](docs/privacy.md).
 
 ## Privacy
 
-**What Ottto never uploads:** your transcripts and full conversations, including your agents'
-responses; code, file contents, and tool and command output; your agents' sign-in tokens, API keys,
-cookies and passwords; instruction, memory and skill text, and absolute file paths (except text an
-MCP server itself puts in a tool description or input schema).
+Ottto reads your coding tools' records on your Mac and sends usage summaries to Ottto. That can
+include usage from before you installed it.
 
-**What is sent, only once you connect this Mac:** usage metadata, so Ottto can price your usage:
-token counts, session timing and activity counts, plan limit usage, account and workspace metadata
-(such as login emails, plans and ids), agent settings, one-way hashes of paths and repeated prompts,
-and basic details about the Mac. Diagnostics are a separate upload, sent only when you approve it.
-They are redacted before you see or send them: local paths, secret tokens, account and machine
-ids, raw prompts and command output are removed.
+The switches are in Ottto on the web, under **Settings, Data & privacy**. All four are on by
+default. You can turn the first three off for yourself. A workspace admin can turn any of them off
+for everyone.
 
-**Readable labels** (on by default) also sends session titles or a short prompt start, project and
-repository names, skill, agent and MCP names, and MCP tool details; turning it off stops all of
-those. **Session links** (off by default) sends pull request, issue and commit links. Your Claude
-Code sign-in is used only with Anthropic, to read your usage and its account, and never sent to Ottto.
+- **Names and text.** Uploads session titles, folder names and the first words of a prompt. A short
+  prompt can appear in full. It also covers the names and paths of files your agent used, the names
+  of skills, custom agents, connectors, other MCP servers and their tools, and the names and short
+  descriptions of memory notes and scheduled tasks. MCP tool descriptions and input formats are sent
+  as their authors wrote them.
+- **Context scan.** Measures what fills your context, such as instructions, skills and MCP tools,
+  and reads the settings, memory folders and scheduled tasks of your coding apps. To do this, Ottto
+  starts your enabled local MCP servers to list their tools. It never calls a tool. It also runs
+  Claude Code's context command, which can run the startup scripts of a project you trust.
+- **Account reads from Anthropic and OpenAI.** Checks your plan, limits and usage with your own
+  sign-in. The Mac asks Anthropic and OpenAI directly and sends Ottto the results. Your sign-in goes
+  only to the company that issued it, never to Ottto. This switch also keeps your saved accounts
+  signed in.
+- **AI features.** Lets Ottto's servers use AI on workspace data.
+
+**Never uploaded:**
+
+- Session transcripts
+- Source code, file contents and diffs, apart from what is listed above
+- Model responses, and the output of tools and commands in your sessions
+- Prompt text beyond the first words covered by Names and text
+- Credentials and other secrets, such as API keys, sign-in tokens, passwords and
+  browser cookies
+
+Names, short text and tool descriptions are sent as written. They can contain anything
+a person or a tool's author put there.
+
 More: [docs/privacy.md](docs/privacy.md) and the [privacy policy](https://app.ottto.net/privacy).
 
 ## Open source
