@@ -56,11 +56,11 @@ Review tier: `official`
 
 - Local transcript reads stay on the user's machine until transformed into aggregate usage or collector-health records.
 - Local OAuth credential reads for quota/status must stay in `ottto-locald`; only redacted quota windows, reset-bank counts, credit state, plan evidence, and collector health may leave the machine after setup.
-- Local status collection must hash or omit workspace, path, account, and machine-specific details before upload.
+- Local status collection must hash or omit workspace, path, account, and machine-specific details before upload, apart from the account details [`docs/privacy.md`](../../../docs/privacy.md) lists.
 
 ## Upload Boundaries
 
-- Do not upload raw Codex prompt, response, command output, tool output, or local file paths.
+- Do not upload Codex session transcripts, responses, command output, tool output, or absolute local paths. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md).
 - Do not upload OAuth access tokens, ID tokens, refresh tokens, cookies, account pages, or raw provider responses.
 - Do not upload raw reset-bank source payloads. Emit only normalized counts, names, units, freshness, and timestamps. If no explicit reset-bank count is available, omit the reset-bank credit balance instead of inferring it from rate-limit windows or ChatGPT credits.
 - Preserve selector context v1 names such as `service_tier`, `batch_mode`, `billing_channel`, `auth_mode`, and `gateway_provider`.

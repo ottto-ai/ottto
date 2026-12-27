@@ -30,5 +30,5 @@ Review tier: `official`
 
 ## Upload Boundaries
 
-- Do not upload raw prompts, responses, local paths, provider credentials, or API keys.
+- Do not upload prompt text beyond the first words covered by Names and text, responses, local paths, provider credentials, or API keys.
 - Use `gateway_provider` only for gateway/proxy/broker evidence.

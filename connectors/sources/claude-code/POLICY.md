@@ -14,7 +14,7 @@ Review tier: `official`
 - Claude Code project JSONL files may be read locally for aggregate usage snapshots.
 - Managed telemetry environment/settings may be inspected or written only through the live telemetry setup path.
 - The documented status-line `rate_limits` payload may be used for quota evidence when the Ottto wrapper is enabled.
-- `identity_probe` reads the same fields `claude auth status --json` printed, from their local sources: `email`, `organizationUuid` and `organizationName` from `.claude.json` `oauthAccount`, and `subscriptionType`, token presence, deadlines and scopes from the stored Claude Code credential. Email never leaves the machine. The organization id leaves the machine only as the raw `organization_id` of the agent-status account block and plan observations, next to its hash.
+- `identity_probe` reads the same fields `claude auth status --json` printed, from their local sources: `email`, `organizationUuid` and `organizationName` from `.claude.json` `oauthAccount`, and `subscriptionType`, token presence, deadlines and scopes from the stored Claude Code credential. The account's email address is sent, to match usage to the right account. The organization id leaves the machine only as the raw `organization_id` of the agent-status account block and plan observations, next to its hash.
 
 ## Login state and the background refresher
 
@@ -35,10 +35,10 @@ Review tier: `official`
 
 ## Local-Only Behavior
 
-- Project files and local paths stay on the machine; uploads use aggregate usage, hashed workspace/session identifiers, and collector-health metadata.
+- Session transcripts and file contents stay on the machine. [`docs/privacy.md`](../../../docs/privacy.md) lists what is sent.
 - Wrapper status collection must keep status-line evidence bounded to documented JSON fields.
 
 ## Upload Boundaries
 
-- Do not upload raw Claude Code prompts, responses, command output, tool output, or local file paths.
+- Do not upload Claude Code session transcripts, responses, command output, tool output, or absolute local paths. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md).
 - Keep Claude selector context names stable, especially `speed`, `speed_mode`, `service_tier`, `batch_mode`, and residency selectors.

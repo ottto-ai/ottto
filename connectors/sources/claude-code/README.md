@@ -11,4 +11,4 @@ Collectors:
 
 The daemon keeps Claude logins signed in with one waiting background refresh per login near access expiry, and its other short Claude runs wait out a 15-minute quiet window before expiry. See `POLICY.md`.
 
-Raw prompts, responses, tool output, command output, local paths, cookies, and provider credentials must not be uploaded by these collectors.
+Session transcripts, responses, tool output, command output, absolute local paths, cookies, and provider credentials must not be uploaded by these collectors. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md).
