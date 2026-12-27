@@ -1923,16 +1923,17 @@ emits one `local_resources` point with stage `walk_gate` and a fixed-enum
 `rest_veto`: the first condition that failed, in the gate's order, and
 `rest_vetoes`: every one of them in that order, joined by commas. The values
 are `uncovered` (no live watcher over every root), `upload:<kind>` (owed
-upload or cycle work: `backfill`, `reoffer`, `fresh_index`, `copy_prefix`,
+upload or cycle work: `unavailable`, `backfill`, `reoffer`, `fresh_index`, `copy_prefix`,
 `ack_capacity`, `cache_heads`, `context_resend`, `head_conflict`,
 `identity_503`, `quarantine_retry`, `reason_reoffer`, `quarantine_due`,
 `continuation`, `telemetry`), `gap` (no pass within the pass gap, including
 the first pass after a start), `key:<input>` (a gate input that moved:
 `scope`, `index_path`, `context`, `replay`, `hint`, `policy`, `upload_context`,
-`telemetry`, `launch_inbox`, `sidecar_epoch`), `generation`, `backstop`,
-`owes:<kind>` (index debt: `persistence`, `unsettled_upload`, `decode_hold`,
-`account_hold`, `authority_quarantine`, `authority_correction`,
-`growth_claim`, `file_debt`), `cleared:<why>` (the record was dropped by a
+`telemetry`, `launch_inbox`, `sidecar_epoch`, `unknown`), `generation`,
+`backstop`,
+`owes:<kind>` (index debt: `unsettled_upload`, `decode_hold`, `account_hold`,
+`growth_claim`, and `file_debt`, which is looked for only when nothing else
+stands against the rest), `cleared:<why>` (the record was dropped by a
 `hint`, a `listing` request, `disabled` collection, a `window_zero` stop, an
 `account_switch`, `walk_all`, a `failure`, a `resumed` source or an
 `idle_page_walked`) and

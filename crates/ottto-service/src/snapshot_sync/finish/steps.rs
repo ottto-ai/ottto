@@ -664,7 +664,8 @@ pub(super) fn report_and_arm(
             crate::snapshots::walk_idle::clear(source, "window_zero");
             crate::snapshots::walk_idle::report_retired_unarmed(source, index, "window_zero");
         } else if let Some((pass, mut owed)) = walk_idle_pass {
-            let outside_owes = || {
+            // A page inside a walk arms nothing, so it asks nothing.
+            if crate::snapshots::walk_idle::between_walks(index) {
                 if !loss_free {
                     owed.push("walk_loss");
                 }
@@ -679,14 +680,13 @@ pub(super) fn report_and_arm(
                     index,
                     crate::scan_clock::utc_seconds(),
                 ));
-                owed
-            };
+            }
             crate::snapshots::walk_idle::arm_after_finish(
                 pass,
                 index,
                 index_path,
                 scan_result,
-                outside_owes,
+                &owed,
             );
         }
     }

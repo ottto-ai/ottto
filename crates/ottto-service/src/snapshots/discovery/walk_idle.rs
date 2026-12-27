@@ -261,13 +261,13 @@ pub(crate) fn gate(
             if !(record.started_at..record.started_at.saturating_add(WALK_GAP)).contains(&now) {
                 vetoes.push("backstop".to_owned());
             }
-            vetoes.extend(owes(index, pass.days, now));
         } else {
             vetoes.push(
                 slot.cleared
                     .map_or("no_record".to_owned(), |why| format!("cleared:{why}")),
             );
         }
+        add_debts(&mut vetoes, index, pass.days, now);
         if !vetoes.is_empty() {
             slot.record = None;
             slot.cleared = None;
@@ -286,14 +286,13 @@ pub(crate) fn gate(
 
 /// After a successful finish: arm on a clean walk whose inputs held still.
 /// A finish that retires a walk reports `arm`: `armed`, or every reason why
-/// not. `outside_owes` names the upload and cycle work that needs a walk; it
-/// is asked only when a walk retired.
+/// not. `outside_owes` names the upload and cycle work that needs a walk.
 pub(crate) fn arm_after_finish(
     pass: Pass,
     index: &ScanIndex,
     index_path: &Path,
     scan: &SourceScanResult,
-    outside_owes: impl FnOnce() -> Vec<&'static str>,
+    outside_owes: &[&'static str],
 ) {
     let generation = store_generation(index, index_path);
     if scan.walk_idle {
@@ -316,7 +315,7 @@ pub(crate) fn arm_after_finish(
     if !scan.settled_walk {
         vetoes.push("unsettled".to_owned());
     }
-    vetoes.extend(outside_owes().iter().map(|owed| format!("upload:{owed}")));
+    vetoes.extend(outside_owes.iter().map(|owed| format!("upload:{owed}")));
     if index
         .claude_history_emission
         .files
@@ -325,7 +324,8 @@ pub(crate) fn arm_after_finish(
     {
         vetoes.push("telemetry_unread".to_owned());
     }
-    vetoes.extend(owes(index, pass.days, crate::scan_clock::utc_seconds()));
+    let now = crate::scan_clock::utc_seconds();
+    add_debts(&mut vetoes, index, pass.days, now);
     with_slot(scan.source, |slot| {
         // The backstop runs from the walk's first pass, on the gate's clock.
         match slot.walk_start.as_ref() {
@@ -367,13 +367,11 @@ pub(crate) fn idle_finish(index: &ScanIndex) -> bool {
     index.traversal.is_none()
 }
 
-/// Every kind of index debt that needs a walk, as `owes:<kind>`.
-fn owes(index: &ScanIndex, days: u64, now: u64) -> impl Iterator<Item = String> {
-    let file_debt = index.files.iter().any(|(key, entry)| {
-        is_recent_enough_at(entry.modified_unix_seconds, now, days)
-            && stored_stamp_selects(index, key, entry)
-    });
-    [
+/// Adds every kind of index debt that needs a walk, as `owes:<kind>`. The
+/// files are asked only while nothing else stands against a rest: their
+/// decision may drop a withheld file's memo entry.
+fn add_debts(vetoes: &mut Vec<String>, index: &ScanIndex, days: u64, now: u64) {
+    let debts = [
         ("unsettled_upload", index.bounded_sweep_had_unsettled_upload),
         ("decode_hold", !index.decode_holds.is_empty()),
         (
@@ -384,11 +382,21 @@ fn owes(index: &ScanIndex, days: u64, now: u64) -> impl Iterator<Item = String> 
             "growth_claim",
             sampled_audit::growth_claim_expired(index, now),
         ),
-        ("file_debt", file_debt),
-    ]
-    .into_iter()
-    .filter(|(_, owed)| *owed)
-    .map(|(kind, _)| format!("owes:{kind}"))
+    ];
+    vetoes.extend(
+        debts
+            .iter()
+            .filter(|(_, owed)| *owed)
+            .map(|(kind, _)| format!("owes:{kind}")),
+    );
+    if vetoes.is_empty()
+        && index.files.iter().any(|(key, entry)| {
+            is_recent_enough_at(entry.modified_unix_seconds, now, days)
+                && stored_stamp_selects(index, key, entry)
+        })
+    {
+        vetoes.push("owes:file_debt".to_owned());
+    }
 }
 
 /// The walk's candidate decision for a file whose stamp has not moved.
