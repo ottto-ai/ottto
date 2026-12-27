@@ -141,7 +141,7 @@ ids, raw prompts and command output are removed.
 repository names, skill, agent and MCP names, and MCP tool details; turning it off stops all of
 those. **Session links** (off by default) sends pull request, issue and commit links. Your Claude
 Code sign-in is used only with Anthropic, to read your usage and its account, and never sent to Ottto.
-Full detail: [docs/privacy.md](docs/privacy.md) and the [privacy policy](https://app.ottto.net/privacy).
+More: [docs/privacy.md](docs/privacy.md) and the [privacy policy](https://app.ottto.net/privacy).
 
 ## Open source
 

@@ -573,69 +573,30 @@ def check_examples_docs_contracts() -> None:
 
 
 def check_privacy_docs_contracts() -> None:
-    privacy_docs = require_file("docs/privacy.md")
-    if privacy_docs is None:
-        return
-
-    text = privacy_docs.read_text(encoding="utf-8")
-    expectations = [
+    # The privacy page is for users. The rules for developers live in the service
+    # architecture, and the rules for support and agents in the support runbook.
+    expect_phrases("docs/privacy.md", [
         (
-            "local state and secret material on the Mac unless a user-approved setup or\n"
-            "diagnostics flow sends a redacted payload",
+            "A support file stays on the Mac unless you choose to send it",
             "privacy docs must preserve local-first redacted-upload boundary",
         ),
-        ("`ottto-service` owns:", "privacy docs must name ottto-service as local owner"),
-        ("local control token storage", "privacy docs must keep control token storage daemon-owned"),
-        ("diagnostics redaction", "privacy docs must keep diagnostics redaction daemon-owned"),
         (
-            "Agents, the CLI, the macOS app, and the web app are clients",
-            "privacy docs must keep agents and apps as clients",
-        ),
-        (
-            "should not\nduplicate local setup or repair logic",
-            "privacy docs must prohibit duplicate setup/repair logic",
-        ),
-        (
-            "must not upload raw prompts, raw responses, tool output,\n"
-            "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
-            "absolute local paths",
+            "## Never uploaded\n\n"
+            "- Session transcripts\n"
+            "- Source code, file contents and diffs, apart from what is listed above\n"
+            "- Model responses, and the output of tools and commands in your sessions\n"
+            "- Prompt text beyond the first words covered by Names and text\n"
+            "- Credentials and other secrets, such as API keys, sign-in tokens, passwords and\n"
+            "  browser cookies",
             "privacy docs must prohibit uploading raw private local data",
         ),
         (
-            "email is permitted only in the named status display\nfields",
-            "privacy docs must scope email to named status display fields",
-        ),
-        (
-            "Tokens and credentials stay local",
+            "Your sign-in goes only to the company that\nissued it, never to Ottto",
             "privacy docs must keep credentials local",
         ),
-        ("derived and redacted fields", "privacy docs must require derived/redacted snapshot fields"),
-        ("hashed workspace identity", "privacy docs must preserve hashed workspace identity wording"),
-        ("display-safe account or plan evidence", "privacy docs must preserve display-safe account evidence"),
-        ("Live telemetry is source-level opt-in", "privacy docs must keep live telemetry source-level opt-in"),
         (
-            "Opt-out must remove fenced\nlocal config or Keychain state before backend setup-key revocation completes",
-            "privacy docs must preserve opt-out local cleanup ordering",
-        ),
-        ("`ottto fix --json` returns repair authority metadata", "privacy docs must preserve fix authority metadata"),
-        (
-            "Terminal repair is allowed\nonly for setup-safe actions tied to an active setup-run binding",
-            "privacy docs must keep terminal repair setup-run bound",
-        ),
-        (
-            "Credential,\nauth-adjacent, stale-account, or disconnected cases require browser approval",
-            "privacy docs must require browser approval for auth-adjacent repair",
-        ),
-        ("`ottto verify --repair --json` is narrower", "privacy docs must keep verify repair narrower than fix"),
-        (
-            "can repair only Codex or Claude\nCode WriteConfig drift",
-            "privacy docs must bound verify repair to Codex/Claude WriteConfig drift",
-        ),
-        (
-            "`OTTTO_PATCH_CODEX_DISABLED` and\n"
-            "`OTTTO_PATCH_CLAUDE_CODE_DISABLED` block repair writes and return\n"
-            "`patch_disabled`",
-            "privacy docs must preserve patch-disabled repair block",
+            "one-way codes (hashes) of folder and\n  repository paths",
+            "privacy docs must preserve hashed workspace identity wording",
         ),
         (
             "Uploads require explicit\napproval, retention disclosure acceptance, and either an active login or a\nsupport claim",
@@ -646,15 +607,67 @@ def check_privacy_docs_contracts() -> None:
             "machine identifiers, raw prompts, and command output before display or upload",
             "privacy docs must list diagnostics redaction categories before display/upload",
         ),
+    ])
+    expect_phrases("crates/ottto-service/ARCHITECTURE.md", [
+        ("`ottto-service` owns:", "service architecture must name ottto-service as local owner"),
+        ("local control token storage", "service architecture must keep control token storage daemon-owned"),
+        ("diagnostics redaction", "service architecture must keep diagnostics redaction daemon-owned"),
+        (
+            "Agents, the CLI, the macOS app, and the web app are clients",
+            "service architecture must keep agents and apps as clients",
+        ),
+        (
+            "should not\nduplicate local setup or repair logic",
+            "service architecture must prohibit duplicate setup/repair logic",
+        ),
+        (
+            "email is permitted only in the named status display\nfields",
+            "service architecture must scope email to named status display fields",
+        ),
+        ("derived and redacted fields", "service architecture must require derived/redacted snapshot fields"),
+        ("display-safe account or plan evidence", "service architecture must preserve display-safe account evidence"),
+        (
+            "Opt-out must remove fenced\nlocal config or Keychain state before backend setup-key revocation completes",
+            "service architecture must preserve opt-out local cleanup ordering",
+        ),
+    ])
+    expect_phrases("docs/support.md", [
+        ("`ottto fix --json` returns repair authority metadata", "support runbook must preserve fix authority metadata"),
+        (
+            "Terminal repair is allowed\nonly for setup-safe actions tied to an active setup-run binding",
+            "support runbook must keep terminal repair setup-run bound",
+        ),
+        (
+            "Credential,\nauth-adjacent, stale-account, or disconnected cases require browser approval",
+            "support runbook must require browser approval for auth-adjacent repair",
+        ),
+        ("`ottto verify --repair --json` is narrower", "support runbook must keep verify repair narrower than fix"),
+        (
+            "can repair only Codex or Claude\nCode WriteConfig drift",
+            "support runbook must bound verify repair to Codex/Claude WriteConfig drift",
+        ),
+        (
+            "`OTTTO_PATCH_CODEX_DISABLED` and\n"
+            "`OTTTO_PATCH_CLAUDE_CODE_DISABLED` block repair writes and return\n"
+            "`patch_disabled`",
+            "support runbook must preserve patch-disabled repair block",
+        ),
         (
             "Do not paste full\ndiagnostics payloads or raw JSON containing local identifiers",
-            "privacy docs must prohibit pasting full diagnostics payloads",
+            "support runbook must prohibit pasting full diagnostics payloads",
         ),
         (
             "reviewed for redaction",
-            "privacy docs must require redaction review before sharing diagnostics JSON",
+            "support runbook must require redaction review before sharing diagnostics JSON",
         ),
-    ]
+    ])
+
+
+def expect_phrases(relative_path: str, expectations: list[tuple[str, str]]) -> None:
+    path = require_file(relative_path)
+    if path is None:
+        return
+    text = path.read_text(encoding="utf-8")
     for needle, message in expectations:
         expect(needle in text, message)
 

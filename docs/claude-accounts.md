@@ -468,7 +468,9 @@ this Mac: the default login, registered slots and accounts read through a
 slot alike. Stored readings are still served and age as usual; a login with no
 stored reading says background limit refresh is off. A person's **Refresh
 limits**, setup and account checks still read, as does a collection outside the
-lane. Nothing new is read, stored or uploaded. The same setting gates the owner
+lane, unless **Account reads from Anthropic and OpenAI** is off in your Ottto
+settings on the web: then Ottto makes neither provider request, whoever asked.
+Nothing new is read, stored or uploaded. The same setting gates the owner
 check (`oauth/profile`, described under "Login state without running Claude
 Code"), for the default login and for registered connections: with it off, those
 passes make no such call. A login whose owner was not already proven then fails
