@@ -638,6 +638,9 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         )),
         rows(&plain)
     );
+    // The rest of the body can grow even if every observation is unchanged.
+    let tight = offer(prior, true, claude_request_identity::item_bytes(&plain));
+    assert_eq!(rows(&tight), rows(&plain));
     for original in [&plain, &waiting] {
         let unchanged = offer(original.cache_observations_state.as_ref(), true, usize::MAX);
         assert_eq!(rows(&unchanged), rows(original));

@@ -53,9 +53,10 @@ impl SourceScanResult {
                 &item.source_session_id,
             ));
             let held = cache_rows_held(prior);
+            let mut restored = Vec::new();
             let mut carry = BTreeMap::new();
             let mut has_new_rows = false;
-            for op in &mut patch.operations {
+            for (position, op) in patch.operations.iter_mut().enumerate() {
                 let Operation::Upsert { observation: row } = op else {
                     continue;
                 };
@@ -75,16 +76,29 @@ impl SourceScanResult {
                 row.supporting_conditions.push(code.into());
                 // Preserve unchanged rows exactly. On a completion the reason
                 // must yield to the new request if space is tight.
-                if row.as_ref() != old {
+                if row.as_ref() == old {
+                    restored.push(position);
+                } else {
                     row.supporting_conditions.pop();
                     carry.insert(row.event_id.clone(), code);
                 }
             }
-            if !has_new_rows && carry.is_empty() {
+            if !has_new_rows && carry.is_empty() && restored.is_empty() {
                 continue;
             }
             let mut offer = item.clone();
             let cap = prepare(&mut offer);
+            // A short list goes whole. A growing body may have used the
+            // space previously available for its accepted conditions.
+            if !restored.is_empty() && claude_request_identity::item_bytes(&offer) > cap {
+                let patch = item.cache_observations.as_mut().unwrap();
+                for position in restored {
+                    if let Operation::Upsert { observation } = &mut patch.operations[position] {
+                        observation.supporting_conditions.pop();
+                    }
+                }
+                continue;
+            }
             let Some(wire) = offer.cache_observations.as_mut().filter(|_| cap > 0) else {
                 continue;
             };
