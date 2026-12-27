@@ -409,7 +409,7 @@ fn a_table_that_does_not_fit_never_changes_pieces_or_start_parts() {
 #[test]
 fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
     let id = "b".repeat(64);
-    let text = format!("{id}:other:src/a.rs");
+    let text = format!("{id}:second-project:src/a.rs");
     assert!(checked_file_path(&text).is_none());
     let mut costs = Costs::default();
     let name = Name(Some(Place::Outside), Some(text.into()), Some("rs".into()));
@@ -443,14 +443,14 @@ fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
             cells(
                 json!("repository"),
                 json!(id),
-                json!("other"),
+                json!("second-project"),
                 [1, 400, 5, 0, 0, 100]
             ),
         ]
     );
     assert_eq!(
         send(record, &sums, false, true, false)[0]["file_reads"],
-        json!([[null, "rs", 1, 400], ["src/a.rs", "rs", 1, 300]])
+        json!([["src/a.rs", "rs", 1, 300], [null, "rs", 1, 400]])
     );
 
     // Names turned off: no id, name or path is kept or sent, all reads are.
@@ -458,7 +458,7 @@ fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
     off.current.labels_on_since = None;
     assert!(record.apply_labels(&off));
     let kept = json!(record).to_string();
-    for part in [id.as_str(), "other", "a.rs"] {
+    for part in [id.as_str(), "second-project", "a.rs"] {
         assert!(!kept.contains(part), "{part}");
     }
     let hidden = record.units[&10].1.clone();

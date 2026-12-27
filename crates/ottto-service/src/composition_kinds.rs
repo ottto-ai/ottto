@@ -775,6 +775,7 @@ fn asked<P: AsRef<Path>>(path: P) -> P {
 }
 
 /// The repository of a checkout.
+#[derive(Debug)]
 pub(crate) struct Repository {
     pub(crate) hash: String,
     /// The folder name of the main checkout, as `resolve_repository_identity`
