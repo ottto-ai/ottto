@@ -458,7 +458,6 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
         assert_eq!(gate.labels_confirmed_at, Some(fast));
         assert_deferred_names(
             gate,
-            corrected,
             "1970-01-11T08:04:00Z",
             "1970-01-11T08:05:30Z",
             "1970-01-11T08:06:00Z",
@@ -489,7 +488,6 @@ fn first_install_uses_local_time_even_far_ahead_or_behind() {
         assert_eq!(gate.since_nanos, now);
         assert_deferred_names(
             gate,
-            now + 1,
             "1970-01-11T11:59:59Z",
             "1970-01-11T12:00:01Z",
             "1970-01-11T12:00:02Z",
@@ -502,7 +500,6 @@ fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
     use super::super::harvest::begin_run;
     let start = server_nanos("1970-01-11T07:58:00Z").unwrap();
     let corrected = server_nanos("1970-01-11T08:02:00Z").unwrap();
-    let born = server_nanos("1970-01-11T08:04:00Z").unwrap();
     let fast = server_nanos("1970-01-11T08:30:00.000000001Z").unwrap();
     for next_pass in [false, true] {
         let dir = ScratchDir::new("first-correction");
@@ -555,11 +552,10 @@ fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
         assert!(!stats.windows.contains_key("clock_recovered"));
         assert_eq!(saved_mark(&dir), fast);
         assert_eq!(gate.labels_confirmed_at, Some(fast));
-        assert!(born > gate.since_nanos);
-        // The file and its 08:30 line predate confirmation on the fast clock.
+        assert_eq!(gate.since_nanos, fast);
+        // The 08:30 line predates confirmation on the fast clock.
         assert_deferred_names(
             gate,
-            born,
             "1970-01-11T08:30:00Z",
             "1970-01-11T08:30:01Z",
             "1970-01-11T08:30:02Z",
@@ -659,16 +655,7 @@ fn a_lost_record_is_made_again_and_counts_from_now() {
 
     let (old, new) = (Born(on.at - 1), Born(on.at + 1));
     for (first, start) in [(FirstRead::Imported, 30), (old, 30), (new, 0)] {
-        let mut index = Index::new(0);
-        index.gate = again.clone();
-        let mut state = ParseState {
-            session: "session".into(),
-            ..Default::default()
-        };
-        index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(first), 1, 100)
-            .unwrap();
-        assert_eq!(state.counts[0].start, start);
+        assert_eq!(names::start_in(&again, Some(first)), start);
     }
 }
 
@@ -714,7 +701,6 @@ fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
         assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
         assert_deferred_names(
             gate,
-            now,
             "1970-01-11T08:04:00Z",
             "1970-01-12T08:02:01Z",
             "1970-01-12T08:02:02Z",
@@ -766,7 +752,6 @@ fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
         );
         assert_deferred_names(
             gate,
-            now,
             "1970-01-11T08:04:00Z",
             "1970-01-12T08:02:01Z",
             "1970-01-12T08:02:02Z",
@@ -780,6 +765,9 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
     let now = on.at;
     let dir = clock_state(now);
     let path = dir.join(CLOCK_FILE);
+    let mut off = on.clone();
+    off.labels_on_since = None;
+    refresh_at(&dir, SOURCE, now, off);
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
     let gate = refresh_at(&dir, SOURCE, now, on.clone());
@@ -875,14 +863,7 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             index.gate.labels_confirmed_at,
             (source == SOURCE).then_some(now)
         );
-        let mut state = ParseState {
-            session: "session".into(),
-            ..Default::default()
-        };
-        let first = Some(Born(now + 2));
-        index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, first, 1, 100)
-            .unwrap();
+        let mut state = names::open(&mut index, Born(clock_limit(now)));
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
             assert!(!out.counter_labels(&mut state, Some(instant(now + 3))));
@@ -956,7 +937,6 @@ fn stale_hint_cannot_lower_the_other_products_confirmation() {
     assert_eq!(saved_mark(&dir), fast);
     assert_deferred_names(
         gate,
-        now,
         "1970-01-12T08:00:00Z",
         "1970-01-12T08:01:30Z",
         "1970-01-12T08:02:00Z",
@@ -990,24 +970,24 @@ fn backward_correction_before_confirmation_masks_deferred_name() {
     assert_eq!(gate.labels_confirmed_at, Some(fast));
     assert_deferred_names(
         gate,
-        noon,
         "1970-01-11T12:05:00Z",
         "1970-01-11T12:05:30Z",
         "1970-01-11T12:06:00Z",
     );
 }
 
-fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last: &str) {
+fn assert_deferred_names(gate: Gate, before: &str, after: &str, last: &str) {
     let began = OffsetDateTime::parse(after, &Rfc3339).unwrap();
     for began in [0, began.unix_timestamp_nanos() as i64] {
-        names_from_after(gate.clone(), born, began, [before, after, last]);
+        names_from_after(gate.clone(), began, [before, after, last]);
     }
 }
 
-fn names_from_after(gate: Gate, born: i64, began: i64, [before, after, last]: [&str; 3]) {
+fn names_from_after(gate: Gate, began: i64, [before, after, last]: [&str; 3]) {
     let mut index = Index::new(0);
     index.gate = gate;
-    let mut state = names::open(&mut index, Born(born));
+    let first = Born(index.gate.since_nanos);
+    let mut state = names::open(&mut index, first);
     index.gate.since_nanos = began;
     state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
@@ -1055,8 +1035,8 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
-    let mut state = names::open(&mut index, Born(now));
-    assert!(index.gate.since_nanos > 0);
+    let mut state = names::open(&mut index, Born(tomorrow));
+    assert_eq!(index.gate.since_nanos, tomorrow);
     assert_eq!(
         state.counts[0].names_since,
         Some(index.gate.since_nanos.into())
