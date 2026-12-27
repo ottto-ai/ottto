@@ -2061,6 +2061,9 @@ pub(crate) struct ScanEvidence<'a> {
     invalid_logins: BTreeSet<(&'a str, &'a str)>,
     accepted_buckets: Option<&'a AcceptedBuckets>,
     wire_budget: WireBudget<'a>,
+    /// The login of each session's complete Desktop record, before any request
+    /// was compared; None without one or when several files hold the session.
+    desktop_starts: BTreeMap<String, Option<String>>,
 }
 
 /// Each request id named by healthy API or trace rows, as its SHA-256, with
@@ -2193,6 +2196,26 @@ impl<'a> ScanEvidence<'a> {
 
     pub(crate) fn with_accepted_buckets(mut self, accepted: Option<&'a AcceptedBuckets>) -> Self {
         self.accepted_buckets = accepted;
+        self
+    }
+
+    /// `originals` are the page's Desktop records as read.
+    pub(crate) fn with_desktop_starts(
+        mut self,
+        items: &[SnapshotItem],
+        originals: &BTreeMap<String, super::SessionAccountEvidence>,
+    ) -> Self {
+        for item in items {
+            let login = originals
+                .get(&item.source_session_id)
+                .filter(|record| record.identity_disposition == Some("complete"))
+                .and_then(|record| record.account_identifier_hash.clone())
+                .filter(|login| wire_login_is_valid(login));
+            self.desktop_starts
+                .entry(item.source_session_id.clone())
+                .and_modify(|known| *known = None)
+                .or_insert(login);
+        }
         self
     }
 
