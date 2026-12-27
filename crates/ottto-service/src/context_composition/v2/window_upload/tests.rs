@@ -50,10 +50,16 @@ impl Gate {
     }
 }
 
-pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
+/// Counting begins at `now`, with names for every day.
+pub(in crate::context_composition::v2) fn counting_from(now: i64) -> Index {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
-    index.gate.observe(hint("a", 12), 1);
+    index.gate.observe(hint("a", 12), now);
+    index
+}
+
+pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
+    let mut index = counting_from(1);
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -310,6 +316,7 @@ fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
     );
     index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
     assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
+    index.gate.current.names_first_day = Some(names::day(0));
     let mut state = names::open(&mut index, Born(born));
     index.gate.since_nanos = began;
     state.counts[0].names_since = index.gate.names_since();
@@ -986,6 +993,7 @@ fn assert_deferred_names(gate: Gate, before: &str, after: &str, last: &str) {
 fn names_from_after(gate: Gate, began: i64, [before, after, last]: [&str; 3]) {
     let mut index = Index::new(0);
     index.gate = gate;
+    index.gate.current.names_first_day = Some(names::day(0));
     let first = Born(index.gate.since_nanos);
     let mut state = names::open(&mut index, first);
     index.gate.since_nanos = began;
@@ -1012,7 +1020,10 @@ fn names_from_after(gate: Gate, began: i64, [before, after, last]: [&str; 3]) {
 fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     let mut index = Index::new(0);
     let gate = &mut index.gate;
-    let live = response("1970-01-12T12:00:00Z", json!("1970-01-12T12:00:00Z"));
+    let live = Hint {
+        names_first_day: Some(names::day(0)),
+        ..response("1970-01-12T12:00:00Z", json!("1970-01-12T12:00:00Z"))
+    };
     let now = live.at;
     let tomorrow = now + 86_400_000_000_000;
     let ahead = now + 365 * 86_400_000_000_000;

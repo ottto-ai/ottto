@@ -39,6 +39,7 @@ fn read_since(
     index.gate.labels_confirmed_at = Some(confirmed);
     state.counts[0].labels_confirmed_at = Some(confirmed);
     index.gate.since_nanos = began;
+    index.gate.current.names_first_day = Some(names::day(0));
     state.counts[0].names_since = index.gate.names_since();
     state.copied = copied;
     state.counts[0].withheld = !labels;

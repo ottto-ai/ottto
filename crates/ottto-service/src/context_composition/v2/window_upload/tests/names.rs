@@ -9,7 +9,7 @@ const NOON: i64 = 10 * DAY * 1_000_000 + 12 * HOUR;
 const SOURCES: [Source; 2] = [Source::Claude, Source::Codex];
 
 /// The day so many days after 1970 began.
-fn day(n: i32) -> aggregate::Day {
+pub(super) fn day(n: i32) -> aggregate::Day {
     aggregate::day_of(OffsetDateTime::UNIX_EPOCH.date()) + n
 }
 
@@ -29,9 +29,13 @@ fn off() -> Hint {
 
 /// Counting begins at noon and this file is read from its start.
 fn began(first: FirstRead) -> (Index, ParseState) {
+    began_with(hint("a", 12), first)
+}
+
+fn began_with(settings: Hint, first: FirstRead) -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
-    index.gate.observe(hint("a", 12), NOON);
+    index.gate.observe(settings, NOON);
     let state = open(&mut index, first);
     (index, state)
 }
@@ -138,12 +142,29 @@ fn with_tool(record: &mut Record) {
     sums.tools.push(("private_tool".into(), 7, 1));
 }
 
+/// [privacy] With names for every day, each dated line gives its name. With a
+/// first day, only lines from after counting began do.
 #[test]
-fn lines_from_before_counting_began_give_no_name() {
-    for source in SOURCES {
+fn the_first_day_decides_whether_lines_from_before_counting_began_give_names() {
+    let unknown = Hint {
+        names_first_day: None,
+        ..hint("a", 12)
+    };
+    let cases = [
+        (hint("a", 12), [true, true], NOON - 1),
+        (from(day(1)), [false, true], NOON),
+        (unknown, [false, false], i64::MAX),
+        (off(), [false, false], i64::MAX),
+    ];
+    for (n, (settings, [early, late], oldest)) in cases.into_iter().enumerate() {
         // A file that was there, and one put back later with older lines.
-        for first in [FirstRead::Imported, Born(NOON + HOUR)] {
-            let (_, mut state) = began(first);
+        for (source, put_back) in SOURCES.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            let first = if put_back {
+                Born(NOON + HOUR)
+            } else {
+                FirstRead::Imported
+            };
+            let (_, mut state) = began_with(settings.clone(), first);
             read(
                 source,
                 &mut state,
@@ -154,10 +175,14 @@ fn lines_from_before_counting_began_give_no_name() {
                     ("late_tool", Some(NOON + HOUR)),
                 ],
             );
-            assert_eq!(state.counts[0].names_first, i128::from(NOON));
+            assert_eq!(state.counts[0].names_first, i128::from(oldest));
             let saved = counts(&save(&mut state, 1, 30));
-            assert!(!saved.contains("early_tool") && !saved.contains("undated_tool"));
-            assert!(saved.contains("first_tool") && saved.contains("late_tool"));
+            assert_eq!(
+                ["early_tool", "undated_tool", "first_tool", "late_tool"]
+                    .map(|name| saved.contains(name)),
+                [early, false, late, late],
+                "{source:?} case {n}"
+            );
         }
     }
 }
@@ -168,6 +193,9 @@ fn lines_written_while_labels_were_off_give_names_once_they_are_on() {
         let mut index = Index::new(0);
         index.gate.era = Some(1);
         index.gate.observe(off(), NOON);
+        let mut before = open(&mut index, FirstRead::Imported);
+        read(source, &mut before, &[("read_tool", Some(NOON - HOUR))]);
+        let mut before = save(&mut before, 1, 30);
         let on = Hint {
             labels_on_since: Some((NOON + 2 * HOUR).into()),
             ..hint("a", 12)
@@ -176,6 +204,9 @@ fn lines_written_while_labels_were_off_give_names_once_they_are_on() {
         let mut state = open(&mut index, Born(NOON));
         read(source, &mut state, &[("off_tool", Some(NOON + HOUR))]);
         assert!(counts(&save(&mut state, 1, 30)).contains("off_tool"));
+        // What was read until then stays without names.
+        resume(&mut index, &mut before, 2);
+        assert!(!counts(&save(&mut before, 2, 60)).contains("read_tool"));
     }
 }
 
@@ -188,7 +219,7 @@ fn names_begin_again_when_counting_begins_again() {
             let (hint, late) = if cleared {
                 index.gate.credential_change();
                 index.gate.credential_change();
-                (hint("a", 12), back)
+                (from(day(1)), back)
             } else {
                 // The saved setting was not cleared: the first day decides.
                 (from(day(11)), 11 * DAY * 1_000_000)
@@ -405,7 +436,7 @@ fn the_first_day_with_names_is_the_later_of_the_two() {
 
 #[test]
 fn a_tool_listed_without_and_then_with_its_name_is_loaded_once() {
-    let (_, mut state) = began(FirstRead::Imported);
+    let (_, mut state) = began_with(from(day(1)), FirstRead::Imported);
     for at in [NOON - HOUR, NOON + HOUR] {
         let listed = json!({"type":"api-request-shape","timestamp":instant(at).format(&Rfc3339).unwrap(),
             "shape":{"tools":[{"name":"private_tool"}]}});
@@ -476,7 +507,8 @@ pub(super) fn start_in(gate: &Gate, first: Option<FirstRead>) -> u64 {
 }
 
 /// Counting for "a" begins with the clock `ahead` of noon. After `change`,
-/// the clock reads noon and counting for "b" begins at `begins`.
+/// the clock reads noon and counting for "b" begins at `begins`. With a first
+/// day, no older line gives "b" a name.
 fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
     for source in SOURCES {
         let support = ScratchDir::new("count-start");
@@ -486,13 +518,16 @@ fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
         write_json(&dir.join(CLOCK_FILE), &ClockMark { nanos: NOON }).unwrap();
         let at_noon = |destination| Hint {
             at: NOON,
-            ..hint(destination, 12)
+            destination: destination.into(),
+            ..from(day(1))
         };
         let gate = refresh_at(&dir, source, NOON + ahead, at_noon("a"));
         assert_eq!(gate.since_nanos, NOON + ahead);
         change(&dir, source);
         let gate = refresh_at(&dir, source, NOON, at_noon("b"));
         assert_eq!(gate.since_nanos, begins, "{source:?}");
+        let names = gate.names_since();
+        assert!(names.is_none_or(|since| since == i128::from(begins)));
         assert_eq!(start_in(&gate, Some(Born(begins - 1))), 30);
         assert_eq!(start_in(&gate, Some(Born(begins))), 0);
         assert_eq!(start_in(&gate, Some(FirstRead::Imported)), 30);
@@ -505,6 +540,7 @@ fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
 #[test]
 fn a_new_destination_counts_from_the_highest_saved_clock() {
     let change = |dir: &Path, _| change_account(dir);
+    counts_from(HOUR / 12, NOON + HOUR / 12, change);
     counts_from(HOUR, NOON + HOUR, change);
     // At most a day after the server's time, also without a readable mark.
     counts_from(48 * HOUR, NOON + 24 * HOUR, change);

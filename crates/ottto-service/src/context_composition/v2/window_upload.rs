@@ -1004,8 +1004,12 @@ impl Gate {
     fn names_since(&self) -> Option<i128> {
         let (on, confirmed) = self.current.labels_on_since.zip(self.labels_confirmed_at)?;
         let first = (self.current.names_first_day).filter(|_| !self.clock_unreadable)?;
-        // Lines from before counting began here give no name. Whoever lifts
-        // this decides anew what guards against a clock that ran ahead.
+        if first == super::upload::ALL_DAYS {
+            return Some(day_start(first));
+        }
+        // With a first day, lines from before counting began here give no name.
+        // Whoever lifts this decides anew what guards against a clock that ran
+        // ahead.
         let counted = (self.since_nanos != 0).then_some(self.since_nanos.into());
         let began = counted.unwrap_or(on.max(confirmed.into()));
         Some(began.max(day_start(first)))

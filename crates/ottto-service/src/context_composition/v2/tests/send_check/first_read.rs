@@ -12,6 +12,13 @@ fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Va
     match source {
         Source::Claude => {
             lines[1]["message"]["usage"] = json!({"input_tokens":100});
+            // The next request takes the call's result in.
+            let mut next = lines[1].clone();
+            next["uuid"] = json!(format!("next-{n}"));
+            next["timestamp"] = json!(stamp);
+            next["message"] = json!({"id":format!("next-{n}"),"content":[],
+                "usage":{"input_tokens":150}});
+            lines.push(next);
             lines.push(json!({"type":"system","subtype":"compact_boundary",
                 "uuid":format!("closed-{n}"),"sessionId":"s1","timestamp":stamp}));
             as_session(lines, "s2")
@@ -87,4 +94,55 @@ fn claude_sends_only_its_own_days_of_a_file_first_read_later() {
 fn codex_sends_only_its_own_days_of_a_file_first_read_later() {
     only_its_own_days(Source::Codex, true);
     only_its_own_days(Source::Codex, false);
+}
+
+/// [privacy] A file from before the first pass, read whole once its opening is
+/// answered. Its session days give each allowed name; with a start of the
+/// account, no line from before counting began gives one.
+fn names_of_an_imported_file(source: Source) {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}p_{}", "gh", "kV7q".repeat(5));
+    let refused = "folder/inner/list";
+    for start in [None, Some(0)] {
+        let env = Env::uninstalled(&format!("send-check-imported-{}", source.label()));
+        let cwd = env.cwd();
+        let signed_in = Rc::new(Cell::new("a"));
+        let run = |n: i64| {
+            let mut pass = pass_for("a", &signed_in);
+            pass.named = start;
+            run_pass(&env, source, n, "device-a", &mut pass);
+            pass.session_days
+        };
+        let path = transcript(&env, source, "session");
+        write_records(&path, &request(source, &cwd, 0, BEFORE, true));
+        assert!(run(0).is_empty());
+        for (n, word) in [(1, &*shaped), (2, refused), (3, AFTER)] {
+            append_records(&path, &request(source, &cwd, n, word, true));
+        }
+        record_opening_verdict(&env, source, &path, day(3), false);
+        let bodies = run(3);
+        assert!(!bodies.is_empty());
+        let text = json!(bodies).to_string();
+        assert_eq!(
+            [BEFORE, &*shaped, refused, AFTER].map(|word| text.contains(word)),
+            [start.is_none(), false, false, start.is_none()],
+            "{source:?} {start:?} {text}"
+        );
+        let units = bodies.iter().flat_map(|b| b["units"].as_array().unwrap());
+        assert!(units.clone().all(|unit| unit["start_offset"] == 0));
+        let days: BTreeSet<_> = units.map(|unit| unit["day"].to_string()).collect();
+        // The account's own days begin with its first whole day.
+        assert_eq!(days.len(), if start.is_none() { 4 } else { 3 });
+        env.cleanup();
+    }
+}
+
+#[test]
+fn claude_names_the_days_of_an_imported_file() {
+    names_of_an_imported_file(Source::Claude);
+}
+
+#[test]
+fn codex_names_the_days_of_an_imported_file() {
+    names_of_an_imported_file(Source::Codex);
 }
