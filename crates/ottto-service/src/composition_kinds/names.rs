@@ -65,6 +65,17 @@ pub(crate) fn command_name(script: &str) -> Box<str> {
     one_command(&shell::shown_programs(script))
 }
 
+/// A Codex tool that runs a shell command.
+pub(crate) fn is_codex_shell(name: &str) -> bool {
+    name == "exec_command" || super::v2::CODEX_SHELLS.contains(&name)
+}
+
+/// Whether paginated Codex history records the end of this tool's calls as an
+/// item: a shell command or an MCP call.
+pub(crate) fn ends_as_codex_item(name: &str) -> bool {
+    is_codex_shell(name) || name.starts_with("mcp__")
+}
+
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
     use super::v2;
     if name == "exec" {
@@ -72,7 +83,7 @@ pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
         return (tool == "exec_command")
             .then(|| command_name(&v2::js_string_field(args, "cmd").unwrap_or_default()));
     }
-    (name == "exec_command" || v2::CODEX_SHELLS.contains(&name)).then(|| {
+    is_codex_shell(name).then(|| {
         let arguments = serde_json::from_str(input).ok();
         command_name(&v2::shell_script(input, arguments.as_ref()))
     })
