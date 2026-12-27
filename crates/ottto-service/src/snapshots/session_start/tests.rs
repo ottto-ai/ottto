@@ -758,10 +758,8 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-parity");
     put_files(&dir, &["docs/guide.md"]);
     let cwd: &Path = &dir;
-    let listing = (
-        codex_prelude_footprint::HOST_SKILLS_KIND,
-        "### Available skills\nBODY",
-    );
+    let kind = codex_prelude_footprint::HOST_SKILLS_KIND;
+    let listing = (kind, "### Available skills\nBODY");
     let rows = |malformed: bool| {
         let mut rows = vec![
             json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": cwd, "cli_version": "0.160.0",
