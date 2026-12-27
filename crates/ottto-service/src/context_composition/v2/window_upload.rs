@@ -2841,6 +2841,15 @@ pub(super) fn send(
                 stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
+                // Days with a file list, by its form: with costs or without.
+                let units = body["units"].as_array().unwrap();
+                for (name, cells) in [("days_file_costs", 16), ("days_file_reads", 4)] {
+                    let listed = |unit: &&Value| {
+                        let table = unit["file_reads"].as_array();
+                        table.is_some_and(|table| table.len() == 1 + cells)
+                    };
+                    stats.count(name, units.iter().filter(listed).count());
+                }
                 Some(target.uploader.post_windows(&bytes))
             }) else {
                 stats.count("fenced", 1);
