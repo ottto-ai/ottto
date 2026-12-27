@@ -911,10 +911,9 @@ impl Gate {
         };
         let gate = &mut saved.gate;
         gate.claude = source == Source::Claude;
-        // The later of two first days. An unclear start only stops new names.
+        // The later of two first days.
         if let (Some(hint), Some(start)) = (&mut hint.settings, target.and_then(|t| t.start)) {
-            let later = hint.names_first_day.map(|first| first.max(start));
-            hint.names_first_day = later.filter(|first| *first != Day::MAX);
+            hint.names_first_day = hint.names_first_day.map(|first| first.max(start));
         }
         let expected = hint.settings.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
@@ -2141,7 +2140,7 @@ impl SourceStats {
     }
 }
 
-pub(super) fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
+fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
     #[cfg(test)]
     if tests::marker::FAIL_ACK.take() {
         return Err(io::Error::other("receipt save"));
@@ -2365,9 +2364,8 @@ impl Replay {
 
 struct Sender<'a> {
     gate: &'a Gate,
-    /// The upload target's start and destination.
+    /// The upload target's start.
     start: Option<super::aggregate::Day>,
-    destination: &'a str,
     build: &'a str,
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
@@ -2480,13 +2478,10 @@ impl Sender<'_> {
         if ack.windows.values().any(|a| a.legacy.is_some()) {
             stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
         }
-        // The folder's days wait with its totals once a saved start is lost.
-        let lost = super::upload::start_lost(self.start, self.destination, Some(&ack));
-        let start = if lost { Some(i32::MAX) } else { self.start };
         // Session days count from 1970, the start is a Julian day.
         let epoch = OffsetDateTime::UNIX_EPOCH.date().to_julian_day();
         let mut staged = Projections {
-            first_day: start.map(|first| first.saturating_sub(epoch)),
+            first_day: self.start.map(|first| first.saturating_sub(epoch)),
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
@@ -2756,7 +2751,6 @@ pub(super) fn send(
     let sender = Sender {
         gate: &gate,
         start: target.start,
-        destination: target.destination,
         folders,
         build: &build,
     };

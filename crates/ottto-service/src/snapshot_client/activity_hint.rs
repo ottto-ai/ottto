@@ -71,6 +71,9 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         value.get("names_first_day_state"),
         value.get("names_first_day"),
     );
+    hint.history_start_at = text("history_start_at")
+        .as_deref()
+        .and_then(crate::backfill::parse_rfc3339);
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -270,5 +273,33 @@ mod tests {
         // An older server, and half an answer.
         assert_eq!(names_first_day(None, None), None);
         assert_eq!(names_first_day(Some(&json!("every_day")), None), None);
+    }
+
+    /// [behaviour] Only a time with its zone is a start. Anything else, also a
+    /// server that does not send the field, names none.
+    #[test]
+    fn a_history_start_is_a_time_or_none() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z"
+        });
+        let start = |value: &Value| {
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            hint.history_start_at.map(|at| at.unix_timestamp())
+        };
+        assert_eq!(start(&value), None);
+        for (sent, expected) in [
+            (json!("1970-01-02T00:00:00.500000Z"), Some(86_400)),
+            (json!("1970-01-02T02:00:00+02:00"), Some(86_400)),
+            (json!("1970-01-02T00:00:00"), None),
+            (json!("1970-01-02"), None),
+            (json!(86_400), None),
+            (Value::Null, None),
+        ] {
+            value["history_start_at"] = sent;
+            assert_eq!(start(&value), expected);
+        }
     }
 }
