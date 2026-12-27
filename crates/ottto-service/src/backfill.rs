@@ -185,38 +185,14 @@ pub fn backfill_state_path(state_dir: &Path) -> PathBuf {
 /// be opened or decoded fails closed: the default state marked
 /// `prior_history_unverified`.
 pub fn load_backfill_state(state_dir: &Path) -> BackfillState {
-    load_state(state_dir, false)
-}
-
-/// [`load_backfill_state`] for a reader that decides what to send by the
-/// saved start. A path that is there but opens as "no file", as a link to
-/// nothing does, fails closed too. The one open decides, so a link whose
-/// target comes back right after it does not pass for "nothing saved"; and
-/// only a second "no file", from the path itself, says nothing was saved.
-pub fn load_backfill_state_for_send(state_dir: &Path) -> BackfillState {
-    load_state(state_dir, true)
-}
-
-fn load_state(state_dir: &Path, a_link_to_nothing_fails: bool) -> BackfillState {
-    let path = backfill_state_path(state_dir);
     let unverified = || BackfillState {
         prior_history_unverified: true,
         claude_history_list_intent: ClaudeHistoryListIntent::Unreadable,
         ..BackfillState::default()
     };
-    match File::open(&path) {
+    match File::open(backfill_state_path(state_dir)) {
         Ok(file) => serde_json::from_reader(BufReader::new(file)).unwrap_or_else(|_| unverified()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let nothing_there = || {
-                let found = path.symlink_metadata();
-                found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            };
-            if a_link_to_nothing_fails && !nothing_there() {
-                unverified()
-            } else {
-                BackfillState::default()
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BackfillState::default(),
         Err(_) => unverified(),
     }
 }
@@ -381,6 +357,16 @@ pub(crate) fn record_first_census(
 }
 
 impl BackfillState {
+    /// Where the account starts on this Mac: the later of the start saved here
+    /// and the one the server names. `None`: everything here is the account's.
+    pub(crate) fn start(
+        &self,
+        named: Option<time::OffsetDateTime>,
+    ) -> Option<time::OffsetDateTime> {
+        let saved = self.backfill_cutoff_at.as_deref().and_then(parse_rfc3339);
+        saved.max(named)
+    }
+
     /// The claim cutoff `apply_backfill_cutoff` applies, as UTC nanoseconds.
     pub(crate) fn backfill_cutoff_nanos(&self) -> Option<i128> {
         self.backfill_cutoff_at
@@ -638,6 +624,45 @@ pub fn apply_claim_backfill_policy_for_destination(
         );
     }
     Ok(())
+}
+
+/// The first whole UTC day after a start. The day itself cannot be split.
+pub(crate) fn first_whole_day(start: time::OffsetDateTime) -> i32 {
+    let utc = start.checked_to_offset(time::UtcOffset::UTC);
+    utc.unwrap_or(start).date().to_julian_day() + 1
+}
+
+/// Saves the start the server names for the account of `device`, when it is
+/// later than the saved one or none is saved: every later reader of the file
+/// then goes by it. Fails while the sign-in changes; the next pass asks again.
+pub(crate) fn save_later_start(
+    state_dir: &Path,
+    start: time::OffsetDateTime,
+    device: &ottto_core::LocalDeviceBinding,
+    destination_namespace: &str,
+) -> Result<()> {
+    if load_backfill_state(state_dir).start(None) >= Some(start) {
+        return Ok(());
+    }
+    // A connect holds this from before it saves its own start until the new
+    // device is in place.
+    let binding = crate::control::try_lock_setup_run_binding();
+    let same_device = ottto_core::FileDeviceStore::default()
+        .load()
+        .is_ok_and(|current| current.as_ref() == Some(device));
+    if binding.is_none() || !same_device {
+        anyhow::bail!("the sign-in on this Mac is changing");
+    }
+    let text = start
+        .format(&time::format_description::well_known::Rfc3339)
+        .context("format the account's start")?;
+    let account = ottto_core::FileAccountStore::default().load().ok();
+    update_backfill_state(state_dir, |state| {
+        state.backfill_cutoff_at = Some(text);
+        state.backfill_cutoff_user_id = account.and_then(|a| a.user).map(|user| user.id);
+        state.backfill_cutoff_destination_namespace = Some(destination_namespace.to_owned());
+        state.claim_backfill_policy_full = false;
+    })
 }
 
 /// StateMissing N2: a Claude census completed under the history gate clears
@@ -1643,6 +1668,35 @@ mod tests {
             kept,
             vec!["straddling", "boundary", "live", "timeless", "garbled"]
         );
+    }
+
+    /// [behaviour] The later of the two starts counts, whatever one of them is
+    /// missing or cannot be read. The day of the start is never whole.
+    #[test]
+    fn the_later_start_counts_from_the_day_after_it() {
+        let at = |text| parse_rfc3339(text).unwrap();
+        let state = |saved: Option<&str>| BackfillState {
+            backfill_cutoff_at: saved.map(str::to_owned),
+            ..Default::default()
+        };
+        let (early, late) = ("2026-07-06T23:30:00-02:00", "2026-07-08T00:00:00Z");
+        for (saved, named, start) in [
+            (None, None, None),
+            (Some("soon"), None, None),
+            (Some(early), None, Some(early)),
+            (None, Some(early), Some(early)),
+            (Some("soon"), Some(early), Some(early)),
+            (Some(late), Some(early), Some(late)),
+            (Some(early), Some(late), Some(late)),
+        ] {
+            assert_eq!(state(saved).start(named.map(at)), start.map(at));
+        }
+        let day = |text| time::Date::from_julian_day(first_whole_day(at(text))).unwrap();
+        assert_eq!(day(early).to_string(), "2026-07-08");
+        assert_eq!(day(late).to_string(), "2026-07-09");
+        // The last second of the calendar, an hour west of UTC: no such day.
+        let end = first_whole_day(at("9999-12-31T23:59:59-01:00"));
+        assert!(time::Date::from_julian_day(end).is_err());
     }
 
     /// Only a missing file is a fresh state. An

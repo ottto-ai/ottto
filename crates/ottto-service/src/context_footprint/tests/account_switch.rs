@@ -235,9 +235,8 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<Str
 /// [regress] The upload of recently used folders ignored the saved start of
 /// an account that began on this Mac without its earlier history: its first
 /// pass uploaded the folders the earlier account had used. Only folders used
-/// on a whole UTC day after the start go; a start that cannot be read, or
-/// was saved for another user, sends none. Without a start every folder goes,
-/// as before.
+/// on a whole UTC day after the start go, by the later of the saved start and
+/// the one the server names. Without a start every folder goes, as before.
 #[test]
 #[serial_test::serial]
 fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
@@ -253,16 +252,19 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
         "switch-day",
         "undated",
     ];
-    let cases: [(&str, Setup, &[&str]); 8] = [
+    const FRESH: &[&str] = &["after", "again", "returned"];
+    // The start the server names, in days from the pass.
+    let cases: [(&str, Setup, Option<i64>, &[&str]); 11] = [
         // Nothing was ever saved: every folder goes, as before.
-        ("no start file", |mac| mac.files_of("a"), ALL),
+        ("no start file", |mac| mac.files_of("a"), None, ALL),
         (
             "start fresh",
             |mac| {
                 mac.sign_in("a", None);
                 mac.sign_in("b", Some(mac.noon(-4)))
             },
-            &["after", "again", "returned"],
+            None,
+            FRESH,
         ),
         (
             "bring past usage",
@@ -270,6 +272,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 mac.sign_in("a", None);
                 mac.sign_in("b", None)
             },
+            None,
             ALL,
         ),
         (
@@ -279,6 +282,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 mac.sign_in("b", Some(mac.noon(-4)));
                 mac.sign_in("a", Some(mac.noon(-2)))
             },
+            None,
             &["again", "returned"],
         ),
         (
@@ -288,7 +292,8 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 mac.sign_in("b", Some(mac.noon(-4)));
                 mac.files_of("c")
             },
-            &[],
+            None,
+            FRESH,
         ),
         (
             "a start with no UTC date",
@@ -301,6 +306,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
                 device
             },
+            None,
             &[],
         ),
         (
@@ -313,7 +319,8 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 std::os::unix::fs::symlink(mac.support.join("unmounted"), &path).unwrap();
                 device
             },
-            &[],
+            Some(-4),
+            FRESH,
         ),
         (
             "a start that cannot be read",
@@ -323,10 +330,29 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 fs::write(crate::backfill::backfill_state_path(&mac.support), b"{").unwrap();
                 device
             },
-            &[],
+            Some(-4),
+            FRESH,
+        ),
+        (
+            "no start file, one named",
+            |mac| mac.files_of("b"),
+            Some(-4),
+            FRESH,
+        ),
+        (
+            "an earlier start named",
+            |mac| mac.sign_in("b", Some(mac.noon(-4))),
+            Some(-6),
+            FRESH,
+        ),
+        (
+            "a later start named",
+            |mac| mac.sign_in("b", Some(mac.noon(-4))),
+            Some(-2),
+            &["again", "returned"],
         ),
     ];
-    for (case, setup, expected) in cases {
+    for (case, setup, named, expected) in cases {
         for (app, taken) in APPS {
             let mac = Mac::new("folders");
             let device = setup(&mac);
@@ -334,12 +360,14 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
             let mut expected: BTreeSet<String> =
                 expected.iter().map(|name| name.to_string()).collect();
             // The Codex session's later row is dated the day before the pass,
-            // which both of these accounts take.
-            let dated_later = ["start fresh", "switch back to the first account"];
-            if app == "codex" && dated_later.contains(&case) {
+            // like the folder used again.
+            if app == "codex" && expected.contains("again") {
                 expected.insert(LATER_ROW.to_string());
             }
-            let (taken, _) = taken(&mac, &root, &mac.pass(&device));
+            let account = mac
+                .pass(&device)
+                .not_before(named.map(|days| mac.noon(days)));
+            let (taken, _) = taken(&mac, &root, &account);
             assert_eq!(taken, expected, "{app}: {case}");
         }
     }
@@ -356,6 +384,8 @@ fn the_whole_history_needs_a_sign_in_that_brought_it() {
     let mac = Mac::new("whole-history");
     let device = mac.sign_in("a", None);
     assert!(mac.pass(&device).takes_whole_history());
+    let named = mac.pass(&device).not_before(Some(mac.noon(-4)));
+    assert!(!named.takes_whole_history());
     let device = mac.sign_in("b", Some(mac.noon(-4)));
     assert!(!mac.pass(&device).takes_whole_history());
     fs::remove_file(crate::backfill::backfill_state_path(&mac.support)).unwrap();
@@ -404,20 +434,16 @@ fn a_folder_several_transcripts_name_is_taken_or_left_once() {
 type Folders = fn(&Mac, &Path, &PassAccount) -> (BTreeSet<String>, usize);
 const APPS: [(&str, Folders); 2] = [("claude", claude_folders), ("codex", codex_folders)];
 
-/// The pass's log line lets a reader tell "went, from this day" from
-/// "nothing went because the start is unclear": it counts what went and what
-/// the saved start left out (folders for Claude Code, session starts for
-/// Codex, where one folder was used in two sessions), and names the first
-/// day that goes. An unclear start, and no start, name no day; an unclear
-/// start leaves everything out and says so in its own field, with a count
-/// of 0.
+/// The pass's log line counts what went and what the start left out (folders
+/// for Claude Code, session starts for Codex, where one folder was used in two
+/// sessions), and names the first day that goes when there is a start.
 #[test]
 #[serial_test::serial]
 fn a_pass_log_line_counts_what_a_saved_start_left_out() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
     // What the line says after `x_sent=2 `.
     type Line = fn(&Mac, usize) -> String;
-    let cases: [(&str, Setup, [usize; 2], Line); 5] = [
+    let cases: [(&str, Setup, [usize; 2], Line); 3] = [
         (
             // Its first day is tomorrow: nothing goes yet, and the line says
             // from when.
@@ -429,21 +455,8 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
             [9, 10],
             |mac, left| {
                 let first = mac.noon(1).date();
-                format!("x_left_no_day={left} x_start_unclear=0 x_start_day={first}")
+                format!("x_left_no_day={left} x_start_day={first}")
             },
-        ),
-        (
-            "a start behind a link to nothing",
-            |mac| {
-                mac.sign_in("a", None);
-                let device = mac.sign_in("b", Some(mac.noon(-4)));
-                let path = crate::backfill::backfill_state_path(&mac.support);
-                fs::remove_file(&path).unwrap();
-                std::os::unix::fs::symlink(mac.support.join("unmounted"), &path).unwrap();
-                device
-            },
-            [9, 10],
-            |_, _| "x_left_no_day=0 x_start_unclear=1".to_string(),
         ),
         (
             "start fresh",
@@ -454,7 +467,7 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
             [6, 6],
             |mac, left| {
                 let first = mac.noon(-3).date();
-                format!("x_left_no_day={left} x_start_unclear=0 x_start_day={first}")
+                format!("x_left_no_day={left} x_start_day={first}")
             },
         ),
         (
@@ -464,18 +477,7 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
                 mac.sign_in("b", None)
             },
             [0, 0],
-            |_, _| "x_left_no_day=0 x_start_unclear=0".to_string(),
-        ),
-        (
-            "a start that cannot be read",
-            |mac| {
-                mac.sign_in("a", None);
-                let device = mac.sign_in("b", Some(mac.noon(-4)));
-                fs::write(crate::backfill::backfill_state_path(&mac.support), b"{").unwrap();
-                device
-            },
-            [9, 10],
-            |_, _| "x_left_no_day=0 x_start_unclear=1".to_string(),
+            |_, _| "x_left_no_day=0".to_string(),
         ),
     ];
     for (case, setup, expected, line) in cases {

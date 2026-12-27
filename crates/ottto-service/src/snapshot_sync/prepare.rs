@@ -888,6 +888,14 @@ pub(super) fn prepare_sync_source_inner(
     // scan below, which re-reads every changed transcript on this machine.
     let power = continuation::MacPlatformSignals::default().power();
     let upload_destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
+    if let Some(start) = activity_hint.history_start_at {
+        crate::backfill::save_later_start(
+            support_dir,
+            start,
+            device,
+            &upload_destination_namespace,
+        )?;
+    }
     let destination_switch = continuation::request_on_destination_change(
         source,
         &upload_destination_namespace,

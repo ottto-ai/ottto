@@ -1419,28 +1419,24 @@ counts, with no paths or values:
   total still includes them. A list whose upload is then skipped counts too.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
-- `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
-  `footprint_start_day` (this cycle): what the start saved for the signed-in
-  account did to this upload. `footprint_sent` is the uploads made, the same
+- `footprint_sent`, `footprint_left_no_day`, `footprint_start_day` (this
+  cycle): what the signed-in account's start on this Mac did to this upload.
+  The start is the later of the one saved here and the one in the account's
+  settings. `footprint_sent` is the uploads made, the same
   number as `uploaded`: one per repository, or per folder when no repository
   is found for it.
   `footprint_left_no_day` is the working folders in the list that were left
-  out because no day kept for them is one this account takes (0 when no
-  start is saved); several of them can belong to one repository.
-  `footprint_start_unclear` is 1 when a start was saved but cannot be read,
-  is not this account's, or has no first day that is a date, so nothing
-  goes; otherwise 0. With an unclear start `footprint_left_no_day` stays 0:
-  everything is left out, and this field says so once.
-  `footprint_start_day` is the first UTC day that goes; it is absent when no
-  start is saved and when the start is unclear. On the day of the start
-  itself it is the next day, and everything is still left out.
-  The Codex line `codex_session_start_harvest_metrics` carries the same four
+  out because no day kept for them is one this account takes (0 without a
+  start); several of them can belong to one repository.
+  `footprint_start_day` is the first UTC day that goes; it is absent without
+  a start. On the day of the start itself it is the next day, and everything
+  is still left out.
+  The Codex line `codex_session_start_harvest_metrics` carries the same three
   as `codex_prelude_sent` (uploads made), `codex_prelude_left_no_day`
-  (session starts left out), `codex_prelude_start_unclear` and
-  `codex_prelude_start_day`. Each app's daily context line
-  `context_composition_v2_metrics` ends with the same four as `upload_sent`
-  (the same number as `uploaded`), `upload_left_no_day`,
-  `upload_start_unclear` and `upload_start_day`, counted per repository, or
+  (session starts left out) and `codex_prelude_start_day`. Each app's daily
+  context line `context_composition_v2_metrics` ends with the same three as
+  `upload_sent` (the same number as `uploaded`), `upload_left_no_day` and
+  `upload_start_day`, counted per repository, or
   per folder when no repository is found for it, so two folders that resolve
   to one repository count once. There a folder left out is counted only in
   the passes where it is due to be looked at (at first, when what is kept
