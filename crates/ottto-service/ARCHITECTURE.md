@@ -1251,8 +1251,8 @@ repository, once a scan for each path a file or checkout is named by. It stays
 `outside` where the checkout, or its main one, is the home folder of any account
 or above it, is inside another account's folder, also on another disk, or inside
 an agent's own folder, or is the top folder of a disk or a cloud drive, where the
-checkout or its shared git folder belongs to another account than the service,
-and where the name or path may not go out. In a session
+checkout, its main one, its own git folder or the shared one belongs to another
+account than the service, and where the name or path may not go out. In a session
 without a repository it stays `outside` too. A day keeps a named one as `outside`
 with the three texts in the path's cell, colons between: a version without this
 place refuses that text as a path and counts the file by type. Reads

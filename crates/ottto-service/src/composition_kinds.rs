@@ -780,7 +780,7 @@ pub(crate) struct Repository {
     pub(crate) hash: String,
     /// The folder name of the main checkout, as `resolve_repository_identity`
     /// has it. `None` where the place alone says whose folder it is, or where
-    /// the checkout or its git folder belongs to another account.
+    /// the checkout, its main one or a git folder belongs to another account.
     pub(crate) name: Option<String>,
 }
 
@@ -797,6 +797,19 @@ const MAX_GIT_POINTER_BYTES: u64 = 4096;
 /// folder, `objects` and `refs` in the shared one.
 pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<Repository> {
     use std::os::unix::fs::MetadataExt as _;
+    repository_owned(root, home, &|folder| {
+        asked(folder)
+            .metadata()
+            .is_ok_and(|entry| entry.uid() == user)
+    })
+}
+
+/// `owned` tells whether a folder belongs to the account that asks.
+fn repository_owned(
+    root: &Path,
+    home: Option<&Path>,
+    owned: &dyn Fn(&Path) -> bool,
+) -> Option<Repository> {
     /// A pointer file's text. Only a regular file is opened, so a FIFO or a
     /// device in its place never blocks the reader.
     fn read_small(path: &Path) -> Option<String> {
@@ -829,17 +842,12 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<
     }
     let (common_dir, linked) = match read_small(&git_dir.join("commondir")) {
         Some(text) if !matches!(text.trim(), "" | ".") => (git_dir.join(text.trim()), true),
-        _ => (git_dir, false),
+        _ => (git_dir.clone(), false),
     };
     if !asked(common_dir.join("objects")).is_dir() || !asked(common_dir.join("refs")).is_dir() {
         return None;
     }
-    let owned = |folder: &Path| {
-        asked(folder)
-            .metadata()
-            .is_ok_and(|entry| entry.uid() == user)
-    };
-    let own = owned(root) && owned(&common_dir);
+    let own = owned(root) && owned(&git_dir) && owned(&common_dir);
     // An unresolved folder can still be compared. It gives no name.
     let real = asked(&common_dir).canonicalize().ok();
     let resolved = real.is_some();
@@ -849,7 +857,9 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<
         let main = crate::context_footprint::main_checkout_dir(&common_dir);
         let hidden = |folder: &Path| names_an_owner(folder, home);
         let place = main.unwrap_or(&common_dir);
-        let named = main.filter(|_| linked).unwrap_or(&root);
+        let linked_to = main.filter(|_| linked);
+        let own = own && linked_to.is_none_or(owned);
+        let named = linked_to.unwrap_or(&root);
         (own && resolved && !hidden(&root) && !hidden(place))
             .then(|| named.file_name()?.to_str().map(str::to_string))?
     });

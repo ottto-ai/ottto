@@ -99,7 +99,8 @@ fn a_file_of_another_repository_has_that_repository_and_its_path_there() {
 }
 
 /// The paths are written out: the file, each folder up to the checkout and its
-/// `.git`, and the entries that make a git folder one. A name takes no other.
+/// `.git`, the entries that make a git folder one, and for a linked worktree
+/// its git folder and its main checkout. A name takes no other.
 #[test]
 fn a_name_in_another_repository_asks_the_disk_about_no_further_path() {
     let root = repositories();
@@ -141,11 +142,13 @@ fn a_name_in_another_repository_asks_the_disk_about_no_further_path() {
             "side/src/.git",
             "side",
             "side/.git",
+            linked,
             &format!("{linked}/HEAD"),
             &format!("{linked}/commondir"),
             &shared("objects"),
             &shared("refs"),
             &shared(""),
+            "other",
         ])
     );
 

@@ -1919,6 +1919,20 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     let other = repository(&main, Some(&home), user() + 1).unwrap();
     assert_eq!(Some(other.hash), repository_hash(&main));
     assert_eq!(other.name, None);
+    // Each folder a linked worktree takes its name through, on its own.
+    for (foreign, name) in [
+        ("one", Some("main")),
+        ("worktree", None),
+        ("main/.git/worktrees/worktree", None),
+        ("main/.git", None),
+        ("main", None),
+    ] {
+        let foreign = scratch.join(foreign).canonicalize().unwrap();
+        let owned = |folder: &Path| folder.canonicalize().unwrap() != foreign;
+        let found = repository_owned(&scratch.join("worktree"), Some(&home), &owned).unwrap();
+        assert_eq!(found.hash, id("main"));
+        assert_eq!(found.name.as_deref(), name, "{}", foreign.display());
+    }
     // A `.git` that is not a git folder names no repository.
     let fake = scratch.join("fake");
     std::fs::create_dir_all(fake.join(".git")).unwrap();
