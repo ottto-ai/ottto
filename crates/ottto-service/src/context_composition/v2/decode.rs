@@ -394,6 +394,7 @@ pub(super) struct ItemView<'a> {
     #[serde(rename = "kind")]
     pub(super) extension_kind: Raw<'a>,
     pub(super) results: Raw<'a>,
+    pub(super) source: Raw<'a>,
 }
 
 // -------------------------------------------------------------------------
