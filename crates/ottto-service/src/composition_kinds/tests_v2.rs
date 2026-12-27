@@ -1882,6 +1882,8 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     }
     std::os::unix::fs::symlink(&main, scratch.join("link")).unwrap();
     std::os::unix::fs::symlink(&*scratch, scratch.join("above")).unwrap();
+    // The scratch folder can lie below an account folder.
+    let home = scratch.canonicalize().unwrap();
     for (folder, name) in [
         ("main", Some("main")),
         ("worktree", Some("main")),
@@ -1902,7 +1904,7 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     ] {
         let root = scratch.join(folder);
         let identity = crate::context_footprint::resolve_repository_identity(&root, true);
-        let found = repository(&root, None, user());
+        let found = repository(&root, Some(&home), user());
         let hash = found.as_ref().map(|found| found.hash.clone());
         assert_eq!(hash, identity.repository_hash, "{folder}");
         let found = found.and_then(|found| found.name);
@@ -1914,7 +1916,7 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     // Both checkouts are one repository.
     assert_eq!(id("main"), id("worktree"));
     // Folders of another account than the one asking.
-    let other = repository(&main, None, user() + 1).unwrap();
+    let other = repository(&main, Some(&home), user() + 1).unwrap();
     assert_eq!(Some(other.hash), repository_hash(&main));
     assert_eq!(other.name, None);
     // A `.git` that is not a git folder names no repository.
