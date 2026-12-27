@@ -496,72 +496,32 @@ fn harvest_source(
     let account = PassAccount::begin(device, support_dir);
     let marker = org_disabled_marker_path(support_dir);
     let issued_at = std::time::SystemTime::now();
-    match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
+    let hint = crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
         client.get_activity_hint(&relay_token)
-    }) {
-        Ok(hint) => {
-            // The MCP tool-name catalog sees every Claude hint: an Off it
-            // shows ends catalog consent.
-            crate::mcp_inventory::tool_catalog::observe_hint(
-                support_dir,
-                SnapshotSource::ClaudeCode,
-                device,
-                &hint,
-                issued_at,
-            );
-            if !harvest_allowed(
-                &marker,
-                &identity,
-                Some(hint.context_footprint_harvest_enabled),
-            ) {
-                return Ok(ContextHarvestOutcome::default());
-            }
-            let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
-            let harvested = harvest_recent_workspaces(
-                client,
-                &mint,
-                support_dir,
-                &identity,
-                home,
-                machine_id,
-                rules,
-                inventory_paths(Some(&hint)),
-                projection,
-                &account,
-            );
-            // The auto memory inventory needs a fresh hint (its contract gate).
-            let eligible = || memory_inventory_may_run(&account, device, support_dir);
-            let memory = memory_inventory::harvest(
-                &memory_inventory::Pass {
-                    client,
-                    mint_relay_token: &mint,
-                    eligible: &eligible,
-                    support_dir,
-                    identity: &identity,
-                    home,
-                    machine_id,
-                    hint: &hint,
-                    policy: rules.policy,
-                    whole_history: account.takes_whole_history(),
-                },
-                projection,
-                &account,
-            );
-            eprintln!("memory_inventory_metrics {memory}");
-            return harvested;
-        }
-        Err(_) if !harvest_allowed(&marker, &identity, None) => {
-            return Ok(ContextHarvestOutcome::default())
-        }
-        Err(_) => {}
-    }
-
-    let rules = FootprintRules::for_pass(support_dir, &identity, None);
-    if rules.policy.waits_for_answer(None) {
+    });
+    let Ok(hint) = hint else {
         eprintln!("context footprint waits for the settings: request failed");
         return Ok(ContextHarvestOutcome::default());
+    };
+    let account = account.not_before(hint.history_start_at);
+    // The MCP tool-name catalog sees every Claude hint: an Off it
+    // shows ends catalog consent.
+    crate::mcp_inventory::tool_catalog::observe_hint(
+        support_dir,
+        SnapshotSource::ClaudeCode,
+        device,
+        &hint,
+        issued_at,
+    );
+    if !harvest_allowed(
+        &marker,
+        &identity,
+        Some(hint.context_footprint_harvest_enabled),
+    ) {
+        return Ok(ContextHarvestOutcome::default());
     }
-    harvest_recent_workspaces(
+    let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
+    let harvested = harvest_recent_workspaces(
         client,
         &mint,
         support_dir,
@@ -569,10 +529,30 @@ fn harvest_source(
         home,
         machine_id,
         rules,
-        inventory_paths(None),
+        inventory_paths(Some(&hint)),
         projection,
         &account,
-    )
+    );
+    // The auto memory inventory needs a fresh hint (its contract gate).
+    let eligible = || memory_inventory_may_run(&account, device, support_dir);
+    let memory = memory_inventory::harvest(
+        &memory_inventory::Pass {
+            client,
+            mint_relay_token: &mint,
+            eligible: &eligible,
+            support_dir,
+            identity: &identity,
+            home,
+            machine_id,
+            hint: &hint,
+            policy: rules.policy,
+            whole_history: account.takes_whole_history(),
+        },
+        projection,
+        &account,
+    );
+    eprintln!("memory_inventory_metrics {memory}");
+    harvested
 }
 
 /// Instruction paths leave the machine only when the hint explicitly sent

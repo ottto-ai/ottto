@@ -29,10 +29,21 @@ fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Va
 
 /// "b" signs in at noon of day 1. A file made after its counting began holds
 /// work of days 0 and 1, a call without a time and work of day 3.
-fn only_its_own_days(source: Source) {
-    let handover = Handover::new("first-read", source, Some(1));
+///
+/// `noted`: the counting record has the account change. Without it "c" takes
+/// over from "b", which no pass counted for, and the record knows neither.
+fn only_its_own_days(source: Source, noted: bool) {
+    let start = noted.then_some(1);
+    let handover = Handover::new("first-read", source, start);
     let (env, cwd) = (&handover.env, handover.env.cwd());
-    assert!(handover.pass(1, "b", "device-b").is_empty());
+    let (account, device) = if noted {
+        ("b", "device-b")
+    } else {
+        save_start(env, "c", Some(1));
+        handover.signed_in.set("c");
+        ("c", "device-c")
+    };
+    assert!(handover.pass(1, account, device).is_empty());
     // File systems may date a file by a coarser clock than the one read here.
     std::thread::sleep(Duration::from_millis(50));
     let mut lines = request(source, &cwd, 0, BEFORE, true);
@@ -41,9 +52,9 @@ fn only_its_own_days(source: Source) {
     lines.extend(request(source, &cwd, 3, AFTER, true));
     write_records(&transcript(env, source, "second"), &lines);
 
-    let mut pass = pass_for("b", &handover.signed_in);
+    let mut pass = pass_for(account, &handover.signed_in);
     for _ in 0..2 {
-        run_pass(env, source, 3, "device-b", &mut pass);
+        run_pass(env, source, 3, device, &mut pass);
     }
     let last = &pass.sent.last().unwrap().body;
     assert_eq!(has(last, 3, AFTER), (true, true), "{last}");
@@ -68,10 +79,12 @@ fn only_its_own_days(source: Source) {
 
 #[test]
 fn claude_sends_only_its_own_days_of_a_file_first_read_later() {
-    only_its_own_days(Source::Claude);
+    only_its_own_days(Source::Claude, true);
+    only_its_own_days(Source::Claude, false);
 }
 
 #[test]
 fn codex_sends_only_its_own_days_of_a_file_first_read_later() {
-    only_its_own_days(Source::Codex);
+    only_its_own_days(Source::Codex, true);
+    only_its_own_days(Source::Codex, false);
 }

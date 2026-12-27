@@ -391,8 +391,6 @@ fn the_first_day_with_names_is_the_later_of_the_two() {
         (Some(day(11)), ALL_DAYS, Some(day(11))),
         (Some(day(11)), day(12), Some(day(12))),
         (Some(day(12)), day(11), Some(day(12))),
-        // An unclear start has no first day.
-        (Some(aggregate::Day::MAX), ALL_DAYS, None),
     ] {
         e.start = start;
         e.relay.live = Some(from(server));

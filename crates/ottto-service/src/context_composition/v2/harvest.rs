@@ -760,13 +760,6 @@ fn run_if_due(
     )
 }
 
-/// The saved state a pass reads its start from. A link to nothing opens as
-/// "no file", but something was saved here: the reader's one open decides
-/// that, and the start is then unclear.
-pub(super) fn saved_state_for_pass(support_dir: &Path) -> crate::backfill::BackfillState {
-    crate::backfill::load_backfill_state_for_send(support_dir)
-}
-
 pub(super) fn run_for_device(
     home: &Path,
     support_dir: &Path,
@@ -825,11 +818,8 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let backfill = saved_state_for_pass(support_dir);
+    let backfill = crate::backfill::load_backfill_state(support_dir);
     let history = worktrees.history.then_some(&backfill);
-    let account = ottto_core::FileAccountStore::default().load().ok();
-    let user = account.and_then(|account| account.user).map(|user| user.id);
-    let start = saved_start(&backfill, user.as_deref());
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -913,6 +903,10 @@ pub(super) fn run_for_device(
             continue;
         }
         let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
+        // Without an answer nothing goes in this pass.
+        let start = backfill
+            .start(fetched.as_ref().and_then(|hint| hint.history_start_at))
+            .map(crate::backfill::first_whole_day);
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
@@ -1188,7 +1182,7 @@ pub(super) fn begin_run_for_build(
 }
 
 impl SourceStats {
-    /// The start date as the pass line shows it, when there is a clear one.
+    /// The start date as the pass line shows it.
     pub(super) fn start_day(&self) -> Option<String> {
         let day = super::upload::ymd(self.upload_start?);
         (!day.is_empty()).then_some(day)
@@ -1197,12 +1191,9 @@ impl SourceStats {
     /// What the daily upload did under the account's start date, for the pass
     /// line: counts and the start day, nothing else.
     pub(super) fn send_fields(&self) -> String {
-        let unclear = self.upload_start.is_some() && self.start_day().is_none();
         let mut fields = format!(
-            "upload_sent={} upload_left_no_day={} upload_start_unclear={}",
-            self.uploaded,
-            self.upload_left_no_day,
-            u8::from(unclear)
+            "upload_sent={} upload_left_no_day={}",
+            self.uploaded, self.upload_left_no_day
         );
         if let Some(day) = self.start_day() {
             fields.push_str(&format!(" upload_start_day={day}"));
@@ -1467,30 +1458,6 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // One run.
 // -------------------------------------------------------------------------
 
-/// The first day this account takes, when another one used this Mac before
-/// and its history stays behind: the first whole UTC day after the saved time.
-/// The day itself cannot be split. A start that was saved but cannot be read,
-/// or was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
-/// reaches. This narrows uploads only: what is read and kept here is the same.
-pub(crate) fn saved_start(
-    state: &crate::backfill::BackfillState,
-    user: Option<&str>,
-) -> Option<Day> {
-    let saved = state.backfill_cutoff_at.as_deref();
-    let owner = state.backfill_cutoff_user_id.as_deref();
-    // An owner or destination without a time is what is left of a start.
-    let traces = owner.is_some() || state.backfill_cutoff_destination_namespace.is_some();
-    if saved.is_none() && !traces && !state.prior_history_unverified {
-        return None;
-    }
-    let known = saved
-        .filter(|_| user.is_some() && owner == user)
-        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-        // A time past the last UTC date is no date.
-        .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC));
-    Some(known.map_or(Day::MAX, |at| day_of(at.date()) + 1))
-}
-
 pub(super) struct Run<'a> {
     pub(super) clock: &'a window_upload::PassClock,
     pub(super) roster: Option<crate::snapshot_roots::confirmed::Scope>,
@@ -1582,14 +1549,7 @@ pub(super) struct SourceStats {
     /// account's start. Stays 0 until the start's first day has come.
     pub(super) upload_left_no_day: u64,
     /// The first day the daily upload takes, when the account has a start.
-    /// A day that is no date is an unclear start: nothing goes.
     pub(super) upload_start: Option<Day>,
-    /// Folders whose daily upload waits because the account's start is lost.
-    /// `None` when the pass did not look at every folder: an unclear start, a
-    /// day before the start's first, a folder list or receipt it cannot read.
-    pub(super) uploads_start_lost: Option<u64>,
-    /// A folder's receipts could not be read, so whether it waits is not known.
-    pub(super) receipt_unread: bool,
     pub(super) upload_dropped_non_v2: u64,
     pub(super) upload_dropped_unsafe: u64,
     /// Request bytes of the uploads sent, and the daily rows the server

@@ -123,6 +123,7 @@ scalar!(
     f64,
     serde::de::IgnoredAny,
     std::time::Instant,
+    time::OffsetDateTime,
     ottto_protocol::CreditAmount,
     ()
 );
