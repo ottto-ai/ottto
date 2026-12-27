@@ -105,6 +105,15 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether a file held for incomplete ownership settles only when discovery
+    /// ends, so that queued work can still settle it.
+    pub(crate) const fn held_files_settle_after_discovery(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
     /// Whether this source retains file growth as debt across passes.
     /// Unsampled reads of such files also pass through Full admission.
     pub(super) const fn retains_growth_debt(self) -> bool {
