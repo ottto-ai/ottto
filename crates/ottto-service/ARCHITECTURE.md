@@ -749,6 +749,15 @@ projected from wall time plus the remaining awake duration. All elapsed decision
 `scan_clock::now()`, so sleep does not age the pulse. This observation never changes cadence,
 canonical health, upload decisions or persisted state.
 
+The same pulse keeps when the source last had nothing left to send, and the status answers the
+oldest of these over the sources that are on as `all_sent_at`. A pass sets it at its end, an idle
+pass included; a round that skips the pass because the cadence is not due renews it while no file
+changed. A failed, shed or offline round, an entity refused for now, a page or file cut at its
+budget and a first import that can go on leave it where it was. A permanent refusal or a local
+hold does not: the entity waits on something other than the next round. An entity refused for now
+counts only in the round that offered it; its own retry clock may run through clean rounds.
+Absent means unknown: after a start until each source that is on ended such a round.
+
 Existing resource records carry fixed command classes, child starts and per-PID
 child CPU totals; arguments, paths and command output are never included.
 

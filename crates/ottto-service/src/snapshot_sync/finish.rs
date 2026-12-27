@@ -1083,6 +1083,7 @@ pub(super) fn finish_sync_source(
         // The walk's census still stands, so this is a completed scan. Without
         // it a gated source reads stalled between listing walks.
         record_collection_complete(source, &current_rfc3339());
+        super::note_all_sent(source, Some(true));
         let counts = SyncCounts::from_scan_result(&scan_result, 0, receipt_window_days);
         eprintln!("{}", counts.terminal_census_line(source.api_slug()));
         if let Some((pass, _)) = walk_idle_pass {
@@ -2012,7 +2013,7 @@ pub(super) fn finish_sync_source(
         upload_completed,
         backfill_succeeded,
     };
-    settle_pass_and_markers(
+    let left_for_later = settle_pass_and_markers(
         &env,
         &scan_result,
         &index,
@@ -2044,7 +2045,12 @@ pub(super) fn finish_sync_source(
         &scan_result,
         walk_idle_pass,
         end,
-    )
+    )?;
+    // A refusal for good is an answer, and a hold keeps its own reason; only a
+    // body the server refused for now is still to be sent.
+    let refused_for_now = deferred_entity_count.is_some() && !resolved_permanent_rejections;
+    super::note_all_sent(source, Some(!left_for_later && !refused_for_now));
+    Ok(())
 }
 
 /// The state a failed upload's terminal receipt carries, and the context its

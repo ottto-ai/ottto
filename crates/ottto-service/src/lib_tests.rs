@@ -4146,6 +4146,10 @@ mod tests {
                     );
                     snapshot_sync::start_collection_health(scan_source);
                     assert_eq!(status().collection.unwrap().state, Collecting);
+                    snapshot_sync::note_all_sent(scan_source, Some(true));
+                    let answer =
+                        status_from_state_with_relay_finding(&mut daemon.state().unwrap(), None);
+                    assert!(answer.all_sent_at.is_some());
                     assert!(
                         daemon.state().unwrap().sources[0].collection.is_none(),
                         "response only"

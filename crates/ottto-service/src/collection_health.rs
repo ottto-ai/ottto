@@ -10,6 +10,9 @@ pub(crate) struct Pulse {
     completed: Option<(Instant, String)>,
     backoff_until: Option<Instant>,
     offline: bool,
+    /// Whether the last pass left nothing to send, and when that last held.
+    pub(crate) all_sent: bool,
+    pub(crate) all_sent_at: Option<OffsetDateTime>,
 }
 
 impl Pulse {
@@ -19,6 +22,8 @@ impl Pulse {
             completed: None,
             backoff_until: None,
             offline: false,
+            all_sent: false,
+            all_sent_at: None,
         }
     }
 

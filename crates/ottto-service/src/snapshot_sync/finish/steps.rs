@@ -328,6 +328,10 @@ pub(super) fn fold_local_evidence(
 /// detected-uses cache, then the two backfill markers in order, each under its
 /// own condition, with a best-effort first-read tier save between them. A
 /// marker write failure fails the pass before upload progress is retired.
+///
+/// Returns whether the pass left work it could do for a later one: a page or a
+/// file cut at its budget, or a first import that can go on. Held and refused
+/// entities are not such work.
 pub(super) fn settle_pass_and_markers(
     env: &FinishEnv<'_>,
     scan_result: &SourceScanResult,
@@ -335,7 +339,7 @@ pub(super) fn settle_pass_and_markers(
     upload_progress: &SnapshotUploadProgress,
     local_holds: &LocalHoldSettlement,
     end: PassEnd<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let FinishEnv {
         source,
         device,
@@ -372,17 +376,26 @@ pub(super) fn settle_pass_and_markers(
             upload_destination_namespace,
         );
     let power = continuation::MacPlatformSignals::default().power();
+    let runnable = index.runnable_walk_or_followup(
+        scan_result,
+        &local_holds.held_fingerprints,
+        local_holds.progress_blocking,
+        fresh_offer,
+        &current_rfc3339(),
+    );
+    let mut left_for_later = scan_result.continuation_ticket().is_some()
+        || (scan_result.page_byte_budget_hit && scan_result.census_status.pending_work)
+        || continuation::resident_scan_requested(scan_result, first_read_bootstrap)
+        || (first_read_bootstrap
+            && (runnable
+                || backfill_state
+                    .first_read_tier(upload_destination_namespace, source)
+                    .is_some()));
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
         power,
-        index.runnable_walk_or_followup(
-            scan_result,
-            &local_holds.held_fingerprints,
-            local_holds.progress_blocking,
-            fresh_offer,
-            &current_rfc3339(),
-        ),
+        runnable,
     ) {
         // The final tier runs gentler: background QoS at the same bootstrap pace.
         let first_import =
@@ -444,6 +457,7 @@ pub(super) fn settle_pass_and_markers(
         ) {
             // Every participant reads the next tier now; the final at background QoS.
             Ok(Some((wake, first_import))) => {
+                left_for_later = true;
                 env.daemon.wake_composition_history();
                 for participant in wake {
                     continuation::request_resident_scan_on_power(participant, first_import, power);
@@ -472,7 +486,7 @@ pub(super) fn settle_pass_and_markers(
             env.daemon.wake_composition_history();
         }
     }
-    Ok(())
+    Ok(left_for_later)
 }
 
 /// Retires this pass's upload progress after the index save and any marker
