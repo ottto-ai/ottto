@@ -162,7 +162,17 @@ fn a_repository_whose_folder_name_is_refused_leaves_its_files_outside() {
     let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
     let user = crate::snapshot_sync::home_dir().unwrap();
     let user = user.file_name().unwrap().to_str().unwrap();
-    for refused in [key.as_str(), user, "bearer tools", "two  spaces", "a:b"] {
+    let long = "a".repeat(65);
+    let uuid = format!("copy-{}-4000-8000-{}", "1234abcd-0000", "0".repeat(12));
+    for refused in [
+        long.as_str(),
+        &uuid,
+        key.as_str(),
+        user,
+        "bearer tools",
+        "two  spaces",
+        "a:b",
+    ] {
         let root = repositories();
         let own = id(&root.join("repo"));
         fs::rename(root.join("other"), root.join(refused)).unwrap();

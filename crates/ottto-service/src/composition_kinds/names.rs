@@ -262,7 +262,9 @@ fn holds_id(name: &str) -> bool {
             .any(|word| word.len() == 32)
 }
 
-fn label(raw: &str) -> Option<String> {
+/// One part of a name as the server takes it: a tool, a server, or the folder
+/// name of another repository.
+pub(crate) fn label(raw: &str) -> Option<String> {
     if raw.contains(['/', '\\']) || raw.chars().count() > MAX_LABEL_CHARS {
         return refused();
     }

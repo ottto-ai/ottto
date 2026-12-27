@@ -193,6 +193,7 @@ impl Names<'_> {
         let (repository, path) = cache.file_in_checkout(full)?;
         let folder = repository.name.as_deref()?;
         let sent = repository.hash != *own
+            && kinds::names::label(folder).as_deref() == Some(folder)
             && safe_repository_label(folder).as_deref() == Some(folder)
             && checked_file_path(folder).is_some()
             && checked_file_path(path).is_some();
