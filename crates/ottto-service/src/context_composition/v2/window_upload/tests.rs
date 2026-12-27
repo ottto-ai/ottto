@@ -31,13 +31,16 @@ fn hint(name: &str, day: i64) -> Hint {
 }
 
 pub(in crate::context_composition::v2) fn typed_hint(at: OffsetDateTime) -> FetchedHint {
-    Hint {
+    typed_settings(Hint {
         at: at.unix_timestamp_nanos() as i64,
-        token_types: true,
         labels_on_since: Some(1),
         ..hint("a", 0)
-    }
-    .into()
+    })
+}
+
+pub(in crate::context_composition::v2) fn typed_settings(mut hint: Hint) -> FetchedHint {
+    hint.token_types = true;
+    hint.into()
 }
 
 pub(in crate::context_composition::v2) fn decode_columns(body: &Value) -> Value {

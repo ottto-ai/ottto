@@ -1149,6 +1149,7 @@ fn process_scope(
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changes = BTreeSet::new();
+    let mut connectors = false;
     // Changed shards as saved, for this pass's send.
     let mut saved = Vec::new();
     let mut ack = None;
@@ -1340,6 +1341,7 @@ fn process_scope(
             {
                 changes.insert(id);
             }
+            connectors |= (checkpoint.parse.counts.iter()).any(|r| !r.connectors.is_empty());
             true
         });
         stats.cold_compacted += compacted;
@@ -1403,6 +1405,10 @@ fn process_scope(
     }
     if !index.scope_generations.contains_key(scope_id) {
         initialize_marker(run, source, index, scope_id, generation, stats);
+    }
+    if connectors {
+        // Not swept yet: labels turned off reach a folder without a session day.
+        index.window_masks.entry(scope_id.to_owned()).or_default();
     }
     if !changes.is_empty() {
         if index.owed_windows.insert(scope_id.to_owned()) {

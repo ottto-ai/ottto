@@ -22,6 +22,7 @@ struct File {
     bytes: Vec<u8>,
     starts: Starts,
     skills_cut: Option<Parts>,
+    connectors: Connectors,
 }
 
 impl File {
@@ -63,6 +64,7 @@ impl File {
         root: &str,
     ) -> Option<Places> {
         let reply = Reply {
+            connectors: &self.connectors,
             request,
             measured_input,
             ctx: ctx(),
@@ -306,18 +308,21 @@ fn first_then_compacted() {
 fn kept_calls_and_results_go_by_their_tool() {
     start_token_meter::with_test_lend(|| {
         let connector = "mcp__0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f__search";
+        let named = "mcp__1a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f__search";
         // Two calls share the last id.
         let calls = [
             ("t1", "Bash", "Bash"),
             ("t2", connector, "other connector/search"),
             ("t3", "Bash", "Bash"),
             ("t3", "Read", "Read"),
+            ("t4", named, "claude_ai_Slack/search"),
         ];
         let results = [
             ("t2", "one two", Some("other connector/search")),
             ("t1", "three", Some("Bash")),
             ("t1", "four five", None),
             ("t3", "six", None),
+            ("t4", "seven", Some("claude_ai_Slack/search")),
         ];
         let uses = calls
             .iter()
@@ -333,6 +338,8 @@ fn kept_calls_and_results_go_by_their_tool() {
         ];
         for (call_labels, result_labels) in [(true, true), (false, true), (true, false)] {
             let mut file = File::default();
+            let id = "1a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f";
+            (file.connectors).insert(id.into(), Some("claude_ai_Slack".into()));
             file.starts.open(true);
             for (line, labels) in lines.iter().zip([true, call_labels, result_labels, true]) {
                 file.feed_as(&line.to_string(), Some(labels));

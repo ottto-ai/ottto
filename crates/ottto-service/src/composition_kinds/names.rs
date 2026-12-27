@@ -395,7 +395,9 @@ pub(crate) fn connector_server(id: &str, block: &str) -> Option<Box<str>> {
     if server.len() == CLAUDE_AI.len() {
         return None;
     }
-    label(&server).map(String::into_boxed_str)
+    label(&server)
+        .filter(|server| !named_by_id(server))
+        .map(String::into_boxed_str)
 }
 
 #[cfg(test)]
