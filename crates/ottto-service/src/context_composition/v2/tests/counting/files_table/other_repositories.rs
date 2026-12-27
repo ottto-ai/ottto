@@ -155,6 +155,51 @@ fn a_name_in_another_repository_asks_the_disk_about_no_further_path() {
     assert!(!name.listed() && all.is_empty());
 }
 
+/// Texts that may not go out as a repository's name.
+#[test]
+fn a_repository_whose_folder_name_is_refused_leaves_its_files_outside() {
+    // Made here, so that the repository holds no such text.
+    let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let user = crate::snapshot_sync::home_dir().unwrap();
+    let user = user.file_name().unwrap().to_str().unwrap();
+    for refused in [key.as_str(), user, "bearer tools", "two  spaces", "a:b"] {
+        let root = repositories();
+        let own = id(&root.join("repo"));
+        fs::rename(root.join("other"), root.join(refused)).unwrap();
+        let file = format!("{refused}/src/a.rs");
+        let (name, _) = asked(&root, &file, Some(&own), true);
+        assert!(
+            name.0 == Some(Place::Outside) && name.1.is_none(),
+            "{refused}"
+        );
+    }
+}
+
+/// The instruction files at a window's start, and the daily list.
+#[test]
+fn only_the_file_table_names_another_repository() {
+    let root = repositories();
+    let own = id(&root.join("repo"));
+    for folder in ["repo", "other"] {
+        fs::write(root.join(folder).join("AGENTS.md"), "x").unwrap();
+    }
+    let mut cache = GitRootCache::v2();
+    cache.home = Some(root.clone());
+    let mut names = Names::Resolve {
+        cache: &mut cache,
+        repository_hash: Some(&own),
+    };
+    let path = |folder: &str| root.join(folder).join("AGENTS.md").display().to_string();
+    // The table's own answer is known first, and changes neither.
+    assert!(names.file_name(&path("other"), true).elsewhere().is_some());
+    assert_eq!(names.repository_path(&path("other")), None);
+    assert_eq!(
+        names.repository_path(&path("repo")).as_deref(),
+        Some("AGENTS.md")
+    );
+    assert_eq!(names.name(&path("other")).as_deref(), Some("AGENTS.md"));
+}
+
 #[test]
 fn a_session_keeps_the_name_apart_from_its_own_files() {
     let root = repositories();

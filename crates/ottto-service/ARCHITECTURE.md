@@ -1232,14 +1232,19 @@ The separate daily list (`top_files`) can still use a bare file name outside it.
 
 With `session_days_file_costs_ok`, labels and path permission, a typed day
 can send 16 columns. Each row identifies a file or group, its type and
-its parent model, part, tool and command. The two repository cells stay
-empty. A file of the session's own repository has its path inside it. Others
+its parent model, part, tool and command. The two repository cells are filled
+only for a file of another repository. A file of the session's own repository
+has its path inside it. Others
 go as `agent`, `temporary` or `outside`; one that is gone when its line is
 first read has neither, except in the agent and temporary folders. In a session
 with a repository, a file of another one goes with place `repository`, that
-repository's id, the folder name of its main checkout and the path inside it.
-Id and name equal those of `resolve_repository_identity`. They come from the
-small files git keeps in a checkout, so git is not run, and the disk is asked
+repository's id, its name and the path inside it. The name is the folder name of
+the main checkout, or of the file's own checkout when the shared git folder is
+not called `.git`; the place checked below is then that git folder itself.
+Where there is a name, id and name equal those of `resolve_repository_identity`,
+unless git's `core.worktree` names another folder. They come from the folders and
+the small files git keeps in a checkout, never from a remote address. Git is not
+run, and the disk is asked
 about the same paths as for a file of the session's own repository. It stays
 `outside` where the checkout, or its main one, is the home folder of any account
 or above it, is inside another account's folder, or is the top folder of a disk

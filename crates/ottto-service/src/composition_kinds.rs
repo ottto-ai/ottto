@@ -827,7 +827,7 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<
         return None;
     }
     let (common_dir, linked) = match read_small(&git_dir.join("commondir")) {
-        Some(text) if !text.trim().is_empty() => (git_dir.join(text.trim()), true),
+        Some(text) if !matches!(text.trim(), "" | ".") => (git_dir.join(text.trim()), true),
         _ => (git_dir, false),
     };
     if !asked(common_dir.join("objects")).is_dir() || !asked(common_dir.join("refs")).is_dir() {
@@ -839,16 +839,18 @@ pub(crate) fn repository(root: &Path, home: Option<&Path>, user: u32) -> Option<
             .is_ok_and(|entry| entry.uid() == user)
     };
     let own = owned(root) && owned(&common_dir);
-    let common_dir = asked(&common_dir).canonicalize().unwrap_or(common_dir);
+    // An unresolved folder can still be compared. It gives no name.
+    let real = asked(&common_dir).canonicalize().ok();
+    let resolved = real.is_some();
+    let common_dir = real.unwrap_or(common_dir);
     let hash = crate::context_footprint::sha256_hex(&[common_dir.to_string_lossy().as_ref()]);
     let name = asked(root).canonicalize().ok().and_then(|root| {
-        let main = linked
-            .then(|| crate::context_footprint::main_checkout_dir(&common_dir))
-            .flatten()
-            .unwrap_or(&root);
+        let main = crate::context_footprint::main_checkout_dir(&common_dir);
         let hidden = |folder: &Path| names_an_owner(folder, home);
-        (own && !hidden(&root) && !hidden(main))
-            .then(|| main.file_name()?.to_str().map(str::to_string))?
+        let place = main.unwrap_or(&common_dir);
+        let named = main.filter(|_| linked).unwrap_or(&root);
+        (own && resolved && !hidden(&root) && !hidden(place))
+            .then(|| named.file_name()?.to_str().map(str::to_string))?
     });
     Some(Repository { hash, name })
 }

@@ -1837,46 +1837,86 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     std::fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q"]);
     git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    let worktree = scratch.join("worktree");
+    let text = |folder: &str| scratch.join(folder).to_str().unwrap().to_string();
     git(
         &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "side",
-            worktree.to_str().unwrap(),
-        ],
+        &["worktree", "add", "-q", "-b", "side", &text("worktree")],
     );
-    // Two clones with one folder name, and a git folder kept elsewhere.
-    let text = |folder: &str| scratch.join(folder).to_str().unwrap().to_string();
-    for folder in ["one", "two"] {
+    // Two clones with one folder name, one with a remote address, git folders
+    // kept elsewhere, a submodule, and a repository inside another one.
+    for folder in ["one", "two", "far", "moved/before"] {
         std::fs::create_dir_all(scratch.join(folder)).unwrap();
     }
-    git(&main, &["clone", "-q", ".", &text("one/clone")]);
-    git(&main, &["clone", "-q", ".", &text("two/clone")]);
-    let apart = format!("--separate-git-dir={}", text("kept"));
-    git(&main, &["clone", "-q", &apart, ".", &text("apart")]);
-    let clones = ["one/clone", "two/clone", "apart"].map(|folder| scratch.join(folder));
-    for (root, name) in [&main, &worktree]
-        .into_iter()
-        .chain(&clones)
-        .zip(["main", "main", "clone", "clone", "apart"])
-    {
-        let found = repository(root, None, user()).unwrap();
-        let identity = crate::context_footprint::resolve_repository_identity(root, true);
-        assert_eq!(Some(found.hash), identity.repository_hash, "{root:?}");
-        assert_eq!(found.name, identity.repository_label, "{root:?}");
-        assert_eq!(found.name.as_deref(), Some(name), "{root:?}");
+    for folder in ["one/clone", "two/clone"] {
+        git(&main, &["clone", "-q", ".", &text(folder)]);
     }
-    assert_ne!(repository_hash(&clones[0]), repository_hash(&clones[1]));
+    let remote = "https://git.example/owner/project.git";
+    git(
+        &scratch.join("one/clone"),
+        &["remote", "set-url", "origin", remote],
+    );
+    for (folder, kept) in [("apart", "kept"), ("away", "far/.git")] {
+        let kept = format!("--separate-git-dir={}", text(kept));
+        git(&main, &["clone", "-q", &kept, ".", &text(folder)]);
+    }
+    let (file, from) = ("protocol.file.allow=always", text("main"));
+    let add = ["-c", file, "submodule", "add", "-q", from.as_str(), "part"];
+    git(&scratch.join("two/clone"), &add);
+    git(&main, &["init", "-q", "inner"]);
+    // A main checkout renamed after it got a worktree, and one repaired.
+    for repaired in [false, true] {
+        let before = scratch.join("moved/before");
+        std::fs::create_dir_all(&before).unwrap();
+        git(&before, &["init", "-q"]);
+        git(&before, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let side = format!("moved/side-{repaired}");
+        git(
+            &before,
+            &["worktree", "add", "-q", "-b", "side", &text(&side)],
+        );
+        let after = scratch.join(format!("moved/after-{repaired}"));
+        std::fs::rename(&before, &after).unwrap();
+        if repaired {
+            git(&after, &["worktree", "repair", &text(&side)]);
+        }
+    }
+    std::os::unix::fs::symlink(&main, scratch.join("link")).unwrap();
+    std::os::unix::fs::symlink(&*scratch, scratch.join("above")).unwrap();
+    for (folder, name) in [
+        ("main", Some("main")),
+        ("worktree", Some("main")),
+        ("one/clone", Some("clone")),
+        ("two/clone", Some("clone")),
+        ("apart", Some("apart")),
+        ("away", Some("away")),
+        ("two/clone/part", Some("part")),
+        ("main/inner", Some("inner")),
+        ("moved/after-false", Some("after-false")),
+        // Its pointer leads to the folder's old place.
+        ("moved/side-false", None),
+        ("moved/after-true", Some("after-true")),
+        ("moved/side-true", Some("after-true")),
+        ("link", Some("main")),
+        ("above/worktree", Some("main")),
+        ("above/one/clone", Some("clone")),
+    ] {
+        let root = scratch.join(folder);
+        let identity = crate::context_footprint::resolve_repository_identity(&root, true);
+        let found = repository(&root, None, user());
+        let hash = found.as_ref().map(|found| found.hash.clone());
+        assert_eq!(hash, identity.repository_hash, "{folder}");
+        let found = found.and_then(|found| found.name);
+        assert_eq!(found, identity.repository_label, "{folder}");
+        assert_eq!(found.as_deref(), name, "{folder}");
+    }
+    let id = |folder: &str| repository_hash(&scratch.join(folder)).unwrap();
+    assert_ne!(id("one/clone"), id("two/clone"));
+    // Both checkouts are one repository.
+    assert_eq!(id("main"), id("worktree"));
     // Folders of another account than the one asking.
     let other = repository(&main, None, user() + 1).unwrap();
     assert_eq!(Some(other.hash), repository_hash(&main));
     assert_eq!(other.name, None);
-    // Both checkouts are one repository.
-    assert_eq!(repository_hash(&main), repository_hash(&worktree));
     // A `.git` that is not a git folder names no repository.
     let fake = scratch.join("fake");
     std::fs::create_dir_all(fake.join(".git")).unwrap();
