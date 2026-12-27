@@ -869,4 +869,3 @@ mod first_read;
 mod lists_first_day;
 mod names_day;
 mod names_from_day;
-mod reader;
