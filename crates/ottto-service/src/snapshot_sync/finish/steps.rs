@@ -375,7 +375,7 @@ pub(super) fn settle_pass_and_markers(
             source,
             upload_destination_namespace,
         );
-    let power = continuation::MacPlatformSignals::default().power();
+    let existing = continuation::resident_scan_requested(scan_result, first_read_bootstrap);
     let runnable = index.runnable_walk_or_followup(
         scan_result,
         &local_holds.held_fingerprints,
@@ -383,20 +383,30 @@ pub(super) fn settle_pass_and_markers(
         fresh_offer,
         &current_rfc3339(),
     );
+    let power = continuation::MacPlatformSignals::default().power();
+    // The server refuses a new account's sessions until it knows the account.
+    // With no other work, the next pass comes when the first may be sent again.
+    let waiting = first_read_bootstrap
+        && !existing
+        && !runnable
+        && upload_progress
+            .identity_503_pending
+            .as_ref()
+            .is_some_and(|sessions| !sessions.is_empty());
+    let account_wait = continuation::account_wait(source, waiting, accepted, power);
     let mut left_for_later = scan_result.continuation_ticket().is_some()
         || (scan_result.page_byte_budget_hit && scan_result.census_status.pending_work)
-        || continuation::resident_scan_requested(scan_result, first_read_bootstrap)
+        || existing
         || (first_read_bootstrap && runnable);
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
         power,
-        runnable,
+        runnable || account_wait.is_some(),
     ) {
         // The final tier runs gentler: background QoS at the same bootstrap pace.
         let first_import =
             first_import && !backfill_state.first_read_tier_final(upload_destination_namespace);
-        let existing = continuation::resident_scan_requested(scan_result, first_read_bootstrap);
         pass_outcomes(|counts| {
             counts.paced_request_existing = u64::from(existing);
             counts.paced_request_bootstrap_runnable = u64::from(!existing);
@@ -404,7 +414,15 @@ pub(super) fn settle_pass_and_markers(
             counts.paced_power_allowed = u64::from(power == continuation::PlatformState::Allowed);
             counts.paced_power_battery = u64::from(power == continuation::PlatformState::Battery);
         });
-        continuation::request_resident_scan_on_power(source, first_import, power);
+        let import_gap = first_read_bootstrap
+            .then(|| backfill_state.first_import_battery_gap(upload_destination_namespace));
+        continuation::request_resident_scan_on_power(
+            source,
+            first_import,
+            power,
+            import_gap,
+            account_wait.unwrap_or_default(),
+        );
     }
 
     // Refresh the per-source detected-uses cache the daemon health assembly
@@ -455,8 +473,16 @@ pub(super) fn settle_pass_and_markers(
             Ok(Some((wake, first_import))) => {
                 left_for_later = true;
                 env.daemon.wake_composition_history();
+                let import_gap = crate::backfill::load_backfill_state(support_dir)
+                    .first_import_battery_gap(upload_destination_namespace);
                 for participant in wake {
-                    continuation::request_resident_scan_on_power(participant, first_import, power);
+                    continuation::request_resident_scan_on_power(
+                        participant,
+                        first_import,
+                        power,
+                        Some(import_gap),
+                        std::time::Duration::ZERO,
+                    );
                 }
             }
             Ok(None) => {}

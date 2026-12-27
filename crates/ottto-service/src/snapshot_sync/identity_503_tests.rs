@@ -60,7 +60,15 @@ fn identity_503_paged_ack_terminal_and_successor_custody() {
         .lock()
         .unwrap()
         .push_back(AckScriptedPost::Identity("503 Service Unavailable"));
+    let sent_at = current_unix_seconds();
     home.finish(preparation, index, scan).unwrap();
+    let retry_at = with_source_cadence(SnapshotSource::ClaudeCode, |c| c.account_retry_at)
+        .flatten()
+        .expect("the refusal names when the session may be sent again");
+    assert!(
+        (sent_at + 60..=current_unix_seconds() + 72).contains(&retry_at),
+        "the server's 60 seconds and its jitter"
+    );
     let key = cache_session_key(IDENTITY_PIPELINE_ROOT);
     assert_eq!(
         reload(&progress_path).identity_503_pending,

@@ -1622,6 +1622,26 @@ pub(super) fn finish_sync_source(
     pass_outcomes(|counts| counts.accepted = accepted);
     // Main-upload mode ends with it; retries never record or drain custody.
     let identity_503_this_pass = upload_progress.identity_503_pass.take();
+    let account_retry_at = scan_result
+        .snapshots
+        .iter()
+        .filter(|item| {
+            identity_503_this_pass.as_ref().is_some_and(|refused| {
+                refused.contains(&cache_session_key(&item.source_session_id))
+            })
+        })
+        .filter_map(|item| {
+            upload_progress
+                .quarantined_fingerprints
+                .get(&item.snapshot_fingerprint)
+        })
+        .map(|record| record.retry_after_unix_seconds)
+        .min();
+    if let Some(at) = account_retry_at {
+        with_source_cadence(source, |cadence| {
+            cadence.note_account_refusal(at, current_unix_seconds())
+        });
+    }
     // The logical offer ends here; normal bounded HTTP retries happened inside.
     if !bootstrap_offer_finished {
         // Bootstrap already classified its failed logical offer. A routed
