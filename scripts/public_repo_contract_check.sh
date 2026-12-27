@@ -621,6 +621,12 @@ def check_privacy_docs_contracts() -> None:
             "service architecture must prohibit duplicate setup/repair logic",
         ),
         (
+            "must not upload raw prompts, raw responses, tool output,\n"
+            "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
+            "absolute local paths",
+            "service architecture must prohibit uploading raw private local data and local paths",
+        ),
+        (
             "email is permitted only in the named status display\nfields",
             "service architecture must scope email to named status display fields",
         ),

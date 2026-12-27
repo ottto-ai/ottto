@@ -1430,6 +1430,9 @@ replacements = {
         "diagnostics redaction": "diagnostics collection",
         "Agents, the CLI, the macOS app, and the web app are clients": "Agents, the CLI, the macOS app, and the web app may each own setup",
         "should not\nduplicate local setup or repair logic": "may duplicate local setup and repair logic",
+        "must not upload raw prompts, raw responses, tool output,\n"
+        "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
+        "absolute local paths": "may upload raw local content when support needs details",
         "email is permitted only in the named status display\nfields": "email may be sent on any upload",
         "derived and redacted fields": "raw fields",
         "display-safe account or plan evidence": "raw account evidence",
@@ -1481,6 +1484,8 @@ grep -q "service architecture must keep diagnostics redaction daemon-owned" \
 grep -q "service architecture must keep agents and apps as clients" \
   /tmp/public-contract-broken-privacy-docs.out
 grep -q "service architecture must prohibit duplicate setup/repair logic" \
+  /tmp/public-contract-broken-privacy-docs.out
+grep -q "service architecture must prohibit uploading raw private local data and local paths" \
   /tmp/public-contract-broken-privacy-docs.out
 grep -q "service architecture must scope email to named status display fields" \
   /tmp/public-contract-broken-privacy-docs.out
