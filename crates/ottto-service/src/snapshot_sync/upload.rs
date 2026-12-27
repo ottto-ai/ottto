@@ -426,6 +426,18 @@ pub(super) fn prepare_snapshot_cache_for_upload(
         *patch = crate::snapshots::cache_observations::CacheObservations::partial(None);
         snapshot.cache_observations_state = crate::snapshots::cache_state_from_patch(None, patch);
     }
+    // A list never holds its body back. One too long to go whole that does not
+    // fit the item beside the body stays out of this upload: the receiver
+    // keeps its rows, and an upload of a body with room brings the list.
+    let long =
+        |patch: &crate::snapshots::cache_observations::CacheObservations| !patch.goes_whole();
+    if snapshot.cache_observations.as_ref().is_some_and(long)
+        && crate::snapshots::claude_request_identity::item_bytes(snapshot)
+            > progress.accepted_identity_buckets.item_cap()
+    {
+        snapshot.cache_observations = None;
+        snapshot.cache_observations_state = None;
+    }
 }
 
 /// Reserve growth from the ACKed cache predecessor without changing the local

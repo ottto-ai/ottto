@@ -1709,6 +1709,50 @@ fn combined_revision_wire_uses_same_scan_index_and_ack_predecessor() {
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
+/// [money] A cache list never holds its body back. A long list that does not
+/// fit the item beside the body stays out of that upload and out of the
+/// reserve the Claude fitting uses; the same list goes with a smaller body.
+#[test]
+fn a_long_cache_list_that_does_not_fit_beside_its_body_stays_out() {
+    use crate::snapshots::cache_observations::{Operation, MAX_OPERATIONS};
+    use crate::snapshots::claude_request_identity::{item_bytes, MAX_ITEM_BYTES};
+    let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();
+    let patch = item.cache_observations.as_mut().unwrap();
+    let upsert = patch.operations[0].clone();
+    patch.operations = (0..=MAX_OPERATIONS)
+        .map(|n| {
+            let mut operation = upsert.clone();
+            let Operation::Upsert { observation } = &mut operation else {
+                panic!("fixture upsert");
+            };
+            observation.event_id = format!("cache:{n:064x}");
+            operation
+        })
+        .collect();
+    let progress = test_upload_progress();
+    let projected = |item: &SnapshotItem| {
+        let mut projected = item.clone();
+        prepare_snapshot_cache_for_upload(&mut projected, &progress, true);
+        projected
+    };
+    let mut bare = item.clone();
+    bare.cache_observations = None;
+    let mut large = item.clone();
+    large.status = "x".repeat(MAX_ITEM_BYTES - item_bytes(&bare) - 1_024);
+    assert!(item_bytes(&large) > MAX_ITEM_BYTES);
+    let sent = projected(&large);
+    assert!(sent.cache_observations.is_none() && sent.cache_observations_state.is_none());
+    assert!(item_bytes(&sent) <= MAX_ITEM_BYTES, "the body goes");
+    assert_eq!(identity_cache_wire_reserve(&large, &progress, false), 0);
+
+    let rows = |item: &SnapshotItem| item.cache_observations.as_ref().unwrap().operations.len();
+    assert_eq!(rows(&projected(&item)), MAX_OPERATIONS + 1, "a smaller body");
+    // A list short enough to go whole is not measured.
+    let patch = large.cache_observations.as_mut().unwrap();
+    patch.operations.truncate(MAX_OPERATIONS);
+    assert_eq!(rows(&projected(&large)), MAX_OPERATIONS);
+}
+
 #[test]
 fn cache_overcap_byte_trim_witness_network_and_ack_use_identical_completion() {
     let (patch, prior) =

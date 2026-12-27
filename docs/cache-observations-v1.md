@@ -38,6 +38,10 @@ one upload, the rows the server lacks. Cumulative state permits 512 rows and
 accepted evidence; it does not silently evict rows or introduce another
 uploader.
 
+A list never holds its body back. A list too long to go whole that does not fit
+the item beside its body stays out of that upload: the body goes, the receiver
+keeps the rows it holds, and an upload of a body with room brings the list.
+
 A session with more observations than the cumulative state permits sends the
 earliest ones in owned session order plus the exact number of later
 observations. Appends can complete the last row's next-request witness without
