@@ -516,7 +516,7 @@ fn counts_from(ahead: i64, begins: i64, change: impl Fn(&Path, Source)) {
         fs::create_dir_all(&dir).unwrap();
         install(&dir, source, 0, true).unwrap();
         write_json(&dir.join(CLOCK_FILE), &ClockMark { nanos: NOON }).unwrap();
-        let at_noon = |destination| Hint {
+        let at_noon = |destination: &str| Hint {
             at: NOON,
             destination: destination.into(),
             ..from(day(1))
