@@ -2,7 +2,7 @@
 use super::super::{decode::Raw, window_upload::model_id_ok};
 use super::claude::{At, Reply, Starts};
 use super::codex::{usage_digest, Input, Pending};
-use super::{NameRules, Places};
+use super::{Key, NameRules, Parts, Places};
 use crate::context_counter::{Day, DaySums, Model, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +21,10 @@ pub(super) struct Start {
     pub(super) places: Places,
     pub(super) day: Option<Day>,
     pub(super) model: Model,
+    /// The skills whose description the session's first list cuts short.
+    /// `None` when that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skills_cut: Option<Parts>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ impl Saved {
                     size_of::<(i64, Start)>()
                         + s.places.0.heap_bytes()
                         + s.model.as_deref().map_or(0, str::len)
+                        + s.skills_cut.as_ref().map_or(0, Parts::heap_bytes)
                 })
                 .sum::<usize>()
     }
@@ -77,9 +82,33 @@ impl Saved {
         if let Some(p) = &mut self.pending {
             p.1.parts.hide_names(NameRules::default());
         }
+        if let Some(claude) = &mut self.claude {
+            claude.hide_names();
+        }
         for start in self.windows.values_mut() {
             start.places.hide_names(NameRules::default());
+            if let Some(cut) = &mut start.skills_cut {
+                cut.hide_names(NameRules::default());
+            }
         }
+    }
+
+    /// For a session that starts on `day`: its second of the day, how many
+    /// descriptions its skill list cuts short, and the names that may go.
+    pub(in super::super) fn skills_cut(
+        &self,
+        day: Day,
+        names: NameRules,
+    ) -> Option<(i64, usize, Vec<Box<str>>)> {
+        let mut of_day = self.windows.iter().filter(|(_, s)| s.day == Some(day));
+        let (ms, mut cut) = of_day.find_map(|(ms, s)| Some((ms, s.skills_cut.clone()?)))?;
+        cut.hide_names(names);
+        let count = cut.0.len();
+        let names = cut.0.into_iter().filter_map(|(key, _)| match key {
+            Key::Start(_, _, name) => name,
+            Key::Item(_) => None,
+        });
+        Some((ms.rem_euclid(86_400_000) / 1000, count, names.collect()))
     }
 
     /// Whether a later line can still change the start that waits.
@@ -151,6 +180,7 @@ impl Saved {
                 places,
                 day: None,
                 model,
+                skills_cut: None,
             },
         );
     }
@@ -203,8 +233,12 @@ impl Saved {
             return;
         };
         reply.measured_input = input;
+        let skills_cut = starts.take_skills_cut();
         let places = starts.reply(&reply, read, path);
         self.divided(window, origin, places);
+        if let Some(start) = self.windows.get_mut(&window.start_ms()) {
+            start.skills_cut = skills_cut;
+        }
     }
 
     // The first drain fixes the day after the floor. Never move it when a

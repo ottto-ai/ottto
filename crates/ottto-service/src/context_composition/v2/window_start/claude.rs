@@ -25,7 +25,7 @@ use super::super::decode::{decode_view, line_timestamp, Raw, ToolView};
 use super::super::file::loaded_name;
 use super::memory::Cut;
 use super::saved::Origin;
-use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
+use super::{checked_name, identifier, owner_name, Group, Key, Kind, NameRules, Parts, Places};
 use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
@@ -149,10 +149,13 @@ struct Waiting {
     texts: BTreeMap<u64, Seen>,
     /// The latest attachment of each kind with fields, for system text.
     latest: [Option<At>; ATTACHMENTS.len()],
+    /// The skills whose description a session's first list cuts short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skills_cut: Option<Parts>,
 }
 
-/// One file's index: hashes and places, never a text or a name. The reader
-/// passes only the lines it owns.
+/// One file's index: hashes and places, never a text, and no name but those
+/// of `skills_cut`. The reader passes only the lines it owns.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(in super::super) struct Starts {
@@ -358,10 +361,21 @@ impl Starts {
         self.waiting.take().is_some()
     }
 
+    pub(super) fn take_skills_cut(&mut self) -> Option<Parts> {
+        self.waiting.as_mut()?.skills_cut.take()
+    }
+
+    pub(super) fn hide_names(&mut self) {
+        if let Some(cut) = self.waiting.as_mut().and_then(|w| w.skills_cut.as_mut()) {
+            cut.hide_names(NameRules::default());
+        }
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
         let waiting = self.waiting.as_ref().map_or(0, |waiting| {
             (waiting.requests.len() + waiting.bodies.len()) * size_of::<(u64, At)>()
                 + waiting.texts.len() * size_of::<(u64, Seen)>()
+                + waiting.skills_cut.as_ref().map_or(0, Parts::heap_bytes)
         });
         self.shapes.len() * size_of::<(u64, (At, bool))>() + waiting
     }
@@ -414,6 +428,10 @@ impl Starts {
             ("attachment", _) => {
                 let att = line.attachment.value()?;
                 waiting.attachment(place(), &line, &att, ctx);
+                if !waiting.compacted && att["type"] == "skill_listing" && att["isInitial"] == true
+                {
+                    waiting.skills_cut = skills_cut(&att, labels == Some(true));
+                }
                 // Duplicate fields can make only one view reserialize the line.
                 return (kind == outer_kind
                     && std::ptr::eq(line.attachment.text()?, attachment.text()?))
@@ -1126,11 +1144,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     };
                     Key::Start(group, Kind::Agent, owner_name(name, labels(name)))
                 }),
-                _ => bullet(row).map(|raw| {
-                    let checked = labels(raw).then(|| names::skill_name(raw, true)).flatten();
-                    let name = checked.as_deref().and_then(|s| s.strip_prefix("Skill/"));
-                    Key::Start(YourSetup, Kind::Skill, name.map(Into::into))
-                }),
+                _ => bullet(row).map(|raw| skill_key(raw, labels(raw))),
             };
             ends.push((key.unwrap_or(OTHER), end));
         }
@@ -1342,6 +1356,32 @@ fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
         return Some(raw.into());
     }
     owner_name(raw, labels)
+}
+
+fn skill_key(raw: &str, labels: bool) -> Key {
+    let checked = labels.then(|| names::skill_name(raw, true)).flatten();
+    let name = checked.as_deref().and_then(|s| s.strip_prefix("Skill/"));
+    Key::Start(YourSetup, Kind::Skill, name.map(Into::into))
+}
+
+/// The skills whose description a list cuts short: the client ends such a row
+/// in `…`, and the list's last line then says so. `None` when that is not
+/// known: no row carries a logged name, or a cut row carries no sure one.
+fn skills_cut(list: &Value, labels: bool) -> Option<Parts> {
+    let text = list["content"].as_str()?.trim_end();
+    let logged: BTreeSet<&str> = strs(list, "names").into_iter().collect();
+    let rows = || text.lines().filter(|line| line.starts_with("- "));
+    rows().find_map(|row| carried(&logged, row))?;
+    let mut cut = Parts::default();
+    let last = text.lines().next_back()?;
+    if last.starts_with("- ") || !last.contains('…') {
+        return Some(cut);
+    }
+    for row in rows().filter(|row| row.trim_end().ends_with('…')) {
+        let (name, _) = carried(&logged, row).filter(|(_, only)| *only)?;
+        cut.push(skill_key(name, labels), 1);
+    }
+    (!cut.0.is_empty()).then_some(cut)
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {

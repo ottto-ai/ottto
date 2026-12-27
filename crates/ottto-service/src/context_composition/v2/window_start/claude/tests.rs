@@ -1516,3 +1516,61 @@ fn a_look_at_the_front_of_a_line_agrees_with_the_whole_line() {
     file.feed_text(cut, true);
     assert!(file.starts.waiting.unwrap().bodies.is_empty());
 }
+
+/// [format] A row is cut short when it ends in `…` and the list's last line
+/// says so. What a list does not prove is not known, never zero.
+#[test]
+fn a_first_list_tells_which_descriptions_it_cuts_short() {
+    let note = "\n\nDescriptions that end in … are shortened.";
+    let rows = "- one: Reads a…\n- two: Short.\n- pack:three: Writes\nover two lines.\n- four: B…";
+    let names = json!(["one", "two", "pack:three", "four"]);
+    let list = |rows: &str, names: &Value| json!({"type":"skill_listing","isInitial":true,"names":names,"content":rows});
+    let read = |list: &Value, labels| {
+        let cut = skills_cut(list, labels)?;
+        let name = |(key, _): &(Key, u64)| match key {
+            Key::Start(YourSetup, Kind::Skill, name) => name.as_deref().map(String::from),
+            _ => panic!("not a skill"),
+        };
+        Some(cut.0.iter().map(name).collect::<Vec<_>>())
+    };
+    let some = |names: &[&str]| Some(names.iter().map(|n| Some(n.to_string())).collect());
+    let noted = &*format!("{rows}{note}");
+    for (text, names, expected) in [
+        (noted, &names, some(&["one", "four"])),
+        // Without the note a description ends in the sign by itself.
+        (rows, &names, some(&[])),
+        // A note without a cut row, and a cut row without one sure name.
+        ("- two: Short.\nMore…", &names, None),
+        (noted, &json!(["one", "two"]), None),
+        ("- one: x: A…\nMore…", &json!(["one", "one: x"]), None),
+        (noted, &json!([]), None),
+        ("", &names, None),
+    ] {
+        assert_eq!(read(&list(text, names), true), expected, "{text} {names}");
+    }
+    // Without labels the number stays.
+    assert_eq!(read(&list(noted, &names), false), Some(vec![None, None]));
+
+    let mut file = File::default();
+    let feed = |file: &mut File, list: Value| {
+        file.feed(&[json!({"type":"attachment","attachment":list})]);
+        file.starts.waiting.as_ref().unwrap().skills_cut.is_some()
+    };
+    let mut update = list(noted, &names);
+    update["isInitial"] = json!(false);
+    file.starts.open(false);
+    assert!(!feed(&mut file, update));
+    assert!(feed(&mut file, list(noted, &names)));
+
+    // A start that waits is saved with it, and loads without it.
+    let saved = json!(file.starts).to_string();
+    let read = |text: &str| json!(serde_json::from_str::<Starts>(text).unwrap()).to_string();
+    assert_eq!(read(&saved), saved);
+    let older = read(&saved.replace("\"skills_cut\"", "\"a_later_field\""));
+    file.starts.take_skills_cut().unwrap();
+    assert_eq!(older, json!(file.starts).to_string());
+
+    // The list written again after a compaction is not the session's first.
+    file.starts.open(true);
+    assert!(!feed(&mut file, list(noted, &names)));
+}
