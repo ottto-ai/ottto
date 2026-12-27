@@ -1036,52 +1036,6 @@ fn parse_codex_activity_fixture(name: &str, lines: &[Value]) -> SnapshotItem {
     item
 }
 
-/// [regress] An `exec` wrapper that names no tool counts once as `exec`. The
-/// completion of an MCP call opened under that name takes no such count back,
-/// whichever comes first.
-#[test]
-fn codex_exec_that_names_no_tool_counts_as_exec() {
-    let line = |kind: &str, payload: Value| json!({"timestamp":"2026-10-12T06:00:00Z","type":kind,"payload":payload});
-    let exec = |input: &str| {
-        line(
-            "response_item",
-            json!({"type":"custom_tool_call","name":"exec","input":input}),
-        )
-    };
-    let header = line("session_meta", json!({"id":"exec-session"}));
-    let helper = exec("await eval(load('helper'))({})");
-    let named = exec("await tools.exec_command({})");
-    let open = line(
-        "response_item",
-        json!({"type":"function_call","name":"exec","call_id":"b","arguments":"tools.read_file({})"}),
-    );
-    let done = line(
-        "event_msg",
-        json!({"type":"mcp_tool_call_end","call_id":"b","invocation":{"server":"docs","tool":"search"}}),
-    );
-    let usage = line(
-        "event_msg",
-        json!({"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2},"model":"gpt-5.6"}}),
-    );
-    for calls in [
-        [&helper, &named, &open, &done],
-        [&open, &done, &named, &helper],
-    ] {
-        let mut lines = vec![header.clone()];
-        lines.extend(calls.into_iter().cloned());
-        lines.push(usage.clone());
-        let item = parse_codex_activity_fixture("codex-exec-names-no-tool", &lines);
-        let summary = item.activity_summary.expect("activity summary");
-        let counts: Vec<_> = summary
-            .tool_counts
-            .iter()
-            .map(|row| (row.name.as_str(), row.count))
-            .collect();
-        assert_eq!(counts, [("exec", 1), ("exec_command", 1), ("read_file", 1)]);
-        assert_eq!((summary.tool_calls, summary.mcp_calls), (4, 1));
-    }
-}
-
 /// [regress] Paginated Codex history writes `item_completed` items instead of
 /// the end events legacy history writes. Both spellings of one session give
 /// the same activity summary and tool usage: an MCP call made directly (its
@@ -16540,6 +16494,33 @@ fn codex_native_ordinal_boundary_is_exact_and_incomplete_prefix_fails_closed() {
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(incomplete_path);
     let _ = fs::remove_file(zero_owned_path);
+}
+
+/// [regress] A fork's file carries its parent's lines first. The commands
+/// recorded there stay the parent's.
+#[test]
+fn codex_fork_counts_only_its_own_finished_commands() {
+    let command = |ordinal: u64| json!({"timestamp":"2026-08-02T08:00:02Z","ordinal":ordinal,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":format!("c{ordinal}"),"source":"unified_exec_startup"}}});
+    let values = [
+        json!({"timestamp":"2026-08-02T08:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"child-commands","forked_from_id":"root","thread_source":"subagent","history_mode":"paginated","subagent_history_start_ordinal":3}}),
+        codex_test_token_line(
+            "2026-08-02T08:00:01Z",
+            Some(1),
+            (100, 80, 10, 2),
+            Some((100, 80, 10, 2)),
+        ),
+        command(2),
+        command(3),
+        codex_test_token_line(
+            "2026-08-02T08:00:03Z",
+            Some(4),
+            (140, 110, 18, 3),
+            Some((40, 30, 8, 1)),
+        ),
+    ];
+    let item = parse_codex_activity_fixture("codex-fork-finished-commands", &values);
+    let summary = item.activity_summary.expect("activity summary");
+    assert_eq!((summary.shell_commands, summary.tool_calls), (1, 1));
 }
 
 #[test]

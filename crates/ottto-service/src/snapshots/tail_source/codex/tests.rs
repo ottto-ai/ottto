@@ -1016,6 +1016,70 @@ fn codex_counted_alignment_round_trips_a_restart() {
     assert!(sizes.restore_request_indices(vec![None; 3]).is_ok());
 }
 
+/// [regress] Paginated history counts each command and MCP call once, from the
+/// item that records its end, whatever its call names. A read that stops
+/// between any two lines and goes on from its saved state counts the same.
+#[test]
+fn codex_finished_commands_count_once_at_every_restart() {
+    let call = |payload| json!({"type":"response_item","payload":payload});
+    let exec = |input: &str| call(json!({"type":"custom_tool_call","name":"exec","input":input}));
+    let item = |item| json!({"type":"event_msg","payload":{"type":"item_completed","item":item}});
+    let command = |id: &str, source: &str| {
+        item(json!({"type":"CommandExecution","id":id,"source":source,"status":"completed"}))
+    };
+    let mut all = lines(1);
+    all.extend(
+        [
+            exec("await tools.exec_command({}); await tools.write_stdin({})"),
+            command("a", "unified_exec_startup"),
+            exec("await eval(load('helper'))({})"),
+            command("b", "unified_exec_startup"),
+            command("c", "agent"),
+            command("d", "user_shell"),
+            command("e", "unified_exec_interaction"),
+            call(json!({"type":"function_call","name":"shell","call_id":"f","arguments":"{}"})),
+            command("f", "agent"),
+            exec("await tools.mcp__docs__search({})"),
+            item(json!({"type":"McpToolCall","id":"g","server":"docs","tool":"search"})),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, mut line)| {
+            line["timestamp"] = json!(at(1));
+            line["ordinal"] = json!(ordinal + 1);
+            line.to_string()
+        }),
+    );
+    let count = |name: &str, count: u64| (name.to_string(), count);
+    let base = lines(1).len();
+    for cut in base..=all.len() {
+        let (reduction, certificate) = parse(&all[..cut]);
+        let mut acc = loaded(&stage_reduction::<Codex>(
+            &reduction,
+            &certificate,
+            &identity(),
+        ));
+        for line in &all[cut..] {
+            apply_codex_line(&serde_json::from_str(line).unwrap(), &mut acc);
+        }
+        assert_eq!(
+            acc.activity_tool_counts,
+            [
+                count("exec_command", 4),
+                count("tool_0", 1),
+                count("write_stdin", 1)
+            ]
+            .into(),
+            "cut {cut}"
+        );
+        assert_eq!(
+            acc.activity_mcp_tool_counts,
+            [count("docs.search", 1)].into(),
+            "cut {cut}"
+        );
+    }
+}
+
 /// [behaviour] A saved state may hold more compaction sizes than this version
 /// keeps. It loads with the newest 256, sends those, and goes on: the next
 /// compaction takes the place of the oldest, and the next state saves 256.
