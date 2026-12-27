@@ -16496,6 +16496,33 @@ fn codex_native_ordinal_boundary_is_exact_and_incomplete_prefix_fails_closed() {
     let _ = fs::remove_file(zero_owned_path);
 }
 
+/// [regress] A fork's file carries its parent's lines first. The commands
+/// recorded there stay the parent's.
+#[test]
+fn codex_fork_counts_only_its_own_finished_commands() {
+    let command = |ordinal: u64| json!({"timestamp":"2026-08-02T08:00:02Z","ordinal":ordinal,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":format!("c{ordinal}"),"source":"unified_exec_startup"}}});
+    let values = [
+        json!({"timestamp":"2026-08-02T08:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"child-commands","forked_from_id":"root","thread_source":"subagent","history_mode":"paginated","subagent_history_start_ordinal":3}}),
+        codex_test_token_line(
+            "2026-08-02T08:00:01Z",
+            Some(1),
+            (100, 80, 10, 2),
+            Some((100, 80, 10, 2)),
+        ),
+        command(2),
+        command(3),
+        codex_test_token_line(
+            "2026-08-02T08:00:03Z",
+            Some(4),
+            (140, 110, 18, 3),
+            Some((40, 30, 8, 1)),
+        ),
+    ];
+    let item = parse_codex_activity_fixture("codex-fork-finished-commands", &values);
+    let summary = item.activity_summary.expect("activity summary");
+    assert_eq!((summary.shell_commands, summary.tool_calls), (1, 1));
+}
+
 #[test]
 fn codex_created_thread_five_native_corpus_shapes_admit_exactly_once() {
     let parent_id = "01a03e96-dd4c-7ad1-b516-9c09fea4732b";
