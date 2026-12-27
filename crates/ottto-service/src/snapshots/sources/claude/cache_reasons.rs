@@ -1,9 +1,11 @@
 //! Optional Claude cache conditions for rows selected for upload.
 use super::context_file_birth::ClaudeOpenedBirth;
 use crate::context_counter::CacheChange;
-use crate::snapshots::cache_observations::Operation;
+use crate::snapshots::cache_observations::{CacheObservations, Operation};
 use crate::snapshots::discovery::candidate_open::open_path_beneath_root;
-use crate::snapshots::usage::cache_observations::upload::cache_state_within_limits;
+use crate::snapshots::usage::cache_observations::upload::{
+    cache_rows_held, cache_state_within_limits,
+};
 use crate::snapshots::{
     cache_state_from_patch, claude_index_path_member_ref, claude_request_identity, ScanIndex,
     SnapshotItem, SourceScanResult,
@@ -18,14 +20,9 @@ const TOOLS: &str = "claude_tools_changed";
 const SYSTEM: &str = "claude_system_changed";
 const MESSAGES: &str = "claude_messages_changed";
 
-pub(in crate::snapshots) fn condition(value: &str) -> Option<&'static str> {
-    [TOOLS, SYSTEM, MESSAGES]
-        .into_iter()
-        .find(|code| *code == value)
-}
-
 impl SourceScanResult {
-    /// Freeze the projection once, before both no-op selection and upload.
+    /// Restore accepted conditions before the ordinary whole-list or delta
+    /// decision. Only new rows in the resulting offer can trigger a read.
     pub(crate) fn prepare_claude_cache_rows(
         &mut self,
         index: &ScanIndex,
@@ -38,122 +35,113 @@ impl SourceScanResult {
             .pending_finalization
             .iter()
             .filter(|p| p.parse_complete && p.parsed_snapshot_count == 1)
-            .map(|p| (p.source_file_fingerprint.as_str(), p.index_key.as_str()))
+            .filter_map(|p| {
+                let path = Path::new(&p.index_key);
+                let member = claude_index_path_member_ref(path)?;
+                let entry = index.files.get(&p.index_key)?;
+                let root = roots.iter().find(|r| path.starts_with(r))?;
+                (member.subagent_stem.is_none()
+                    && entry.source_file_fingerprint == p.source_file_fingerprint)
+                    .then_some((member.root, (root, path, entry)))
+            })
             .collect::<BTreeMap<_, _>>();
         for item in &mut self.snapshots {
-            if item.claude_file_birth_verdict.is_none() || item.cache_observations.is_none() {
+            let Some(patch) = item.cache_observations.as_mut() else {
                 continue;
-            }
-            let item_cap = prepare(item);
-            if item.cache_observations_state.is_none() {
-                continue;
-            }
+            };
             let prior = accepted.get(&crate::snapshot_sync::cache_session_key(
                 &item.source_session_id,
             ));
-            enrich(item, prior, item_cap, |item, wanted| {
-                let revision = item.source_file_fingerprint.as_deref()?;
-                let key = paths.remove(revision)?;
-                let entry = index
-                    .files
-                    .get(key)
-                    .filter(|e| e.source_file_fingerprint == revision)?;
-                let path = Path::new(key);
-                let member = claude_index_path_member_ref(path)?;
-                if member.subagent_stem.is_some() || member.root != item.source_session_id {
-                    return None;
+            let held = cache_rows_held(prior);
+            let mut carry = BTreeMap::new();
+            let mut has_new_rows = false;
+            for op in &mut patch.operations {
+                let Operation::Upsert { observation: row } = op else {
+                    continue;
+                };
+                let Some(old) = held.get(&row.event_id) else {
+                    has_new_rows = true;
+                    continue;
+                };
+                let Some(code) = [TOOLS, SYSTEM, MESSAGES]
+                    .into_iter()
+                    .find(|c| old.supporting_conditions.iter().any(|s| s == c))
+                else {
+                    continue;
+                };
+                if old.affected_request_ref != row.affected_request_ref {
+                    continue;
                 }
-                let root = roots.iter().find(|root| path.starts_with(root))?;
-                read_reasons(
-                    root,
-                    path,
-                    entry.size_bytes,
-                    item.claude_file_birth.opened(),
-                    &mut remaining,
-                    wanted,
-                )
-            });
-        }
-    }
-}
-
-type Reasons<'a> = BTreeMap<&'a str, (&'a str, Option<&'static str>)>;
-
-fn enrich(
-    item: &mut SnapshotItem,
-    prior: Option<&Value>,
-    item_cap: usize,
-    read: impl FnOnce(&SnapshotItem, &mut Reasons<'_>) -> Option<()>,
-) {
-    let Some(patch) = item.cache_observations.as_ref() else {
-        return;
-    };
-    let mut wanted = patch
-        .operations
-        .iter()
-        .filter_map(|op| match op {
-            Operation::Upsert { observation } => Some((
-                observation.affected_request_ref.as_str(),
-                (observation.event_id.as_str(), None),
-            )),
-            Operation::Retract { .. } => None,
-        })
-        .collect::<Reasons<'_>>();
-    // A completion replaces the entire waiting row. Its first accepted
-    // reason is authoritative even if the file is no longer available.
-    if wanted.is_empty() {
-        return;
-    }
-    for row in prior
-        .and_then(|p| p["observations"].as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some((_, slot)) = row["affected_request_ref"]
-            .as_str()
-            .and_then(|id| wanted.get_mut(id))
-            .filter(|(event, _)| row["event_id"].as_str() == Some(*event))
-        {
-            *slot = row["supporting_conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .find_map(condition);
-        }
-    }
-    if wanted.values().any(|(_, code)| code.is_none()) {
-        read(item, &mut wanted);
-    }
-    if wanted.values().all(|(_, code)| code.is_none()) {
-        return;
-    }
-    let mut enriched = patch.clone();
-    for op in &mut enriched.operations {
-        if let Operation::Upsert { observation } = op {
-            if let Some(code) = wanted[observation.affected_request_ref.as_str()].1 {
-                observation.supporting_conditions.push(code.into());
+                row.supporting_conditions.push(code.into());
+                // Preserve unchanged rows exactly. On a completion the reason
+                // must yield to the new request if space is tight.
+                if row.as_ref() != old {
+                    row.supporting_conditions.pop();
+                    carry.insert(row.event_id.clone(), code);
+                }
+            }
+            if !has_new_rows && carry.is_empty() {
+                continue;
+            }
+            let mut offer = item.clone();
+            let cap = prepare(&mut offer);
+            let Some(wire) = offer.cache_observations.as_mut().filter(|_| cap > 0) else {
+                continue;
+            };
+            let mut wanted = Reasons::new();
+            for op in &wire.operations {
+                let Operation::Upsert { observation: row } = op else {
+                    continue;
+                };
+                if let Some(code) = carry.get(&row.event_id) {
+                    wanted.insert(row.affected_request_ref.clone(), Some(*code));
+                } else if !held.contains_key(&row.event_id) {
+                    wanted.insert(row.affected_request_ref.clone(), None);
+                }
+            }
+            if wanted.values().any(Option::is_none) {
+                if let Some((root, path, entry)) = paths
+                    .remove(item.source_session_id.as_str())
+                    .filter(|(_, _, entry)| {
+                        item.source_file_fingerprint.as_ref()
+                            == Some(&entry.source_file_fingerprint)
+                    })
+                {
+                    read_reasons(
+                        root,
+                        path,
+                        entry.size_bytes,
+                        item.claude_file_birth.opened(),
+                        &mut remaining,
+                        &mut wanted,
+                    );
+                }
+            }
+            if wanted.values().all(Option::is_none) {
+                continue;
+            }
+            let add = |patch: &mut CacheObservations| {
+                for op in &mut patch.operations {
+                    if let Operation::Upsert { observation } = op {
+                        if let Some(Some(code)) = wanted.get(&observation.affected_request_ref) {
+                            observation.supporting_conditions.push((*code).into());
+                        }
+                    }
+                }
+            };
+            add(wire);
+            if wire.within_patch_bytes()
+                && cache_state_from_patch(prior, wire)
+                    .is_some_and(|state| cache_state_within_limits(&state))
+                && claude_request_identity::item_bytes(&offer) <= cap
+            {
+                add(item.cache_observations.as_mut().unwrap());
             }
         }
     }
-    // Leave space for the replacement flag on a complete patch from empty.
-    enriched.full_replacement = prior.is_none() && enriched.coverage == "complete";
-    let fits = enriched.within_patch_bytes();
-    enriched.full_replacement = false;
-    if !fits {
-        return;
-    }
-    let Some(state) = cache_state_from_patch(prior, &enriched).filter(cache_state_within_limits)
-    else {
-        return;
-    };
-    let original = item.cache_observations.replace(enriched);
-    if claude_request_identity::item_bytes(item) <= item_cap {
-        item.cache_observations_state = Some(state);
-    } else {
-        item.cache_observations = original;
-    }
 }
+
+type Reasons = BTreeMap<String, Option<&'static str>>;
 
 #[derive(Deserialize)]
 struct Reply<'a> {
@@ -183,8 +171,9 @@ struct Reason {
 }
 
 fn change_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CacheChange, D::Error> {
-    let kind = <&str>::deserialize(d)?;
-    CacheChange::deserialize(serde::de::value::StrDeserializer::new(kind))
+    CacheChange::deserialize(serde::de::value::StrDeserializer::new(<&str>::deserialize(
+        d,
+    )?))
 }
 
 fn read_reasons(
@@ -193,7 +182,7 @@ fn read_reasons(
     end: u64,
     opened: ClaudeOpenedBirth,
     remaining: &mut u64,
-    wanted: &mut Reasons<'_>,
+    wanted: &mut Reasons,
 ) -> Option<()> {
     let size = end.min(2 * 1024 * 1024);
     if size > *remaining || opened.inode == 0 || opened.birth == 0 {
@@ -239,7 +228,7 @@ fn read_reasons(
         if reply.kind != "assistant" || path.file_stem()?.to_str()? != reply.session {
             continue;
         }
-        let Some((_, slot)) = wanted.get_mut(reply.request.trim()) else {
+        let Some(slot) = wanted.get_mut(reply.request.trim()) else {
             continue;
         };
         slot.get_or_insert(match reply.message.diagnostics.cache_miss_reason.r#type {
@@ -282,16 +271,18 @@ mod tests {
         let opened = ClaudeOpenedBirth::from_metadata(&file.metadata().unwrap());
         file.write_all(line("later").as_bytes()).unwrap();
         let mut wanted = ["old", "cut", "inside", "later"]
-            .map(|id| (id, (id, None)))
+            .map(|id| (id.to_owned(), None))
             .into_iter()
             .collect();
         let mut remaining = 8 * 1024 * 1024;
         read_reasons(&root, &path, end, opened, &mut remaining, &mut wanted).unwrap();
         assert_eq!(remaining, 6 * 1024 * 1024);
-        assert_eq!(wanted["inside"].1, Some(SYSTEM));
+        assert_eq!(wanted["inside"], Some(SYSTEM));
         for id in ["old", "cut", "later"] {
-            assert_eq!(wanted[id].1, None);
+            assert_eq!(wanted[id], None);
         }
+        let mut exhausted = 0;
+        assert!(read_reasons(&root, &path, end, opened, &mut exhausted, &mut wanted).is_none());
         file.set_len(end - 1).unwrap();
         assert!(read_reasons(&root, &path, end, opened, &mut remaining, &mut wanted).is_none());
     }

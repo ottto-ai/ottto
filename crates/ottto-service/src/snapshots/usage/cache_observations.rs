@@ -12,8 +12,9 @@ pub(crate) fn event_id(session_ref: &str, request_ref: &str) -> String {
     format!("cache:{:x}", Sha256::digest(identity))
 }
 
-// Codex sends short patches whole. Claude and longer patches send only
-// changes against the accepted state. Server-enforced bounds:
+// A patch of at most MAX_OPERATIONS operations and MAX_PATCH_BYTES goes whole
+// on every upload of its session; a longer one sends only what the server
+// lacks. Server-enforced bounds (the backend's cache observation schema):
 // MAX_ROWS rows and MAX_STATE_BYTES per session's accepted state. The
 // detector itself keeps every row; the upload sends what these bounds admit.
 pub const MAX_OPERATIONS: usize = 64;
@@ -98,7 +99,7 @@ impl CacheObservations {
             })
     }
 
-    /// Valid and small enough for a whole patch.
+    /// Valid, and small enough to go whole on every upload of its session.
     pub(crate) fn goes_whole(&self) -> bool {
         self.operations.len() <= MAX_OPERATIONS && self.validate() && self.within_patch_bytes()
     }

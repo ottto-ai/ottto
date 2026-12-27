@@ -532,9 +532,9 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         });
         format!("{line}\n")
     };
-    let offer = |prior: Option<&Value>, access: bool, cap| {
+    let roots = std::slice::from_ref(&root);
+    let rescan = || {
         let mut index = ScanIndex::default();
-        let roots = std::slice::from_ref(&root);
         let mut scan = scan_source_roots_with_test_limit(
             SnapshotSource::ClaudeCode,
             roots,
@@ -545,6 +545,10 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         )
         .unwrap();
         fold(&mut scan.snapshots, &no_reports(), &mut index);
+        (scan, index)
+    };
+    let offer = |prior: Option<&Value>, access: bool, cap| {
+        let (mut scan, index) = rescan();
         let accepted = prior
             .map(|p| (crate::snapshot_sync::cache_session_key(ROOT), p.clone()))
             .into_iter()
@@ -558,7 +562,8 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
                 cap
             },
         );
-        let item = scan.snapshots.remove(0);
+        let mut item = scan.snapshots.remove(0);
+        prepare_cache_observations(&mut item, prior);
         let wire = serde_json::to_string(&item).unwrap();
         for private in ["diagnostic-canary", "87654321", "unknown-canary"] {
             assert!(!wire.contains(private));
@@ -599,6 +604,30 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         assert_eq!(rows(&sent), expected);
         assert_eq!(expected[0].status, "awaiting_next");
     }
+    // The file now has a reason that the accepted row lacks. No lookup,
+    // no change to the completed witness and no upload.
+    let (mut scan, mut index) = rescan();
+    let accepted = BTreeMap::from([(
+        crate::snapshot_sync::cache_session_key(ROOT),
+        plain.cache_observations_state.clone().unwrap(),
+    )]);
+    scan.prepare_claude_cache_rows(&index, roots, &accepted, |_| {
+        panic!("accepted row requested a lookup")
+    });
+    let pending = &mut scan.pending_finalization[0];
+    pending.previous_snapshot_fingerprint =
+        Some(snapshot_file_entity_set_hex([&plain.snapshot_fingerprint]));
+    pending.previous_upload_body_witness = Some(snapshot_file_upload_body_set_hex([
+        snapshot_upload_body_witness(&plain),
+    ]));
+    finalize_scan_after_policy_with_body_witness(
+        SnapshotSource::ClaudeCode,
+        &mut scan,
+        &mut index,
+        snapshot_upload_body_witness,
+    );
+    assert!(scan.snapshots.is_empty());
+
     let waiting = offer(None, true, usize::MAX);
     let prior = waiting.cache_observations_state.as_ref();
     assert_eq!(
@@ -609,10 +638,17 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         )),
         rows(&plain)
     );
-    for original in [plain.cache_observations_state.as_ref(), prior] {
-        let unchanged = offer(original, true, usize::MAX);
-        assert!(rows(&unchanged).is_empty());
-        assert_eq!(unchanged.cache_observations_state.as_ref(), original);
+    for original in [&plain, &waiting] {
+        let unchanged = offer(original.cache_observations_state.as_ref(), true, usize::MAX);
+        assert_eq!(rows(&unchanged), rows(original));
+        assert_eq!(
+            unchanged.cache_observations_state,
+            original.cache_observations_state
+        );
+        assert_eq!(
+            snapshot_upload_body_witness(&unchanged),
+            snapshot_upload_body_witness(original)
+        );
     }
     write(
         &path,
@@ -623,6 +659,10 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
             later,
         ],
     );
+    let uncoded = offer(plain.cache_observations_state.as_ref(), true, usize::MAX);
+    assert!(rows(&uncoded)[0].supporting_conditions.is_empty());
+    let tight = offer(prior, true, claude_request_identity::item_bytes(&uncoded));
+    assert_eq!(rows(&tight), rows(&uncoded));
     let complete = offer(prior, false, usize::MAX);
     let updated = rows(&complete);
     assert_eq!(updated.len(), 1);

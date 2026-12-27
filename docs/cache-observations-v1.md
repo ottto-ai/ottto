@@ -31,18 +31,18 @@ unknown counters cannot supply an unexpected-loss baseline.
 
 The optional `cache_observations` patch uses upsert/retract operations.
 Gate materializes the cumulative current set, so corrections and retractions
-produce self-contained downstream evidence. Codex sends patches of at most 64
-operations and 128 KiB whole. Claude and longer Codex lists send the rows
-the server lacks. Cumulative state permits 512 rows and
+produce self-contained downstream evidence. A patch of at most 64 operations
+and 128 KiB goes whole on every upload of its session; a longer list sends, in
+one upload, the rows the server lacks. Cumulative state permits 512 rows and
 640 KiB. Overflow reports partial coverage and omitted counts while preserving
 accepted evidence; it does not silently evict rows or introduce another
 uploader.
 
-For Claude, a changed row can carry one more supporting condition,
+A new Claude row can carry one more supporting condition,
 `claude_tools_changed`, `claude_system_changed` or `claude_messages_changed`.
-The detector and usage totals ignore these conditions. An unchanged accepted
-row keeps its exact conditions. An update that supplies the next request
-reuses the accepted reason. The upload can look up a reason in the last
+The detector and usage totals ignore these conditions. An accepted row keeps
+its reason or its absence, including when the next request arrives. Only an
+unaccepted row can trigger a lookup. The upload checks the last
 2 MiB of the root transcript at the scanned size. It ignores a leading
 partial line and any later appends. The device, inode and file birth must
 still match, and the file must still contain the scanned extent. All rows

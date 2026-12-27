@@ -73,7 +73,6 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
         .flatten()
         .filter_map(|row| row["event_id"].as_str())
         .collect::<BTreeSet<_>>();
-    let claude = item.claude_file_birth_verdict.is_some();
     let mut wire = patch.clone();
     if patch.coverage == "complete" {
         // Keep the established complete-patch wire order. The selected Codex
@@ -112,10 +111,9 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
                 }
             }
         }
-        if (claude && prior.is_some()) || !wire.goes_whole() {
-            // Claude also compares short lists before looking up optional reasons.
-            // An already accepted row keeps exactly its stored conditions.
-            let held = cache_rows_held(prior, claude);
+        if !wire.goes_whole() {
+            // A long list sends only what the server lacks.
+            let held = cache_rows_held(prior);
             wire.operations
                 .retain(|operation| !cache_row_held(&held, operation));
         }
@@ -149,7 +147,7 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
     };
     wire = patch.clone();
     wire.coverage = "partial".into();
-    let held = cache_rows_held(prior, claude);
+    let held = cache_rows_held(prior);
     wire.operations.retain(|operation| {
         matches!(operation,
         cache_observations::Operation::Upsert { observation } if observation.status != "retracted")
@@ -194,9 +192,8 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
 }
 /// The accepted rows by event id. An unreadable row is left out, so its
 /// replacement is sent.
-fn cache_rows_held(
+pub(in crate::snapshots) fn cache_rows_held(
     prior: Option<&Value>,
-    claude: bool,
 ) -> BTreeMap<String, cache_observations::Observation> {
     prior
         .and_then(|prior| prior["observations"].as_array())
@@ -205,14 +202,7 @@ fn cache_rows_held(
         .filter_map(|row| {
             serde_json::from_value::<cache_observations::Observation>(row.clone()).ok()
         })
-        .map(|mut row| {
-            if claude {
-                row.supporting_conditions.retain(|s| {
-                    crate::snapshots::sources::claude::cache_reasons::condition(s).is_none()
-                });
-            }
-            (row.event_id.clone(), row)
-        })
+        .map(|row| (row.event_id.clone(), row))
         .collect()
 }
 /// An upsert of a row the server already holds unchanged.

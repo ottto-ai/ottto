@@ -410,11 +410,6 @@ pub(super) fn prepare_snapshot_cache_for_upload(
     }
     let key = cache_session_key(&snapshot.source_session_id);
     snapshot.cache_base_head_etag = progress.accepted_cache_heads.get(&key).cloned();
-    // Claude has already completed these rows once, before the file witness.
-    // Replaying the diff on a delta would retract unchanged rows.
-    if snapshot.claude_file_birth_verdict.is_some() && snapshot.cache_observations_state.is_some() {
-        return;
-    }
     crate::snapshots::prepare_cache_observations(
         snapshot,
         progress.accepted_cache_states.get(&key),
