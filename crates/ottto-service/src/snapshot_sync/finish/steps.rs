@@ -559,7 +559,7 @@ pub(super) fn report_and_arm(
     upload_progress: &SnapshotUploadProgress,
     index: &ScanIndex,
     scan_result: &SourceScanResult,
-    walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, bool)>,
+    walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, Vec<&'static str>)>,
     end: PassEnd<'_>,
 ) -> Result<()> {
     let FinishEnv {
@@ -663,25 +663,30 @@ pub(super) fn report_and_arm(
             // for a record to stand for, so the next pass at a real window walks.
             crate::snapshots::walk_idle::clear(source, "window_zero");
             crate::snapshots::walk_idle::report_retired_unarmed(source, index, "window_zero");
-        } else if let Some((pass, cycle_owed_nothing)) = walk_idle_pass {
-            let now = crate::scan_clock::utc_seconds();
-            let outside = cycle_owed_nothing
-                && loss_free
-                && upload_fully_settled
-                && crate::snapshot_sync::prepare::upload_owes_nothing(
+        } else if let Some((pass, mut owed)) = walk_idle_pass {
+            // A page inside a walk arms nothing, so it asks nothing.
+            if crate::snapshots::walk_idle::between_walks(index) {
+                if !loss_free {
+                    owed.push("walk_loss");
+                }
+                if !upload_fully_settled {
+                    owed.push("unsettled");
+                }
+                owed.extend(crate::snapshot_sync::prepare::upload_owes(
                     source,
                     upload_progress,
                     support_dir,
                     activity_hint,
                     index,
-                    now,
-                );
+                    crate::scan_clock::utc_seconds(),
+                ));
+            }
             crate::snapshots::walk_idle::arm_after_finish(
                 pass,
                 index,
                 index_path,
                 scan_result,
-                outside,
+                &owed,
             );
         }
     }

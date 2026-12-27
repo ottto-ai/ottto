@@ -58,7 +58,7 @@ impl Fixture {
     }
 
     fn gate(&self, index: &ScanIndex, now: u64) -> bool {
-        gate(self.source, &self.pass(index, "a"), index, None, now)
+        gate(self.source, &self.pass(index, "a"), index, &[], now)
     }
 
     /// One walking pass at `now` that retires a clean walk started then.
@@ -75,7 +75,7 @@ impl Fixture {
         let path = self.scratch.join("index");
         let pass = self.pass(index, "a");
         crate::scan_clock::with_clock(started, || {
-            arm_after_finish(pass, index, &path, &scan, true);
+            arm_after_finish(pass, index, &path, &scan, &[]);
         });
     }
 
@@ -84,7 +84,7 @@ impl Fixture {
         let mut scan = SourceScanResult::empty(self.source);
         scan.walk_idle = true;
         let path = self.scratch.join("index");
-        arm_after_finish(self.pass(index, "a"), index, &path, &scan, false);
+        arm_after_finish(self.pass(index, "a"), index, &path, &scan, &["backfill"]);
     }
 }
 
@@ -203,7 +203,7 @@ fn changed_input_walks_and_changing_back_still_walks() {
         SnapshotSource::ClaudeCode,
         &changed,
         &index,
-        None,
+        &[],
         START + 60
     ));
     assert!(
@@ -222,7 +222,7 @@ fn backfill_window_flip_walks_and_flipping_back_still_walks() {
         SnapshotSource::ClaudeCode,
         &narrow,
         &index,
-        None,
+        &[],
         START + 60
     ));
     assert_eq!(armed_for_test(SnapshotSource::ClaudeCode), None);
@@ -252,7 +252,7 @@ fn owed_upload_work_walks_and_clears_the_record() {
         SnapshotSource::Codex,
         &pass,
         &index,
-        Some("ack_capacity"),
+        &["ack_capacity"],
         START + 60
     ));
     assert!(!fixture.gate(&index, START + 120), "the record is gone");
@@ -310,7 +310,7 @@ fn walk_without_a_settled_start_does_not_arm() {
     scan.census_complete = true;
     let path = fixture.scratch.join("index");
     // The step leaves no settled start after a budget hold or a page cut.
-    arm_after_finish(fixture.pass(&index, "a"), &index, &path, &scan, true);
+    arm_after_finish(fixture.pass(&index, "a"), &index, &path, &scan, &[]);
     assert_eq!(armed_for_test(SnapshotSource::ClaudeCode), None);
 }
 
@@ -323,7 +323,7 @@ fn input_moved_during_the_walk_does_not_arm() {
     scan.census_complete = true;
     scan.settled_walk = true;
     let path = fixture.scratch.join("index");
-    arm_after_finish(fixture.pass(&index, "b"), &index, &path, &scan, true);
+    arm_after_finish(fixture.pass(&index, "b"), &index, &path, &scan, &[]);
     assert_eq!(armed_for_test(SnapshotSource::Pi), None);
 }
 
@@ -419,6 +419,13 @@ fn claude_sidecar_and_otlp_rows_are_inputs() {
     assert!(!before.same(&after), "drained journal rows wake the walk");
 }
 
+/// The index debts of a pass with no other reason to walk.
+fn debts(index: &ScanIndex) -> Vec<String> {
+    let mut vetoes = Vec::new();
+    add_debts(&mut vetoes, index, DAYS, START);
+    vetoes
+}
+
 /// For every combination of index states over an unchanged file, the
 /// projection selects exactly what the walk's own decision selects. An older
 /// build's sampled audit tag selects neither.
@@ -464,7 +471,7 @@ fn projection_owes_iff_walk_selects() {
             assert!(!projected, "an older build's tag alone owes nothing");
         }
         selected += usize::from(projected);
-        let owed = !owes(&index, DAYS, START).is_none();
+        let owed = !debts(&index).is_empty();
         assert_eq!(owed, projected || mask & 0b1000 != 0, "mask {mask:#08b}");
     }
     assert!(selected > 0 && selected < 64);
@@ -472,7 +479,13 @@ fn projection_owes_iff_walk_selects() {
     let mut index = ScanIndex::default();
     settled_entry(&mut index, START - (DAYS + 1) * 86_400);
     index.files.get_mut(KEY).unwrap().last_snapshot_fingerprint = None;
-    assert!(owes(&index, DAYS, START).is_none());
+    assert!(debts(&index).is_empty());
+    // The files are not asked once another reason stands.
+    settled_entry(&mut index, START);
+    index.files.get_mut(KEY).unwrap().last_snapshot_fingerprint = None;
+    assert_eq!(debts(&index), ["owes:file_debt"]);
+    index.bounded_sweep_had_unsettled_upload = true;
+    assert_eq!(debts(&index), ["owes:unsettled_upload"]);
 }
 
 /// Wakes no transcript hint names, each idle -> event -> walk: a watched
@@ -510,9 +523,9 @@ fn sidecar_and_launch_inbox_events_walk_an_idle_source() {
     }
 }
 
-/// The counts-only `walk_gate` points: a pass that starts a walk names its
-/// first failing condition, a resting pass reports nothing, and a finish that
-/// retires a walk names whether it armed.
+/// The counts-only `walk_gate` points: a pass that starts a walk names every
+/// failing condition and the first one, a resting pass reports nothing, and a
+/// finish that retires a walk names whether it armed and every reason why not.
 #[test]
 fn walk_gate_points_name_the_veto_and_the_arm() {
     let source = SnapshotSource::Codex;
@@ -525,43 +538,49 @@ fn walk_gate_points_name_the_veto_and_the_arm() {
             .map(|row| row["counts"].clone())
             .collect()
     };
-    let veto = |why: &str| vec![serde_json::json!({ "rest_veto": why })];
-    let arm = |outcome: &str| vec![serde_json::json!({ "arm": outcome })];
+    let vetoes = |all: &str| {
+        let first = all.split(',').next();
+        vec![serde_json::json!({ "rest_veto": first, "rest_vetoes": all })]
+    };
+    let armed = || vec![serde_json::json!({ "arm": "armed" })];
+    let unarmed = |named: &str, all: &str| {
+        vec![serde_json::json!({ "arm": format!("not:{named}"), "arm_vetoes": all })]
+    };
     assert_eq!(
         points(&|| assert!(!fixture.gate(&index, START))),
-        veto("gap"),
+        vetoes("gap,no_record"),
         "no earlier pass"
     );
-    assert_eq!(points(&|| fixture.arm(&index, START)), arm("armed"));
+    assert_eq!(points(&|| fixture.arm(&index, START)), armed());
     assert!(points(&|| assert!(fixture.gate(&index, START + 60))).is_empty());
     let [pending, _] = crate::launch_events::inbox_dirs(&fixture.scratch);
     std::fs::create_dir_all(&pending).unwrap();
     assert_eq!(
         points(&|| assert!(!fixture.gate(&index, START + 120))),
-        veto("key:launch_inbox")
+        vetoes("key:launch_inbox")
     );
     fixture.arm(&index, START + 120);
     clear(source, "hint");
     assert_eq!(
         points(&|| assert!(!fixture.gate(&index, START + 180))),
-        veto("cleared:hint")
+        vetoes("cleared:hint")
     );
     fixture.arm(&index, START + 180);
     let owed = |now| {
         let pass = fixture.pass(&index, "a");
-        assert!(!gate(source, &pass, &index, Some("ack_capacity"), now));
+        assert!(!gate(source, &pass, &index, &["ack_capacity"], now));
     };
-    assert_eq!(points(&|| owed(START + 240)), veto("upload:ack_capacity"));
+    assert_eq!(points(&|| owed(START + 240)), vetoes("upload:ack_capacity"));
     assert_eq!(
         points(&|| assert!(!fixture.gate(&index, START + 300))),
-        veto("no_record")
+        vetoes("no_record")
     );
     let mut scan = SourceScanResult::empty(source);
     scan.census_complete = true;
     let path = fixture.scratch.join("index");
     assert_eq!(
-        points(&|| arm_after_finish(fixture.pass(&index, "a"), &index, &path, &scan, true)),
-        arm("not:unsettled")
+        points(&|| arm_after_finish(fixture.pass(&index, "a"), &index, &path, &scan, &[])),
+        unarmed("unsettled", "unsettled")
     );
     fixture.walk(&index, START + 360);
     for gap in (1800..WALK_GAP).step_by(1800) {
@@ -569,7 +588,55 @@ fn walk_gate_points_name_the_veto_and_the_arm() {
     }
     assert_eq!(
         points(&|| assert!(!fixture.gate(&index, START + 360 + WALK_GAP))),
-        veto("backstop")
+        vetoes("backstop")
+    );
+    fixture.arm(&index, START + 360 + WALK_GAP);
+    std::fs::remove_dir(&pending).unwrap();
+    let indebted = ScanIndex {
+        generation: index.generation + 1,
+        bounded_sweep_had_unsettled_upload: true,
+        ..ScanIndex::default()
+    };
+    let late = START + 360 + 2 * WALK_GAP;
+    let pass = fixture.pass(&indebted, "b");
+    assert_eq!(
+        points(&|| assert!(!gate(
+            source,
+            &pass,
+            &indebted,
+            &["backfill", "telemetry"],
+            late
+        ))),
+        vetoes(
+            "upload:backfill,upload:telemetry,gap,key:replay,key:launch_inbox,\
+             generation,backstop,owes:unsettled_upload"
+        ),
+        "every reason, in the gate's order"
+    );
+    assert_eq!(
+        points(&|| {
+            let owed = &["cache_heads", "telemetry"];
+            arm_after_finish(fixture.pass(&indebted, "a"), &indebted, &path, &scan, owed);
+        }),
+        unarmed(
+            "unsettled",
+            "unsettled,upload:cache_heads,upload:telemetry,owes:unsettled_upload,key:replay"
+        )
+    );
+    scan.settled_walk = true;
+    assert_eq!(
+        points(&|| {
+            let owed = &["cache_heads"];
+            arm_after_finish(fixture.pass(&index, "b"), &index, &path, &scan, owed);
+        }),
+        unarmed("upload", "upload:cache_heads")
+    );
+    let mut inside = ScanIndex::default();
+    start_walk_for_test(source, &fixture.roots, &mut inside);
+    assert!(
+        points(&|| arm_after_finish(fixture.pass(&inside, "b"), &inside, &path, &scan, &[]))
+            .is_empty(),
+        "a page inside a walk reports nothing"
     );
 }
 
@@ -609,7 +676,7 @@ fn gate_decision_matches_the_boolean_chain() {
                 source,
                 &pass,
                 &index,
-                outside.then_some("ack_capacity"),
+                if outside { &["ack_capacity"] } else { &[] },
                 now,
             )
         });
@@ -649,7 +716,13 @@ fn arm_decision_matches_the_boolean_chain() {
         scan.settled_walk = settled;
         let chain = settled && outside_nothing && !owes && has_start && same;
         let ((), rows) = crate::local_resource_diagnostics::capture(|| {
-            arm_after_finish(pass, &index, &path, &scan, outside_nothing);
+            arm_after_finish(
+                pass,
+                &index,
+                &path,
+                &scan,
+                if outside_nothing { &[] } else { &["backfill"] },
+            );
         });
         assert_eq!(armed_for_test(source).is_some(), chain, "{bits:05b}");
         let arms = rows
