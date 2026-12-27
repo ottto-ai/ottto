@@ -199,6 +199,11 @@ pub struct DaemonStatus {
     pub local_health_events: Vec<LocalHealthEventV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_ledger: Vec<LocalHealthCommandResultV1>,
+    /// When a round of the session sync last ended with nothing left to send
+    /// for any source that is on. Absent when unknown: after a start until each
+    /// such source had one, during a first import, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_sent_at: Option<Rfc3339Timestamp>,
     pub generated_at: Rfc3339Timestamp,
 }
 
