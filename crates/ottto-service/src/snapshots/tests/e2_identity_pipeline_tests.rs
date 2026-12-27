@@ -724,6 +724,19 @@ enum E2First {
     Untraced,
 }
 
+/// What telemetry the last request has.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum E2Last {
+    #[default]
+    Own,
+    /// None. It shares a usage row with a first request.
+    Missing,
+    /// It contradicts itself.
+    Contradictory,
+    /// It names the later account without an organization.
+    NoOrganization,
+}
+
 /// A session whose later requests name the account `later`, scanned once per
 /// entry of `records`. The first request is in an hour of its own.
 #[derive(Clone, Copy, Default)]
@@ -736,11 +749,9 @@ struct E2DesktopCase<'a> {
     twin: bool,
     /// The session is bound to account A on this Mac.
     saved: bool,
-    /// The last request's telemetry contradicts itself.
-    contradictory: bool,
-    /// The last request has no telemetry either. It shares a usage row with a
-    /// first request.
-    later_gap: bool,
+    last: E2Last,
+    /// The first request's id comes again in a later response.
+    repeated: bool,
 }
 
 fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
@@ -750,26 +761,32 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
         first,
         twin,
         saved,
-        contradictory,
-        later_gap,
+        last,
+        repeated,
     } = case;
     claude_request_money::e2::with_fixture_birth(1_785_542_400_000_000_000, || {
         let (dir, root, _) = claude_account_family_fixture(false);
         let support = dir.join("support");
         let path = dir.join(format!("{root}.jsonl"));
         let native = fs::read_to_string(&path).unwrap();
-        fs::write(
-            &path,
-            native.replacen("2026-08-02T07:00:00Z", "2026-08-02T06:00:00Z", 1),
-        )
-        .unwrap();
+        let again = native
+            .lines()
+            .next()
+            .unwrap()
+            .replace("07:00:00Z", "07:00:09Z");
+        let mut lines = native.replacen("2026-08-02T07:00:00Z", "2026-08-02T06:00:00Z", 1);
+        if repeated {
+            let line = again.replace("\"message\":{", "\"message\":{\"id\":\"msg_again\",");
+            assert_ne!(line, again);
+            lines.push_str(&format!("{line}\n"));
+        }
+        fs::write(&path, lines).unwrap();
         if twin {
             let other = dir.join("other");
             fs::create_dir(&other).unwrap();
-            let line = native.lines().next().unwrap().replace("req_1", "req_6");
             fs::write(
                 other.join(format!("{root}.jsonl")),
-                format!("{native}{}\n", line.replace("07:00:00Z", "07:00:09Z")),
+                format!("{native}{}\n", again.replace("req_1", "req_6")),
             )
             .unwrap();
         }
@@ -777,7 +794,7 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
         let later_from = if first == E2First::Untraced { 1 } else { 2 };
         for (n, row) in api[..4].iter_mut().enumerate().skip(later_from) {
             row.account_identifier_hash = Some(later.into());
-            let disposition = if contradictory && n == 3 {
+            let disposition = if last == E2Last::Contradictory && n == 3 {
                 "conflict"
             } else {
                 "complete"
@@ -792,6 +809,9 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
                 }))
                 .unwrap(),
             ));
+            if last == E2Last::NoOrganization && n == 3 {
+                row.request_identity = None;
+            }
             e2_resign(row);
         }
         match first {
@@ -804,7 +824,9 @@ fn e2_desktop_pages(case: E2DesktopCase<'_>) -> Vec<SnapshotItem> {
             }
             E2First::Untraced => drop(trace.remove(0)),
         }
-        api.retain(|row| !later_gap || row.request_id != "req_4");
+        if last == E2Last::Missing {
+            api.retain(|row| row.request_id != "req_4");
+        }
         e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, &root, &api);
         e2_write_rows(
             &support,
@@ -925,7 +947,8 @@ fn e2_pipeline_first_requests_use_the_desktop_record() {
 /// [money] The Desktop record changes nothing else in the body when no later
 /// request names another account, when the session does not begin with requests
 /// without telemetry, when the record is a conflict already, when a request's
-/// telemetry contradicts itself, and when two files hold the session.
+/// telemetry contradicts itself or names no organization, when a request id
+/// repeats, and when two files hold the session.
 #[test]
 fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
     use AccountSource::CarriedBackward;
@@ -939,8 +962,9 @@ fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
         saved: true,
         ..own(E2First::Untraced)
     };
-    let contradiction = E2DesktopCase {
-        contradictory: true,
+    let ends = |last| E2DesktopCase { last, ..base };
+    let repeated = E2DesktopCase {
+        repeated: true,
         ..base
     };
     let twin = E2DesktopCase { twin: true, ..base };
@@ -963,7 +987,21 @@ fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
         ),
         ("no trace", "complete", untraced, "conflict", false),
         ("two session ids", "conflict", base, "conflict", true),
-        ("contradiction", "complete", contradiction, "conflict", true),
+        (
+            "contradiction",
+            "complete",
+            ends(E2Last::Contradictory),
+            "conflict",
+            true,
+        ),
+        (
+            "no organization",
+            "complete",
+            ends(E2Last::NoOrganization),
+            "conflict",
+            true,
+        ),
+        ("repeated id", "complete", repeated, "conflict", true),
         ("two files", "complete", twin, "conflict", true),
     ] {
         let pages = e2_desktop_pages(E2DesktopCase {
@@ -996,11 +1034,12 @@ fn e2_pipeline_desktop_record_leaves_other_sessions_unchanged() {
 fn e2_pipeline_accepted_first_requests_move_to_the_desktop_record() {
     use AccountSource::{CarriedBackward, CarriedForward};
     let (a, b) = (e2_account(), "b".repeat(64));
-    for later_gap in [false, true] {
+    for last in [E2Last::Own, E2Last::Missing] {
+        let later_gap = last == E2Last::Missing;
         let pages = e2_desktop_pages(E2DesktopCase {
             records: &[None, Some("complete"), Some("complete")],
             later: &b,
-            later_gap,
+            last,
             ..Default::default()
         });
         let [first, next, again] = &pages[..] else {

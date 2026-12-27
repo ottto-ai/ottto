@@ -36,8 +36,9 @@ struct Carry<'o> {
     /// 8 bytes per request, at most 512 KiB (native 65,536 cap).
     pending: Vec<&'o mut crate::snapshots::ClaudeTranscriptUsageOccurrence>,
     closed: usize,
-    /// The session does not begin with a plain gap, or has contradictory
-    /// telemetry: its first requests are no case for the Desktop record.
+    /// The session does not begin with a plain gap, or has contradictory or
+    /// login-only telemetry or a repeated request id: its first requests are
+    /// no case for the Desktop record.
     no_start: bool,
     counts: CarryCounts,
 }
@@ -634,6 +635,7 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
             accounts.conflict |= contradicted;
             let preserve_org = contradicted && own_marker.is_some();
             let refused = contradicted && own.is_none() && own_marker.is_none();
+            let login_only = own.as_ref().is_some_and(|own| own.org.is_none());
             let mut backward = false;
             // Present but invalid/no-account telemetry blocks both directions,
             // including the contradictory/refused arm. Reuse valid_login's
@@ -690,8 +692,10 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                 backward = !blocked && carry.placed(gap, &account, occurrence.usage.request_count);
                 account
             };
-            carry.no_start |=
-                contradicted || (!carry.seen_own && !copy && (!gap || unreadable_owner));
+            carry.no_start |= contradicted
+                || login_only
+                || fold.is_ambiguous(request)
+                || (!carry.seen_own && !copy && (!gap || unreadable_owner));
             // Own evidence for the lent account itself ends the loan.
             if let std::collections::btree_map::Entry::Occupied(mut lent) =
                 accounts.copied_marker_lent.entry(sequence)
