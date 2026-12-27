@@ -294,10 +294,16 @@ fn ids_count_like_a_terminal_session() {
     };
     let named = day([ID, SECOND], [SERVER, &last]);
     assert_eq!(named, day([SERVER, &last], [SERVER, &last]));
-    let short = json!(named).to_string().replace(SERVER, "claude_ai_C");
-    let short = short.replace(&last, "claude_ai_S");
-    let other = day([ID, SECOND], ["claude_ai_C", "claude_ai_S"]);
-    assert_eq!(short, json!(other).to_string());
+    // The notes are text themselves, so a short name makes their row smaller.
+    let but_notes = |lists: [Value; 4]| {
+        let rows = lists.iter().flat_map(|list| list.as_array().unwrap());
+        let rows = rows.map(Value::to_string);
+        let rows: Vec<_> = rows.filter(|r| !r.contains("start_not_measured")).collect();
+        rows.join("\n")
+    };
+    let long = but_notes(named).replace(SERVER, "claude_ai_C");
+    let short = but_notes(day([ID, SECOND], ["claude_ai_C", "claude_ai_S"]));
+    assert_eq!(long.replace(&last, "claude_ai_S"), short);
 }
 
 /// [behaviour] The start's own text goes before the file's earlier notes. Two

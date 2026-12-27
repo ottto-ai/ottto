@@ -1438,12 +1438,12 @@ loaded definition goes by the same name. The name is fixed at the call. A
 definition keeps its first name until a compaction. Two ids with one name are
 one server. Without a name, with one that cannot be sent, or with a tool whose
 name reads as a public product's, the row keeps the words it has for an id. The
-table stays on this Mac. It empties when labels are turned off or the first day
-that may be named moves past a line that gave a name, and a new count starts
-without one. Labels turned off reach a folder with a table even when it has no
-session day (`Index::window_masks`). No id is sent: a start holds it only until
-the walk ends, where every part takes its name or none (`Walk::name_parts`). A
-skill that a connector serves has no name.
+table stays on this Mac. The next sweep of the folder empties it after labels
+are turned off or the first day that may be named moves past a line that gave a
+name, also when the folder has no session day (`Index::window_masks`). A new
+count starts without one. No id is sent: a start holds it only until the walk
+ends, where every part takes its name or none (`Walk::name_parts`). A skill
+that a connector serves has no name.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
