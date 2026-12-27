@@ -362,8 +362,8 @@ pub(super) fn exclude_held_effective_body_witness_revision(
 // crosses a collection step.
 pub(super) struct SourcePreparation {
     pub(super) source: SnapshotSource,
-    /// Walk-gate inputs, and whether the cycle's own state owed no walk.
-    pub(super) walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, bool)>,
+    /// Walk-gate inputs, and the cycle's own work that needs a walk.
+    pub(super) walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, Vec<&'static str>)>,
     pub(super) claude_scan_roots: Option<Vec<PathBuf>>,
     pub(super) account_witness: [u8; 32],
     pub(super) scan_started_at: String,
@@ -1218,37 +1218,32 @@ pub(super) fn prepare_sync_source_inner(
         &policy_bytes,
         &index,
     );
-    let cycle_owes = if index.may_hide_files() {
-        Some("unavailable")
-    } else if backfill_pending {
-        Some("backfill")
-    } else if admission_reoffer_pending {
-        Some("reoffer")
-    } else if index_loaded_fresh {
-        Some("fresh_index")
-    } else if !copy_prefix_scope.is_empty() {
-        Some("copy_prefix")
-    } else {
-        None
-    };
-    let cycle_owes_nothing = cycle_owes.is_none();
+    let cycle_owes = [
+        ("unavailable", index.may_hide_files()),
+        ("backfill", backfill_pending),
+        ("reoffer", admission_reoffer_pending),
+        ("fresh_index", index_loaded_fresh),
+        ("copy_prefix", !copy_prefix_scope.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(kind, owed)| owed.then_some(kind))
+    .collect::<Vec<_>>();
     let now = crate::scan_clock::utc_seconds();
-    let walk_idle = crate::snapshots::walk_idle::gate(
-        source,
-        &walk_idle_pass,
-        &index,
-        cycle_owes.or_else(|| {
-            upload_owes(
-                source,
-                &upload_progress,
-                support_dir,
-                &activity_hint,
-                &index,
-                now,
-            )
-        }),
-        now,
-    );
+    let mut outside_owes = Vec::new();
+    // A pass inside a walk never rests, so it asks nothing.
+    if crate::snapshots::walk_idle::between_walks(&index) {
+        outside_owes.extend(&cycle_owes);
+        outside_owes.extend(upload_owes(
+            source,
+            &upload_progress,
+            support_dir,
+            &activity_hint,
+            &index,
+            now,
+        ));
+    }
+    let walk_idle =
+        crate::snapshots::walk_idle::gate(source, &walk_idle_pass, &index, &outside_owes, now);
     if !upload_progress.pending_cache_heads.is_empty()
         && crate::snapshots::walk_idle::between_walks(&index)
     {
@@ -1291,7 +1286,7 @@ pub(super) fn prepare_sync_source_inner(
     };
     Ok(Some(SourcePreparation {
         source,
-        walk_idle_pass: Some((walk_idle_pass, cycle_owes_nothing)),
+        walk_idle_pass: Some((walk_idle_pass, cycle_owes)),
         claude_scan_roots: mode.map(|_| roots),
         account_witness,
         scan_started_at,
@@ -1314,63 +1309,60 @@ pub(super) fn prepare_sync_source_inner(
     }))
 }
 
-/// The upload ledger's half of the walk gate (`walk_idle`).
-pub(super) fn upload_owes_nothing(
+/// The upload ledger's half of the walk gate (`walk_idle`): every kind of
+/// upload work that needs a walk.
+pub(super) fn upload_owes(
     source: SnapshotSource,
     progress: &SnapshotUploadProgress,
     support: &Path,
     hint: &crate::snapshot_client::ActivityHintResponse,
     index: &ScanIndex,
     now: u64,
-) -> bool {
-    upload_owes(source, progress, support, hint, index, now).is_none()
-}
-
-/// The first kind of upload work that needs a walk, if any.
-fn upload_owes(
-    source: SnapshotSource,
-    progress: &SnapshotUploadProgress,
-    support: &Path,
-    hint: &crate::snapshot_client::ActivityHintResponse,
-    index: &ScanIndex,
-    now: u64,
-) -> Option<&'static str> {
-    if progress.accepted_fingerprints.len() >= progress.ack_capacity {
-        Some("ack_capacity")
-    } else if !progress.pending_cache_heads.is_empty() {
-        Some("cache_heads")
-    } else if progress.context_resend.has_pending_ordinary() {
-        Some("context_resend")
-    } else if progress
+) -> impl Iterator<Item = &'static str> {
+    let head_conflict = progress
         .head_conflict_challenges
         .keys()
-        .any(|key| progress.accepted_cache_heads.contains_key(key))
-    {
-        Some("head_conflict")
-    } else if !progress
+        .any(|key| progress.accepted_cache_heads.contains_key(key));
+    let identity_503 = !progress
         .identity_503_pending
         .as_ref()
-        .is_none_or(BTreeSet::is_empty)
-    {
-        Some("identity_503")
-    } else if !progress.active_quarantine_retries.is_empty() {
-        Some("quarantine_retry")
-    } else if !progress.active_reason_reoffers.is_empty() {
-        Some("reason_reoffer")
-    } else if progress.quarantined_fingerprints.values().any(|record| {
+        .is_none_or(BTreeSet::is_empty);
+    let quarantine_due = progress.quarantined_fingerprints.values().any(|record| {
         record.disposition == SnapshotQuarantineDisposition::RetryPending
             && (1..=now).contains(&record.retry_after_unix_seconds)
-    }) {
-        Some("quarantine_due")
-    } else if !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
-        .unwrap_or(false)
-    {
-        Some("continuation")
-    } else if progress.telemetry_owes_walk(support, hint, index) {
-        Some("telemetry")
-    } else {
-        None
-    }
+    });
+    let continuation =
+        !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
+            .unwrap_or(false);
+    [
+        (
+            "ack_capacity",
+            progress.accepted_fingerprints.len() >= progress.ack_capacity,
+        ),
+        ("cache_heads", !progress.pending_cache_heads.is_empty()),
+        (
+            "context_resend",
+            progress.context_resend.has_pending_ordinary(),
+        ),
+        ("head_conflict", head_conflict),
+        ("identity_503", identity_503),
+        (
+            "quarantine_retry",
+            !progress.active_quarantine_retries.is_empty(),
+        ),
+        (
+            "reason_reoffer",
+            !progress.active_reason_reoffers.is_empty(),
+        ),
+        ("quarantine_due", quarantine_due),
+        ("continuation", continuation),
+        (
+            "telemetry",
+            progress.telemetry_owes_walk(support, hint, index),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, owed)| owed.then_some(kind))
 }
 
 pub(super) fn capture_codex_recovery_evidence(

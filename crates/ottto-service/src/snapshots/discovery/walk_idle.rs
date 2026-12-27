@@ -11,8 +11,8 @@ pub(crate) const WALK_GAP: u64 = LISTING_INTERVAL_SECONDS;
 /// Twice the longest cadence interval: a longer gap (sleep) walks.
 pub(crate) const PASS_GAP: u64 = 2 * crate::snapshot_sync::MAX_CYCLE_INTERVAL.as_secs();
 
-/// The gate key's inputs, in key order: a `walk_gate` point names the first
-/// one that differs.
+/// The gate key's inputs, in key order: a `walk_gate` point names each one
+/// that differs.
 const KEY_PARTS: [&str; 10] = [
     "scope",
     "index_path",
@@ -86,14 +86,27 @@ pub(crate) fn clear(source: SnapshotSource, reason: &'static str) {
     });
 }
 
-/// One counts-only `walk_gate` point: `rest_veto` on a pass that starts a walk
-/// instead of resting, `arm` when a walk retires.
-fn report(source: SnapshotSource, field: &str, value: &str) {
+/// One counts-only `walk_gate` point on a pass that starts a walk instead of
+/// resting: the first failing condition, and every one of them.
+fn report_veto(source: SnapshotSource, vetoes: &[String]) {
     crate::local_resource_diagnostics::traversal_point(
         "walk_gate",
         source.api_slug(),
-        &serde_json::json!({ field: value }),
+        &serde_json::json!({ "rest_veto": vetoes[0], "rest_vetoes": vetoes.join(",") }),
     );
+}
+
+/// One counts-only `walk_gate` point when a walk retires: `armed`, or the
+/// first reason why not (`upload` for every upload kind) and all of them.
+fn report_arm(source: SnapshotSource, vetoes: &[String]) {
+    let counts = match vetoes.first() {
+        None => serde_json::json!({ "arm": "armed" }),
+        Some(first) => {
+            let first = first.strip_prefix("upload:").map_or(&**first, |_| "upload");
+            serde_json::json!({ "arm": format!("not:{first}"), "arm_vetoes": vetoes.join(",") })
+        }
+    };
+    crate::local_resource_diagnostics::traversal_point("walk_gate", source.api_slug(), &counts);
 }
 
 /// No walk is in progress, so a pass that cannot rest starts one.
@@ -103,14 +116,14 @@ pub(crate) fn between_walks(index: &ScanIndex) -> bool {
 
 /// The health check in the scan refused a rest the gate allowed.
 pub(crate) fn report_health_veto(source: SnapshotSource) {
-    report(source, "rest_veto", "health");
+    report_veto(source, &["health".to_owned()]);
 }
 
 /// A finish that retires a walk but exits before arming (`why`) still
 /// reports `arm`.
 pub(crate) fn report_retired_unarmed(source: SnapshotSource, index: &ScanIndex, why: &str) {
     if index.traversal.is_none() {
-        report(source, "arm", &format!("not:{why}"));
+        report_arm(source, &[why.to_owned()]);
     }
 }
 
@@ -198,99 +211,93 @@ impl Pass {
         self.key == other.key
     }
 
-    /// The first key input that differs from `other`'s.
-    fn differs(&self, other: &Self) -> &'static str {
-        (self.parts.iter().zip(&other.parts))
-            .position(|(a, b)| a != b)
-            .map_or("unknown", |part| KEY_PARTS[part])
+    /// Every key input that differs from `other`'s, as `key:<input>`.
+    fn moved(&self, other: &Self) -> Vec<String> {
+        if self.same(other) {
+            return Vec::new();
+        }
+        let parts = KEY_PARTS.iter().zip(self.parts.iter().zip(&other.parts));
+        let mut moved = parts
+            .filter(|(_, (a, b))| a != b)
+            .map(|(part, _)| format!("key:{part}"))
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            moved.push("key:unknown".to_owned());
+        }
+        moved
     }
 }
 
 /// Whether this pass may skip its walk (the scan re-checks its sidecars).
-/// `outside_owes` names upload or cycle work that needs a walk. A pass that
-/// starts a walk reports its first failing condition as `rest_veto`.
+/// `outside_owes` names the upload and cycle work that needs a walk. A pass
+/// that starts a walk reports every failing condition, first one first.
 pub(crate) fn gate(
     source: SnapshotSource,
     pass: &Pass,
     index: &ScanIndex,
-    outside_owes: Option<&'static str>,
+    outside_owes: &[&'static str],
     now: u64,
 ) -> bool {
-    let veto = with_slot(source, |slot| {
+    let vetoes = with_slot(source, |slot| {
         let previous = slot.last_pass_at.replace(now);
         if index.traversal.is_some() {
             slot.record = None;
             return None;
         }
         slot.walk_start = Some((pass.clone(), now));
-        let veto = if !pass.covered {
-            Some("uncovered".to_owned())
-        } else if let Some(owed) = outside_owes {
-            Some(format!("upload:{owed}"))
-        } else if !previous.is_some_and(|at| at <= now && now - at <= PASS_GAP) {
-            Some("gap".to_owned())
-        } else if let Some(record) = slot.record.as_ref() {
-            if !record.pass.same(pass) {
-                Some(format!("key:{}", record.pass.differs(pass)))
-            } else if record.generation != index.generation {
-                Some("generation".to_owned())
-            } else if !(record.started_at..record.started_at.saturating_add(WALK_GAP))
-                .contains(&now)
-            {
-                Some("backstop".to_owned())
-            } else {
-                owes(index, pass.days, now).map(|owed| format!("owes:{owed}"))
+        let mut vetoes = Vec::new();
+        if !pass.covered {
+            vetoes.push("uncovered".to_owned());
+        }
+        vetoes.extend(outside_owes.iter().map(|owed| format!("upload:{owed}")));
+        if !previous.is_some_and(|at| at <= now && now - at <= PASS_GAP) {
+            vetoes.push("gap".to_owned());
+        }
+        if let Some(record) = slot.record.as_ref() {
+            vetoes.extend(record.pass.moved(pass));
+            if record.generation != index.generation {
+                vetoes.push("generation".to_owned());
             }
+            if !(record.started_at..record.started_at.saturating_add(WALK_GAP)).contains(&now) {
+                vetoes.push("backstop".to_owned());
+            }
+            vetoes.extend(owes(index, pass.days, now));
         } else {
-            Some(
+            vetoes.push(
                 slot.cleared
                     .map_or("no_record".to_owned(), |why| format!("cleared:{why}")),
-            )
-        };
-        if veto.is_some() {
+            );
+        }
+        if !vetoes.is_empty() {
             slot.record = None;
             slot.cleared = None;
         }
-        Some(veto)
+        Some(vetoes)
     });
-    match veto {
-        Some(Some(veto)) => {
-            report(source, "rest_veto", &veto);
+    match vetoes {
+        Some(vetoes) if vetoes.is_empty() => true,
+        Some(vetoes) => {
+            report_veto(source, &vetoes);
             false
         }
-        Some(None) => true,
         None => false,
     }
 }
 
 /// After a successful finish: arm on a clean walk whose inputs held still.
-/// A finish that retires a walk reports `arm`: `armed`, or why not.
+/// A finish that retires a walk reports `arm`: `armed`, or every reason why
+/// not. `outside_owes` names the upload and cycle work that needs a walk; it
+/// is asked only when a walk retired.
 pub(crate) fn arm_after_finish(
     pass: Pass,
     index: &ScanIndex,
     index_path: &Path,
     scan: &SourceScanResult,
-    outside_owes_nothing: bool,
+    outside_owes: impl FnOnce() -> Vec<&'static str>,
 ) {
     let generation = store_generation(index, index_path);
-    let unsettled = if !scan.settled_walk {
-        Some("unsettled".to_owned())
-    } else if !outside_owes_nothing {
-        Some("upload".to_owned())
-    } else if index.traversal.is_some() {
-        Some("walking".to_owned())
-    } else if index
-        .claude_history_emission
-        .files
-        .values()
-        .any(|gated| gated.held == Some(HistoryHold::TelemetryUnread))
-    {
-        Some("telemetry_unread".to_owned())
-    } else {
-        owes(index, pass.days, crate::scan_clock::utc_seconds()).map(|owed| format!("owes:{owed}"))
-    };
-    let reported = with_slot(scan.source, |slot| {
-        if scan.walk_idle {
+    if scan.walk_idle {
+        with_slot(scan.source, |slot| {
             let record = slot
                 .record
                 .as_mut()
@@ -298,34 +305,50 @@ pub(crate) fn arm_after_finish(
             if let Some((record, generation)) = record.zip(generation) {
                 record.generation = generation;
             }
-            return None;
-        }
-        // The backstop runs from the walk's first pass, on the gate's clock.
-        let outcome = match (unsettled, slot.walk_start.as_ref(), generation) {
-            (Some(why), _, _) => Err(why),
-            (None, None, _) => Err("no_start".to_owned()),
-            (None, Some((start, _)), _) if !start.same(&pass) => {
-                Err(format!("key:{}", start.differs(&pass)))
-            }
-            (None, Some(_), None) => Err("generation".to_owned()),
-            (None, Some(&(_, started_at)), Some(generation)) => Ok((started_at, generation)),
-        };
-        let value = outcome
-            .as_ref()
-            .map_or_else(|why| format!("not:{why}"), |_| "armed".to_owned());
-        slot.record = outcome.ok().map(|(started_at, generation)| Record {
-            pass,
-            generation,
-            started_at,
         });
+        return;
+    }
+    if index.traversal.is_some() {
+        with_slot(scan.source, |slot| slot.record = None);
+        return;
+    }
+    let mut vetoes = Vec::new();
+    if !scan.settled_walk {
+        vetoes.push("unsettled".to_owned());
+    }
+    vetoes.extend(outside_owes().iter().map(|owed| format!("upload:{owed}")));
+    if index
+        .claude_history_emission
+        .files
+        .values()
+        .any(|gated| gated.held == Some(HistoryHold::TelemetryUnread))
+    {
+        vetoes.push("telemetry_unread".to_owned());
+    }
+    vetoes.extend(owes(index, pass.days, crate::scan_clock::utc_seconds()));
+    with_slot(scan.source, |slot| {
+        // The backstop runs from the walk's first pass, on the gate's clock.
+        match slot.walk_start.as_ref() {
+            Some((start, _)) => vetoes.extend(start.moved(&pass)),
+            None => vetoes.push("no_start".to_owned()),
+        }
+        if generation.is_none() {
+            vetoes.push("generation".to_owned());
+        }
+        let started_at = slot.walk_start.as_ref().map(|(_, at)| *at);
+        slot.record = started_at
+            .zip(generation)
+            .filter(|_| vetoes.is_empty())
+            .map(|(started_at, generation)| Record {
+                pass,
+                generation,
+                started_at,
+            });
         if slot.record.is_some() {
             slot.cleared = None;
         }
-        index.traversal.is_none().then_some(value)
     });
-    if let Some(value) = reported {
-        report(scan.source, "arm", &value);
-    }
+    report_arm(scan.source, &vetoes);
 }
 
 /// The generation the next prepare loads, after this pass's last commit (the
@@ -344,24 +367,28 @@ pub(crate) fn idle_finish(index: &ScanIndex) -> bool {
     index.traversal.is_none()
 }
 
-/// The first kind of index debt that needs a walk, if any.
-fn owes(index: &ScanIndex, days: u64, now: u64) -> Option<&'static str> {
-    if index.bounded_sweep_had_unsettled_upload {
-        Some("unsettled_upload")
-    } else if !index.decode_holds.is_empty() {
-        Some("decode_hold")
-    } else if !index.claude_account_deferred_holds.is_empty() {
-        Some("account_hold")
-    } else if sampled_audit::growth_claim_expired(index, now) {
-        Some("growth_claim")
-    } else if index.files.iter().any(|(key, entry)| {
+/// Every kind of index debt that needs a walk, as `owes:<kind>`.
+fn owes(index: &ScanIndex, days: u64, now: u64) -> impl Iterator<Item = String> {
+    let file_debt = index.files.iter().any(|(key, entry)| {
         is_recent_enough_at(entry.modified_unix_seconds, now, days)
             && stored_stamp_selects(index, key, entry)
-    }) {
-        Some("file_debt")
-    } else {
-        None
-    }
+    });
+    [
+        ("unsettled_upload", index.bounded_sweep_had_unsettled_upload),
+        ("decode_hold", !index.decode_holds.is_empty()),
+        (
+            "account_hold",
+            !index.claude_account_deferred_holds.is_empty(),
+        ),
+        (
+            "growth_claim",
+            sampled_audit::growth_claim_expired(index, now),
+        ),
+        ("file_debt", file_debt),
+    ]
+    .into_iter()
+    .filter(|(_, owed)| *owed)
+    .map(|(kind, _)| format!("owes:{kind}"))
 }
 
 /// The walk's candidate decision for a file whose stamp has not moved.

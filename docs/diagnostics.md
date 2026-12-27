@@ -1920,13 +1920,14 @@ inputs: a change to them waits for the next walk.
 
 Each pass that starts a walk instead of resting
 emits one `local_resources` point with stage `walk_gate` and a fixed-enum
-`rest_veto`: the first condition that failed, in the gate's order. The values
+`rest_veto`: the first condition that failed, in the gate's order, and
+`rest_vetoes`: every one of them in that order, joined by commas. The values
 are `uncovered` (no live watcher over every root), `upload:<kind>` (owed
 upload or cycle work: `backfill`, `reoffer`, `fresh_index`, `copy_prefix`,
 `ack_capacity`, `cache_heads`, `context_resend`, `head_conflict`,
 `identity_503`, `quarantine_retry`, `reason_reoffer`, `quarantine_due`,
 `continuation`, `telemetry`), `gap` (no pass within the pass gap, including
-the first pass after a start), `key:<input>` (the first gate input that moved:
+the first pass after a start), `key:<input>` (a gate input that moved:
 `scope`, `index_path`, `context`, `replay`, `hint`, `policy`, `upload_context`,
 `telemetry`, `launch_inbox`, `sidecar_epoch`), `generation`, `backstop`,
 `owes:<kind>` (index debt: `persistence`, `unsettled_upload`, `decode_hold`,
@@ -1942,8 +1943,11 @@ nothing. A finish that retires a walk emits one `walk_gate` point with `arm`:
 `owes:<kind>`, `no_start`, `key:<input>` for an input that moved during the
 walk, or `generation`; a retiring finish that exits before arming reports
 `entity_deferred`, `entity_refused` or `receipt_failed`; one whose terminal
-receipt read a zero window reports `window_zero` and clears the record).
-Counts and enum names only.
+receipt read a zero window reports `window_zero` and clears the record). A
+walk that did not arm also carries `arm_vetoes`: every reason, joined by
+commas, with each upload kind as `upload:<kind>` (the kinds above, `walk_loss`
+for a walk with disclosed loss and `unsettled` for an upload that did not
+settle). Counts and enum names only.
 
 A pass that starts a walk while cache heads are pending emits a second
 `walk_gate` point, whatever its `rest_veto`, with counts of those rows, one
