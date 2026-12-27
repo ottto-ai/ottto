@@ -1350,6 +1350,9 @@ fn accepted_page(
 }
 
 #[cfg(test)]
+#[path = "tests/first_import_pace_tests.rs"]
+mod first_import_pace_tests;
+#[cfg(test)]
 #[path = "tests/continuation_page_pass.rs"]
 mod page_pass_tests;
 #[cfg(test)]
