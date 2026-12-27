@@ -740,7 +740,6 @@ pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
 /// checkout's repository hash is read once (from the files under `.git`,
 /// without running git), so a file in any checkout of the scope's repository
 /// has its path there.
-#[derive(Debug)]
 pub(crate) struct GitRootCache {
     /// The folder `~/` stands for.
     pub(crate) home: Option<PathBuf>,
@@ -775,7 +774,6 @@ fn asked<P: AsRef<Path>>(path: P) -> P {
 }
 
 /// The repository of a checkout.
-#[derive(Debug)]
 pub(crate) struct Repository {
     pub(crate) hash: String,
     /// The folder name of the main checkout, as `resolve_repository_identity`
@@ -784,7 +782,7 @@ pub(crate) struct Repository {
     pub(crate) name: Option<String>,
 }
 
-/// Largest `.git` or `commondir` file read.
+/// A `.git` or `commondir` file larger than this is not read.
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 
 /// The repository hash `resolve_repository_identity` gives a checkout root,
@@ -810,20 +808,18 @@ fn repository_owned(
     home: Option<&Path>,
     owned: &dyn Fn(&Path) -> bool,
 ) -> Option<Repository> {
-    /// A pointer file's text. Only a regular file is opened, so a FIFO or a
-    /// device in its place never blocks the reader.
+    /// A pointer file's text. The file is opened once, without waiting for a
+    /// writer, and its kind and size are checked on the open file. Like git,
+    /// this follows links.
     fn read_small(path: &Path) -> Option<String> {
-        use std::io::Read as _;
-        if !asked(path).is_file() {
-            return None;
-        }
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(MAX_GIT_POINTER_BYTES)
-            .read_to_string(&mut text)
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(asked(path))
             .ok()?;
-        Some(text)
+        let bytes = crate::context_footprint::read_regular(&file, MAX_GIT_POINTER_BYTES)?;
+        String::from_utf8(bytes).ok()
     }
     let dot_git = root.join(".git");
     let git_dir = if asked(&dot_git).is_dir() {
@@ -858,9 +854,10 @@ fn repository_owned(
         let hidden = |folder: &Path| names_an_owner(folder, home);
         let place = main.unwrap_or(&common_dir);
         let linked_to = main.filter(|_| linked);
-        let own = own && linked_to.is_none_or(owned);
+        // The disk is asked about the main checkout only at its real path.
+        let own = own && resolved && linked_to.is_none_or(owned);
         let named = linked_to.unwrap_or(&root);
-        (own && resolved && !hidden(&root) && !hidden(place))
+        (own && !hidden(&root) && !hidden(place))
             .then(|| named.file_name()?.to_str().map(str::to_string))?
     });
     Some(Repository { hash, name })
