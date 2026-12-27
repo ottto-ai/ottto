@@ -75,11 +75,12 @@ fn lists(
 ) -> (String, Vec<FileRow>, Aggregate) {
     let path = root.join(path);
     write_records(&path, lines);
-    let (mut index, _) = window_upload::tests::enabled();
+    // A file from the import: counting begins the day after its lines.
+    let mut index = window_upload::tests::counting_from(11 * 86_400_000_000_000);
     let mut state = new_parse_state(source, &path, 0).0;
-    let born = Some(window_upload::FirstRead::Born(2));
+    let first = Some(window_upload::FirstRead::Imported);
     index
-        .begin_counts(&mut state, harvest::Mode::Forward, 0, 1, born, 1, 100)
+        .begin_counts(&mut state, harvest::Mode::Forward, 0, 1, first, 1, 100)
         .unwrap();
     let workspace = root.join("repo");
     let hash = repository_hash(&workspace).unwrap();

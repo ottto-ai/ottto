@@ -6,13 +6,19 @@ const TEXT: &str = "an output long enough to have several tokens for each share"
 
 /// `all`: the files have the whole paid row, whatever else the command did.
 fn check(source: Source, lines: Vec<String>, commands: usize, all: bool) {
+    for began in [1, i64::MAX] {
+        check_from(began, source, &lines, commands, all);
+    }
+}
+
+fn check_from(began: i64, source: Source, lines: &[String], commands: usize, all: bool) {
     let run = |labels, checkpoint| {
         read_since(
             source,
-            lines.clone(),
+            lines.to_vec(),
             labels,
             CopiedMode::Own,
-            (1, 0, 1),
+            (began, 0, 1),
             checkpoint,
         )
     };
