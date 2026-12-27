@@ -794,20 +794,18 @@ fn note_codex_completed_item(
             accumulator.note_activity_tool("exec_command");
         }
         Some("McpToolCall") => {
-            let pick = |first, second| text(first).or_else(|| text(second)).map(str::to_owned);
-            let mut names = [pick("appName", "server"), pick("actionName", "tool")];
+            let mut names = [("appName", "server"), ("actionName", "tool")]
+                .map(|(label, name)| text(label).or_else(|| text(name)).map(str::to_owned));
+            let refused = |name: &String| bounded_tool_usage_name(name).is_none();
             // The counts take no name with, for example, a space. Such a call
             // goes by its server and tool, spelled as a call's text has them.
-            if items
-                && names
-                    .iter()
-                    .flatten()
-                    .any(|name| bounded_tool_usage_name(name).is_none())
-            {
-                names = [pick("server", "appName"), pick("tool", "actionName")].map(|name| {
-                    name.map(|name| {
-                        name.replace(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'), "_")
-                    })
+            if let (true, Some(server), Some(tool)) = (
+                items && names.iter().flatten().any(refused),
+                text("server"),
+                text("tool"),
+            ) {
+                names = [server, tool].map(|name| {
+                    Some(name.replace(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'), "_"))
                 });
             }
             let [server, tool] = names;

@@ -758,10 +758,12 @@ fn a_finished_mcp_call_is_listed_whatever_its_app_is_called() {
     for name in [
         "google_drive",
         "Google",
+        "document",
         "q_a",
         "Q&A",
         "codex_apps",
         "GitHub",
+        "pr_info",
     ] {
         assert!(!body.contains(name), "{name}");
     }
