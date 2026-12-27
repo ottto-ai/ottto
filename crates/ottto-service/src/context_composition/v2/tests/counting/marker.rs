@@ -776,6 +776,7 @@ fn readable_window(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
     let file = install_path(&env.state, SOURCE.label());
     let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
     install["gate"]["labels_confirmed_at"] = json!(1);
+    install["gate"]["since_nanos"] = json!(1);
     checkpoint::write_json(&file, &install).unwrap();
     let mut lines = vec![
         json!({"type":"api-request-shape","timestamp":ts(now.date(),1),

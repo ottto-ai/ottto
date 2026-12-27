@@ -20,9 +20,10 @@ diagnostics flow sends a redacted payload.
 Agents, the CLI, the macOS app, and the web app are clients. They should not
 duplicate local setup or repair logic.
 
-`ottto uninstall --confirm --backup-state <directory>` copies the local sync
-state before uninstalling. That state contains local session titles, prompts and workspace paths. Keep the
-backup private; the CLI writes its files as 0600 and its folders as 0700. The
+`ottto uninstall --confirm --backup-state <directory>` stops Ottto, copies the
+local sync state and then uninstalls. If there is nothing to copy or the copy
+fails, nothing is removed. That state contains local session titles, prompts and
+workspace paths. Keep the backup private; the CLI writes its files as 0600 and its folders as 0700. The
 local state folder is not excluded from Time Machine or iCloud backups.
 
 The loopback `/control` endpoint requires an allowlisted Origin and a loopback
@@ -236,79 +237,6 @@ head tokens, request bodies, local paths and credentials are not retained.
 Public receipt responses keep their existing abbreviated identifiers, and
 private annotations are excluded from diagnostics and uploaded payloads.
 
-Codex cloud tasks are listed under the same consent as local Codex sessions:
-the workspace's "Usage check from your Mac" switch and the user's "List my
-Codex cloud tasks" setting, both resolved by the server. There is no separate
-per-Mac approval. The collector uses an officially documented,
-upstream-experimental Codex CLI surface and invokes only `codex cloud list
---json` as the effective user. Each due work slice first reads the Codex
-activity hint once over a short-lived source-scoped relay token; it lists tasks
-only when that hint turns listing on and names the `cloud_session_changes.v3`
-contract. Listing off, an older server, authentication failure, and network or
-parse errors stop before provider access. `OTTTO_CODEX_CLOUD_SESSIONS_DISABLED=1` is the emergency kill
-switch and overrides the server.
-
-From each task the collector sends its Codex task id plus lifecycle,
-timestamps, attempt count, safe environment kind and coverage. The task id
-uploads as the session identifier, the same as local session ids; it opens a
-task only within the user's own Codex/ChatGPT access. A task id that is empty,
-longer than 255 characters, padded with whitespace or holding a control
-character is skipped and only counted locally. The task title
-and environment name are sent only while the same title and workspace-label
-settings that govern local session uploads allow them; every request names the
-settings it applied. The Codex CLI handles sign-in. After the command
-the daemon may read `auth.json` in the CLI's Codex home to record a local
-account hash. For this listing the daemon never sends that credential to
-Ottto, calls private provider endpoints, or uploads raw CLI JSON, summaries,
-URLs, diffs, worklogs, prompts, outputs, repository paths, environment ids,
-or cursors. It never logs task ids or writes them to disk. The collector has
-its own backoff and never writes upload receipts. A cloud failure never delays
-a local upload.
-
-The collector uploads a task only when its facts or the applied settings
-changed since that task's last exact server acknowledgement (at most 200 tasks
-and 512 KiB per request). A local digest decides "changed"; the digest itself
-never leaves the machine. Each acknowledged task's digest and the server's head
-etag are cached in the local upload-history file for 30 days under a local
-digest of the task id, scoped to the backend destination, organization, user
-and contract; the cache holds no titles or task ids, and unchanged polls never rewrite or extend an entry. A lost
-response or lost cache write only causes the same task to be offered again,
-which the server answers as unchanged. A per-task refusal, or a conflict the
-server answers without its head, is remembered for exactly that content. When
-the server reports a different head, the collector lists the page again once
-and offers the fresh facts against that head.
-
-Timing: the newest provider page is read every five minutes; after each listing
-from which the server accepted nothing new the wait doubles, up to a day, and a
-task the server accepts brings it back to five minutes. One daily crawl walks
-every page, ten pages per work slice and continuing five minutes later where it
-stopped, across UTC midnight, until it reaches an explicit official
-`cursor: null`. There is no page or task ceiling. A cursor chain that repeats
-or cycles (detected in constant memory), or a response without terminal proof,
-ends that day's traversal without claiming completion. The raw cursor lives
-only in process memory; after a restart the crawl starts again from the newest
-page and the cache suppresses tasks already acknowledged. While listing is off
-the hint is read again every 30 minutes, so the first listing can follow up to
-30 minutes after it is turned on; a server without the hint route is rechecked
-every six hours. Any HTTP 409 refusal is treated like listing off; a retired
-contract (HTTP 410) is treated like a missing route. A nonempty CLI page
-with no valid task identity and status is classified locally as
-`provider_payload_invalid`; it never becomes an empty healthy page. A malformed
-row is skipped alone and its valid siblings are still processed. The Codex
-subprocess receives no provider API keys and does not start an interactive
-shell.
-
-The relay transport is composed only for the connected Codex Mac. Before
-touching Keychain the daemon requires a connected local account, a Codex relay
-device and a persisted connection sharing the same machine binding, and
-validates the backend destination before reading the relay device secret. A
-loopback destination is accepted only when the daemon process carries the exact
-same developer override. No browser JWT crosses this boundary. Every hint,
-provider, send and cache admission validates the current local identity; a
-sign-out, account replacement or device rotation closes admission and waits for
-already admitted bounded provider or relay I/O before replacing identity.
-Startup removes the files of the retired per-Mac approval and nothing else.
-
 Session attribution follows the same boundary. The daemon may use bounded
 first-prompt material, provider-native skill metadata, and local scheduled-task
 definitions to derive tenant-scoped HMAC identifiers. The prompt grouping id is
@@ -368,9 +296,7 @@ are active after it is turned on. Changing a setting does not by itself make Ott
 read a transcript again. What happens when Ottto reads an ended session again is
 under **Readable Labels** below. Daily context is different. When you turn on
 Readable labels, the Mac can upload tool and file names from earlier days using
-totals it already saved. Codex cloud tasks are different too: with Readable labels
-on again, a finished task that is listed again can get its title and environment
-name.
+totals it already saved.
 Turning a setting off takes effect on the Mac when an upload pass next reads the
 setting. Turning Readable labels off also hides names already uploaded. Turning
 session links off stops new links; links already uploaded stay stored.
@@ -486,9 +412,9 @@ confirmed settings. Before uploading these counts, Ottto checks the settings aga
 If that check fails, it sends none of them in that pass.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
-counts using the latest settings. Logout discards the account's
-pending counts from future uploads unless a storage error prevents the device
-from recording which counts to discard. An upload already approved can
+counts using the latest settings. Logging out or disconnecting this Mac keeps
+counts that were not sent yet on the Mac. A new upload of them starts only if
+the same account connects this Mac again. An upload already approved can
 still go out after logout or an account switch if the upload lock fails or
 takes longer than 31 seconds.
 
@@ -539,45 +465,10 @@ even with readable labels on. With labels off, untagged results and call
 text use the shared Codex tool's untagged provider ID from the list.
 Call text arrives before any result tag.
 
-Other non-built-in tool names become `other` unless the line is dated
-at or after both the
-time the server says readable labels were last enabled and the time this
-Mac first confirmed that setting. To account for clock corrections, both
-products share one local file that remembers the latest time the Mac
-has seen at the start of a pass or when fetching settings. When neither
-product has a history of session-day counting or label confirmation and
-no clock file or temporary copy exists, the Mac immediately saves its
-first local reading. It saves each advance even if the pass ends without
-a server response. In other cases of a missing file, damage or an
-interrupted save, the Mac waits for server time and sets the clock file
-to at least 24 hours after it. This can hide up to a day of names.
-If the Mac cannot read the file, it leaves the file untouched.
-If any clock sample fails, including a failed save, ordinary composition
-continues. Both products defer new label confirmations and mask custom
-tool names in session-day counts and uploads, including retries, for the
-rest of that pass.
-
-When the Mac first confirms the setting, it limits the saved time for
-that decision to 24 hours after the server time in the same response.
-It uses the later of that capped time and the Mac's current time.
-The saved time itself never goes backwards. On a slow Mac, lines dated
-by that same clock before confirmation still fall before the local cutoff.
-A fast clock can raise the cutoff and hide more names. After a correction,
-the 24-hour limit bounds how far the saved reading can raise the cutoff.
-
-The Mac cannot detect a backward clock change before its first sample.
-If the clock moves backward after a line is written but before the first
-or next sample, a delayed first read can still send that line's readable
-tool name from before labels were on. A crash or storage failure between
-a clock sample and its durable save, followed by a backward clock step,
-can also expose that line's tool name on a deferred first read.
-If the clock was more than a day fast, a line dated beyond the 24-hour
-limit can also become readable after correction.
-
-Future dates according to the Mac at read time, missing or invalid times
-and disabled labels also mask those names. A result can use a name only
-if the call and any inner tool that supplied it also qualify. A change to
-either time masks pending counts.
+With readable labels on, these counts can include names, also for activity
+from before you turned labels on. With readable labels off, all other tools
+that are not built in are counted as `other`. **Readable Labels** below
+explains how the setting works.
 
 For each context window, daily counts also divide its start into parts. A
 part can be the app's own instructions, a tool definition, the tools an
@@ -590,7 +481,7 @@ by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
 inside its repository. For a connector added through claude.ai, the name is
 the one the Claude app wrote beside the connector's own id in the session
-log. That id never leaves the Mac. An instruction file outside the
+log. An instruction file outside the
 repository is counted without a name. With readable labels off, parts have
 no names. The text of a part never leaves the Mac.
 
@@ -717,7 +608,7 @@ Code's default sign-in for each of up to 12 workspaces used in the last 14 days.
 `/context` is a local command that sends no prompt (Claude Code may still
 contact Anthropic while starting). Every read passes `--no-session-persistence`
 (no session is saved), settings that ask Claude Code to turn its OpenTelemetry
-exporters off, and a reserved `--session-id` (the one Verify uses) that
+exporters off, and a reserved `--session-id` that
 Ottto's local telemetry relay drops, so the read never shows up as a session in
 Ottto. An exporter your organization enforces through managed settings
 outranks those settings and stays on, so its own collector can still receive
@@ -948,15 +839,7 @@ is within five minutes of expiring or has expired, the daemon runs
 `claude -p /usage --no-session-persistence --strict-mcp-config` once for that
 login, pinned to that login's Claude configuration folder; it sends no prompt
 and saves no session, Claude Code only refreshes the sign-in and reads plan
-usage, and turning the setting off stops it. Verify (in the Ottto app, during
-setup, or `ottto verify`) runs `claude -p "Reply with exactly: ottto smoke
-test"` on Claude Code's default sign-in, with every tool disallowed and no
-session saved, never from 15 minutes before that login's access expiry until
-it is refreshed, and not at all while that sign-in needs signing in again
-(signed out, without a refresh token, or past its absolute deadline) and no
-API key, Bedrock or Vertex route is configured; while a verification stays failed, the daemon repeats it after
-2, 4, 8 and 16 minutes and then every 30 minutes, and after a sign-in failure
-it waits until the Claude sign-in changes.
+usage, and turning the setting off stops it.
 
 ## Readable Labels
 
@@ -1003,7 +886,7 @@ from the server, normally at the start of the next pass, so:
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
 
-- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks, the
+- **Refused as a whole, nothing stored:** session uploads, the
   MCP inventory and lists of MCP tool names at session start. The server also
   refuses an MCP inventory when it cannot read the setting. It checks the setting
   before it sends any tool to the token-count APIs and again before storing. If
@@ -1030,17 +913,15 @@ already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
-They are hidden on Ottto's pages while labels are off, except the names of custom
-agent types, which can still show there and in answers from the Ottto connector.
+They are hidden on Ottto's pages while labels are off.
 Names that are still stored can show again when you turn labels back on. The
 uploads differ: a later upload without names can replace the names of MCP servers,
 tools and custom agents and the paths of opening files in a session, the stored
 tool and file lists of the daily context, the memory folder inventory, the
-scheduled task lists, the title and environment name of a Codex cloud task, and the
-counts of a session day the server accepts as an update. The lists and cloud tasks
+scheduled task lists, and the
+counts of a session day the server accepts as an update. The lists
 can get names back with later uploads made with labels on.
-Session days from before you turned labels back on can stay without them. To have
-stored names deleted, delete your account in Ottto's settings, under
+To have stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
@@ -1088,17 +969,16 @@ one already on its way finishes, and the rest is not sent. After Resume
 their next pass sends what is due then, as it is then. The context upload's
 report on its own run is dropped if the app is paused before it goes.
 
-**Pausing Codex** also stops daily usage comparisons, cloud task listing and
+**Pausing Codex** also stops daily usage comparisons and
 their uploads for every Codex login on this installation. Data, permissions
 and exclusions stay in place. The comparison setting can still say enabled
 while the app shows Paused. Requests already sent and Codex commands already
 running can finish.
 
 After Resume, Ottto can fetch totals for paused days within the last 120
-complete UTC days and tasks created or changed during the pause. Codex keeps
+complete UTC days. Codex keeps
 that information. Ottto does not collect it from this Mac during the pause.
-Earlier totals and tasks may be sent again. Rolling back to a version before
-this fix lets both collectors run while Codex is paused.
+Earlier totals may be sent again.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data
@@ -1174,8 +1054,7 @@ endpoint, including older unfenced configurations. External exporters and other
 settings remain. Ambiguous markers or invalid TOML require review. The explicit
 `OTTTO_PATCH_CODEX_DISABLED` override also prevents startup cleanup.
 
-Codex verification reports local-import readiness without running a provider
-smoke or waiting for raw OTLP. It returns `verified: false` and zero observed
+Codex verification reports local-import readiness. It returns `verified: false` and zero observed
 records: readiness is not proof of an accepted usage upload. Existing Codex
 processes must be restarted after cleanup to discard cached exporter settings.
 Local session usage, quota, plan and check-in collection continue independently.

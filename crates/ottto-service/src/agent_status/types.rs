@@ -1076,6 +1076,10 @@ pub(super) struct ClaudeDesktopScan {
 pub(super) struct ClaudeDesktopPairs {
     pub(super) pairs: Vec<ClaudeDesktopPairObservation>,
     pub(super) duplicate_sessions: Vec<ClaudeDesktopPairObservation>,
+    /// Copied sessions above the limit, by account (raw id) and by pair. Only
+    /// counted, never sent.
+    pub(super) left_out_by_account: Vec<(String, String)>,
+    pub(super) left_out_by_pair: Vec<(String, ClaudeStrongBinding)>,
 }
 
 #[derive(Debug, Clone)]

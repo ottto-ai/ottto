@@ -405,7 +405,7 @@ pub(super) fn line_timestamp(timestamp: Raw, ts: Raw) -> Option<OffsetDateTime> 
     let text = timestamp.str().or_else(|| ts.str())?;
     OffsetDateTime::parse(&text, &Rfc3339)
         .ok()
-        .map(|value| value.to_offset(UtcOffset::UTC))
+        .and_then(|value| value.checked_to_offset(UtcOffset::UTC))
 }
 
 pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {

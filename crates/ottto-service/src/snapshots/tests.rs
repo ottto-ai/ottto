@@ -748,6 +748,29 @@ fn claude_skill_evidence_separates_invocations_from_references() {
         Some("agent_capability_usage:v1")
     );
 
+    // An invoked name with the shape of a key is not collected, so the session
+    // cannot prove "no skill". A reference keeps its spelling, by which the
+    // upload step knows it. Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    for (id, tool, input) in [
+        ("k1", "Skill", json!({"skill":shaped})),
+        (
+            "k2",
+            "Read",
+            json!({"file_path":format!("/u/skills/{shaped}/SKILL.md")}),
+        ),
+    ] {
+        apply_claude_code_line(&tool_use(id, tool, input), &mut accumulator);
+    }
+    assert!(accumulator.provider_skills.is_empty());
+    let summary = accumulator.activity_summary().expect("activity summary");
+    assert_eq!(summary.skills, vec![shaped]);
+    assert_eq!(
+        summary.capability_collection_version.as_deref(),
+        Some("agent_capability_usage:v1")
+    );
+
     // Bounded: one name past the wire cap is kept, so truncation shows.
     let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     for index in 0..40 {
@@ -2242,6 +2265,7 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
                 scan_identity_version: Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.to_string()),
                 codex_joined_member_set: None,
                 codex_captured_joined_member_set: None,
+                codex_sent_counts: None,
                 codex_protected_owner: None,
                 codex_applied_tier_receipt: None,
                 codex_applied_tier_receipt_required: false,
@@ -9420,6 +9444,9 @@ fn claude_subagent_first_prompt_never_becomes_title() {
 
 #[test]
 fn codex_agent_path_labels_replay_anonymous_production_subagents() {
+    // A task name is asked for the shape of a key as written, with its underscores.
+    let shaped = format!("/root/otel_{}", "a1b2".repeat(4));
+    assert_eq!(safe_codex_agent_display_label(shaped), None);
     for (agent_path, expected) in [
         ("/root/repair_baseline_test", "repair baseline test"),
         (
@@ -17430,7 +17457,9 @@ fn codex_sidecar_snapshot_fails_busy_once_the_database_moves() {
 /// homes (a copy of its id in the failing home), its spawned descendants, one
 /// with no own-home row and one inside the failing home stay held, and
 /// nothing is scoped until discovery has walked the failing home's roots
-/// without loss.
+/// without loss. This check compares the row with the opened path as it is: a
+/// compressed rollout can pass it under its `.zst` name, not under its plain
+/// one. Every other ownership check still applies.
 #[test]
 fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
     let base = temp_dir("codex-created-thread-scoped-failure");
@@ -17494,6 +17523,23 @@ fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
             )
             .expect("insert healthy state row");
     }
+    let [named_archive, plain_named_archive] = [
+        ("01a03e99-49cf-7460-9fd7-f7dbfd2f0a08", true),
+        ("01a03e99-49cf-7460-9fd7-f7dbfd2f0a09", false),
+    ]
+    .map(|(id, names_archive)| {
+        let plain = rollout(&healthy, id);
+        let archive = plain.with_extension("jsonl.zst");
+        fs::rename(&plain, &archive).expect("compress scoped fixture rollout");
+        let named = if names_archive { &archive } else { &plain };
+        state
+            .execute(
+                "INSERT INTO threads VALUES (?1, NULL, 5, 'user', NULL, ?2)",
+                rusqlite::params![id, named.to_string_lossy()],
+            )
+            .expect("insert archived state row");
+        archive
+    });
     drop(state);
     let roots = [failing.join("sessions"), healthy.join("sessions")];
     let walked = json!({
@@ -17559,7 +17605,12 @@ fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
         ambiguous(&metadata, &inside_path),
         "inside the failing home"
     );
-    assert_eq!(metadata.local_diagnostics.created_thread_scoped_rollouts, 2);
+    assert!(!ambiguous(&metadata, &named_archive), "named by its `.zst`");
+    assert!(
+        ambiguous(&metadata, &plain_named_archive),
+        "named by its plain file"
+    );
+    assert_eq!(metadata.local_diagnostics.created_thread_scoped_rollouts, 4);
 
     // Until discovery has fully walked the failing home, nothing is scoped.
     let mut pending = walked.clone();
@@ -19561,7 +19612,7 @@ fn v6_snapshot_preflight_rejects_invalid_compaction() {
                 request.snapshots[0].compaction_timestamps =
                     vec!["2026-07-20T12:00:00Z".to_string(); MAX_COMPACTION_TIMESTAMPS + 1];
             },
-            "more than 64 compaction_timestamps",
+            "more than 256 compaction_timestamps",
         ),
         (
             |request: &mut SnapshotBatchRequest| {
@@ -19576,7 +19627,7 @@ fn v6_snapshot_preflight_rejects_invalid_compaction() {
                     MAX_COMPACTION_TIMESTAMPS + 1
                 ];
             },
-            "more than 64 compaction_events",
+            "more than 256 compaction_events",
         ),
     ];
     for (mutate, expected) in cases {
@@ -19719,6 +19770,7 @@ fn session_owner_binding_survives_login_switch_and_missing_evidence() {
             scan_identity_version: None,
             codex_joined_member_set: None,
             codex_captured_joined_member_set: None,
+            codex_sent_counts: None,
             codex_protected_owner: None,
             codex_applied_tier_receipt: None,
             codex_applied_tier_receipt_required: false,
@@ -21657,6 +21709,7 @@ pub(super) fn manifest_index_entry(fingerprint: Option<&str>) -> ScanIndexEntry 
         scan_identity_version: Some("semantic_sync:v1".to_string()),
         codex_joined_member_set: None,
         codex_captured_joined_member_set: None,
+        codex_sent_counts: None,
         codex_protected_owner: None,
         codex_applied_tier_receipt: None,
         codex_applied_tier_receipt_required: false,
@@ -22535,6 +22588,7 @@ fn snapshot_manifest_v2_uses_semantic_half_open_window_not_file_mtime() {
             scan_identity_version: Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.to_string()),
             codex_joined_member_set: None,
             codex_captured_joined_member_set: None,
+            codex_sent_counts: None,
             codex_protected_owner: None,
             codex_applied_tier_receipt: None,
             codex_applied_tier_receipt_required: false,

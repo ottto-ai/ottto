@@ -14,16 +14,20 @@ pub const PENDING_DEVICE_CREDENTIAL_FILE_NAME: &str = "pending-device-credential
 pub const MACHINE_FILE_NAME: &str = "machine.json";
 pub const DEFAULT_API_BASE_URL: &str = "https://api.ottto.net";
 
+/// Where the local platform keeps its state for the user with this home.
+pub fn support_dir_in_home(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("Ottto")
+}
+
 pub fn default_support_dir() -> PathBuf {
     if let Ok(path) = std::env::var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR") {
         return PathBuf::from(path);
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Ottto");
+        return support_dir_in_home(Path::new(&home));
     }
 
     std::env::temp_dir().join("Ottto")

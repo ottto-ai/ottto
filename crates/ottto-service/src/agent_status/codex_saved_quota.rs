@@ -856,35 +856,6 @@ pub(crate) fn with_codex_home_read_lock<T>(home: &Path, f: impl FnOnce() -> T) -
     f()
 }
 
-/// [`with_codex_home_read_lock`], waiting for the lock only until `deadline`:
-/// a free lock is taken at once; one that had to be waited for, only before
-/// `deadline`. `None`, with nothing run, otherwise.
-pub(crate) fn with_codex_home_read_lock_until<T>(
-    home: &Path,
-    deadline: Instant,
-    f: impl FnOnce() -> T,
-) -> Option<T> {
-    let lock_for_home = home_lock(home);
-    let mut waited = false;
-    let _guard = loop {
-        let guard = match lock_for_home.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        };
-        let now = Instant::now();
-        match guard {
-            Some(guard) if !waited || now < deadline => break guard,
-            None if now < deadline => {
-                thread::sleep(crate::codex_sign_in::POLL_INTERVAL.min(deadline - now))
-            }
-            _ => return None,
-        }
-        waited = true;
-    };
-    Some(f())
-}
-
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

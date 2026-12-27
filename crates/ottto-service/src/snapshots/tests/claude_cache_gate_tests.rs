@@ -262,12 +262,11 @@ fn copy_family_emits_each_request_once() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// [money] Subagent B copies subagent A's turns. B's content birth is its
-/// first response A does not hold, so A's turns stay with A; a copied turn
-/// within the 60 s slack before B's first own one ships in both (the
-/// disclosed residual, pinned here). A file A holds entirely ships nothing.
+/// [money] The rows of a subagent file do not depend on the files read with it:
+/// which file of a family a shared request belongs to is the money fold's
+/// decision, which is not part of this fold.
 #[test]
-fn subagent_copy_emits_each_request_once_outside_the_slack() {
+fn subagent_rows_do_not_depend_on_the_files_read_with_it() {
     let dir = temp_dir("claude-cache-gate-subagent-copy");
     let now = OffsetDateTime::now_utc();
     let agents = [
@@ -284,7 +283,6 @@ fn subagent_copy_emits_each_request_once_outside_the_slack() {
         ("req_a1", -600, 90_000),
         ("req_a2", -599, 0),
         ("req_a3", -598, 90_000),
-        // Within 60 s of B's first own turn.
         ("req_a4", -50, 0),
     ];
     let own = [
@@ -319,9 +317,13 @@ fn subagent_copy_emits_each_request_once_outside_the_slack() {
         );
     }
     assert_eq!(affected(&items[0]), ["req_a2", "req_a4"]);
-    assert_eq!(affected(&items[1]), ["req_a4", "req_b2"]);
-    assert!(!named(&items[1]).contains("req_a2"));
-    assert!(items[2].cache_observations.is_none());
+    assert_eq!(affected(&items[1]), ["req_a2", "req_a4", "req_b2"]);
+    assert_eq!(affected(&items[2]), ["req_a2"]);
+    for (at, together) in items.iter().enumerate() {
+        let mut alone = vec![parse(&paths[at], now)];
+        fold(&mut alone, &no_reports(), &mut index);
+        assert_eq!(alone[0].cache_observations, together.cache_observations);
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

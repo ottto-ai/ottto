@@ -280,9 +280,9 @@ fn a_day_with_replies_and_sized_marks_reports_the_replies() {
 /// the module itself: imports, re-exports and fully written paths. `order`
 /// is the module's own file.
 fn outside_paths(source: &str) -> Vec<String> {
-    const ROOTS: [&str; 13] = [
+    const ROOTS: [&str; 14] = [
         "std", "serde", "u8", "u16", "u32", "u64", "u128", "usize", "i32", "i64", "str", "bool",
-        "order",
+        "order", "files",
     ];
     let mut found = Vec::new();
     for line in source.lines().map(str::trim_start) {
@@ -293,7 +293,7 @@ fn outside_paths(source: &str) -> Vec<String> {
             .trim_start_matches("pub(crate) ")
             .trim_start_matches("pub ");
         if let Some(path) = words.strip_prefix("use ") {
-            let own = path.starts_with("order::");
+            let own = path.starts_with("order::") || path.starts_with("files::");
             if !path.starts_with("std::") && !path.starts_with("serde::") && !own {
                 found.push(line.to_string());
             }
@@ -327,6 +327,13 @@ fn only_std_and_serde() {
         .next()
         .unwrap();
     assert_eq!(outside_paths(order), Vec::<String>::new());
+    let files = include_str!("files.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    let paths = outside_paths(files);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|line| line.starts_with("use super::{")));
     for outside in [
         "use crate::upload_policy;",
         "pub(crate) use serde_json::Value;",
@@ -723,7 +730,7 @@ fn zero_weights_keep_presence_and_zero_length_can_have_weight() {
 
     w.tool_result_weighted(
         None,
-        [(a.clone(), 0, 3), (b.clone(), 4, 1)],
+        [(a.clone(), 0, 3, 3, None), (b.clone(), 4, 1, 1, None)],
         CallStatus::Ok,
         None,
         true,
@@ -1198,7 +1205,7 @@ fn each_request_says_where_its_types_cut_the_start() {
         w.reply_starts(Some(at), None);
         charged(&mut w, [100, 0, 50, 0], None);
     }
-    // The prompt shrinks; the cache read proves 40 tokens of the start.
+    // The prompt shrinks below the start: only what it holds is counted.
     w.reply_starts(Some(4), None);
     charged(&mut w, [40, 0, 0, 20], None);
     w.close();
@@ -1208,11 +1215,75 @@ fn each_request_says_where_its_types_cut_the_start() {
     assert_eq!(
         starts,
         [
-            cut([40, 40, 40, 40], 1),
+            cut([60, 40, 40, 40], 1),
             cut([100, 0, 0, 100], 1),
             cut([100, 100, 100, 100], 2),
         ]
     );
+}
+
+/// A window that holds a start of 100 tokens and an item of 50.
+fn start_and_item() -> Window {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], None);
+    w.entered(Key::part("a"), 50);
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 50, 0], None);
+    w
+}
+
+#[test]
+fn a_smaller_request_keeps_the_start_and_what_it_read_from_the_cache() {
+    // The third request's types, then what it adds to the start, the item
+    // and the tokens no item explains.
+    for (types, start, item, rest) in [
+        // Nothing cached, as after a change of model.
+        ([0, 0, 120, 0], [0, 0, 100, 0], [0; 4], [0, 0, 20, 0]),
+        // The cache ends inside the start, then behind it.
+        ([30, 0, 90, 0], [30, 0, 70, 0], [0; 4], [0, 0, 20, 0]),
+        (
+            [110, 0, 0, 10],
+            [100, 0, 0, 0],
+            [10, 0, 0, 0],
+            [0, 0, 0, 10],
+        ),
+        // Smaller than the start: never more than the request holds.
+        ([0, 0, 60, 0], [0, 0, 60, 0], [0; 4], [0; 4]),
+    ] {
+        let mut w = start_and_item();
+        w.reply_starts(Some(3), None);
+        charged(&mut w, types, None);
+        w.close();
+        let mut day = w.drain().remove(0);
+        let mut added = |part, before: InputTypes| {
+            let after = typed(&mut day, part);
+            std::array::from_fn(|kind| after[kind] - before[kind])
+        };
+        let got: [InputTypes; 3] = [
+            added("opening", [100, 0, 100, 0]),
+            added("a", [0, 0, 50, 0]),
+            added("not_placed", [0; 4]),
+        ];
+        assert_eq!(got, [start, item, rest], "{types:?}");
+    }
+}
+
+#[test]
+fn a_smaller_request_keeps_only_a_start_at_the_front() {
+    // The first request held nothing, so an item is in front.
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0; 4], None);
+    w.entered(Key::part("a"), 50);
+    for (at, tokens) in [(2, 50), (3, 30)] {
+        w.reply_starts(Some(at), None);
+        charged(&mut w, [0, 0, tokens, 0], None);
+    }
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "a"), [0, 0, 50, 0, 0]);
+    assert_eq!(typed(&mut day, "not_placed"), [0, 0, 30, 0, 0]);
 }
 
 #[test]
@@ -1222,14 +1293,15 @@ fn a_compaction_starts_the_order_again() {
     charged(&mut w, [0, 0, 500, 0], None);
     w.compacted(None, Some(2));
     assert!(json!(w).get("order").is_none());
+    // Larger than the old start, which would show if it were carried over.
     w.reply_starts(Some(3), None);
-    charged(&mut w, [0, 0, 80, 0], None);
+    charged(&mut w, [0, 0, 600, 0], None);
     w.close();
     let mut day = w.drain().remove(0);
     assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
     assert_eq!(
         *day.type_cells(3, &Key::part("opening"), &None),
-        [0, 0, 80, 0, 0]
+        [0, 0, 600, 0, 0]
     );
     assert_eq!(
         day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),

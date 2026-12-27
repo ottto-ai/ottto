@@ -16,9 +16,11 @@
 //! and sessions (`context_composition/v2`), footprint workspace labels and
 //! instruction inventory, MCP inventory, and `session_start` opening files.
 
+use crate::composition_kinds::names::without_ids;
 use crate::context_footprint::{
     sha256_hex, ContextFootprintIngestRequest, ContextFootprintItemInput,
 };
+use crate::key_shapes::holds_key;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshots::{
@@ -33,6 +35,10 @@ use std::path::{Path, PathBuf};
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
 /// stay non-empty for the server's `mcp__<server>__<tool>` split.
 pub(crate) const HIDDEN_MCP_NAME: &str = "mcp__names-hidden__names-hidden";
+
+/// The server name a session sends for a connector logged by id. An id is
+/// never shorter, so a name does not outgrow its limit.
+const OTHER_CONNECTORS: &str = "other-connectors";
 /// Every other tool that is not on the list below, here and in session days.
 const OTHER_TOOL: &str = "other";
 /// What an opening file names instead of a tool: the collector's own words.
@@ -365,6 +371,8 @@ pub(crate) fn apply_upload_policy_with_capabilities(
             host_dispatch_supported,
             entrypoint_inherited_supported,
         );
+        fingerprint_needs_refresh |= leave_out_key_shapes(item);
+        fingerprint_needs_refresh |= hide_shared(item, |name| !policy.names() || holds_key(name));
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -375,8 +383,9 @@ pub(crate) fn apply_upload_policy_with_capabilities(
         // A saved Tail can carry a link an older scraper kept; the receiver
         // refuses the whole item for one that fails its URL or SHA checks.
         let links = item.session_artifacts.len();
-        item.session_artifacts
-            .retain(crate::snapshots::session_artifact_accepted);
+        item.session_artifacts.retain(|link| {
+            crate::snapshots::session_artifact_accepted(link) && !holds_key(&link.value)
+        });
         fingerprint_needs_refresh |= item.session_artifacts.len() != links;
         if item
             .session_start
@@ -496,23 +505,74 @@ fn apply_released_rules(
     changed
 }
 
-fn hide_names(item: &mut SnapshotItem) -> bool {
+/// Leaves out a title, a label or a skill that holds the shape of a key. The
+/// fact and its id stay, so the session keeps its group.
+fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
+    let holds = |text: &Option<String>| text.as_deref().is_some_and(holds_key);
+    let mut changed = false;
+    for (label, source) in [
+        (
+            &mut item.session_display_name,
+            &mut item.session_display_name_source,
+        ),
+        (
+            &mut item.workspace_display_label,
+            &mut item.workspace_label_source,
+        ),
+        (
+            &mut item.repository_label,
+            &mut item.repository_label_source,
+        ),
+    ] {
+        if holds(label) {
+            (*label, *source) = (None, None);
+            changed = true;
+        }
+    }
+    for fact in &mut item.attribution_facts {
+        if holds(&fact.display_label) {
+            fact.display_label = None;
+            fact.display_label_source = None;
+            changed = true;
+        }
+    }
+    if let Some(summary) = item.activity_summary.as_mut() {
+        let listed = summary.skills.len();
+        summary.skills.retain(|name| !holds_key(name));
+        if summary.skills.len() != listed {
+            // Only v2 says that the list names every skill.
+            if let Some(version) = summary.capability_collection_version.as_mut() {
+                *version = "agent_capability_usage:v1".to_string();
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Gives each tool, agent kind and role that `hides` picks the shared name of
+/// a hidden one and adds up the calls. The others keep their names.
+fn hide_shared(item: &mut SnapshotItem, hides: impl Fn(&str) -> bool) -> bool {
+    let hide = |rows: &mut Vec<SnapshotActivityCount>, shared: fn(&str) -> &'static str| {
+        rows.iter().any(|row| hides(&row.name))
+            && merge_tool_rows(rows, |name| {
+                let name = if hides(name) { shared(name) } else { name };
+                name.to_string()
+            })
+    };
     let mut changed = false;
     if let Some(summary) = item.activity_summary.as_mut() {
-        changed |= merge_tool_rows(&mut summary.mcp_tool_counts, |_| HIDDEN_MCP_NAME);
-        changed |= merge_tool_rows(&mut summary.tool_counts, withheld_tool);
+        changed |= hide(&mut summary.mcp_tool_counts, |_| HIDDEN_MCP_NAME);
+        changed |= hide(&mut summary.tool_counts, withheld_tool);
     }
     if let Some(rows) = item.tool_usage.as_mut() {
-        changed |= merge_tool_rows(rows, withheld_tool);
+        changed |= hide(rows, withheld_tool);
     }
-    // One opaque id per skill. Prompt and template group ids are a grouping class,
-    // not a name list, so they stay.
-    let facts = item.attribution_facts.len();
-    item.attribution_facts
-        .retain(|fact| fact.field != "skill_id");
-    changed |= item.attribution_facts.len() != facts;
     for fact in &mut item.attribution_facts {
-        if fact.field == "agent_kind" && !PROVIDER_AGENT_KINDS.contains(&fact.value.as_str()) {
+        if fact.field == "agent_kind"
+            && !PROVIDER_AGENT_KINDS.contains(&fact.value.as_str())
+            && hides(&fact.value)
+        {
             changed |= fact.value != CUSTOM;
             fact.value = CUSTOM.to_string();
         }
@@ -522,22 +582,53 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
         .as_mut()
         .and_then(|origin| origin.agent_role.as_mut())
     {
-        if !PROVIDER_AGENT_ROLES.contains(&role.as_str()) {
+        if !PROVIDER_AGENT_ROLES.contains(&role.as_str()) && hides(role) {
             changed |= role.as_str() != CUSTOM;
             *role = CUSTOM.to_string();
         }
     }
     if let Some(start) = item.session_start.as_mut() {
-        // Both outside the fingerprint. The first is a digest of the raw skill
-        // and MCP configuration.
-        start.start_config_fingerprint = None;
+        // Outside the fingerprint.
         for file in &mut start.opening_files {
-            if !OPENING_FILE_SOURCES.contains(&file.tool.as_str()) {
-                file.tool = withheld_tool(&file.tool).to_string();
+            if !OPENING_FILE_SOURCES.contains(&file.tool.as_str()) && hides(&file.tool) {
+                // The receiver takes no full connector tool name here.
+                file.tool = match withheld_tool(&file.tool) {
+                    HIDDEN_MCP_NAME => "mcp",
+                    name => name,
+                }
+                .to_string();
             }
         }
     }
     changed
+}
+
+fn hide_names(item: &mut SnapshotItem) -> bool {
+    // One opaque id per skill. Prompt and template group ids are a grouping class,
+    // not a name list, so they stay.
+    let facts = item.attribution_facts.len();
+    item.attribution_facts
+        .retain(|fact| fact.field != "skill_id");
+    if let Some(start) = item.session_start.as_mut() {
+        // Outside the fingerprint: a digest of the raw skill and MCP
+        // configuration.
+        start.start_config_fingerprint = None;
+    }
+    item.attribution_facts.len() != facts
+}
+
+/// `item` with one shared server name for the connectors that its tool list
+/// knows only by an id, and their calls of one tool added up. `None` when it
+/// names no such connector.
+pub(crate) fn name_connectors(item: &SnapshotItem) -> Option<SnapshotItem> {
+    let shared = |name: &str| without_ids(name, OTHER_CONNECTORS);
+    let rows = item.tool_usage.as_ref()?;
+    rows.iter().find_map(|row| shared(&row.name))?;
+    let mut item = item.clone();
+    merge_tool_rows(item.tool_usage.as_mut()?, |name| {
+        shared(name).unwrap_or_else(|| name.to_string())
+    });
+    Some(item)
 }
 
 /// The name a session upload may give a tool while names are off: a name on the
@@ -555,16 +646,18 @@ fn withheld_tool(name: &str) -> &'static str {
 
 /// Sums the rows that `label` gives one name, in the collector's order (highest
 /// count first, then name). False when no name changes.
-fn merge_tool_rows(
+fn merge_tool_rows<S: AsRef<str>>(
     rows: &mut Vec<SnapshotActivityCount>,
-    label: impl Fn(&str) -> &'static str,
+    label: impl Fn(&str) -> S,
 ) -> bool {
-    if rows.iter().all(|row| label(&row.name) == row.name) {
+    if rows.iter().all(|row| label(&row.name).as_ref() == row.name) {
         return false;
     }
     let mut merged = BTreeMap::<String, u64>::new();
     for row in rows.drain(..) {
-        let total = merged.entry(label(&row.name).to_string()).or_default();
+        let total = merged
+            .entry(label(&row.name).as_ref().to_string())
+            .or_default();
         *total = total.saturating_add(row.count);
     }
     rows.extend(
@@ -575,6 +668,29 @@ fn merge_tool_rows(
     // Stable, so equal counts keep the map's name order.
     rows.sort_by_key(|row| std::cmp::Reverse(row.count));
     true
+}
+
+/// Leaves out each skill and agent whose name holds an id, and a source that
+/// holds one; returns the number of rows left out. Only where names are sent:
+/// the counts sent without names are of the lists as read.
+pub(crate) fn leave_out_ids(
+    request: &mut ContextFootprintIngestRequest,
+    policy: SnapshotUploadPolicy,
+) -> usize {
+    use crate::composition_kinds::names::named_by_id;
+    if !policy.names() {
+        return 0;
+    }
+    let mut left_out = 0;
+    for rows in [&mut request.skills, &mut request.custom_agents] {
+        let read = rows.len();
+        rows.retain_mut(|row| {
+            row.source.take_if(|source| named_by_id(source));
+            !named_by_id(&row.name)
+        });
+        left_out += read - rows.len();
+    }
+    left_out
 }
 
 /// Filters a Claude or Codex footprint for upload. Category totals stay, so "MCP

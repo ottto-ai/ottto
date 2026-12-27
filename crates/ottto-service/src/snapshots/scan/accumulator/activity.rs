@@ -2,6 +2,7 @@
 //! and the activity summary.
 
 use super::{ActivityCallTool, SnapshotAccumulator};
+use crate::composition_kinds::names::named_by_id;
 use crate::snapshots::{
     activity_bucket_from_timestamp, bounded_activity_counts, bounded_activity_label,
     bounded_tool_usage_name, codex_dictionary_slots, for_each_skill_md_reference,
@@ -198,9 +199,12 @@ impl SnapshotAccumulator {
         };
         // v2: v1's capability counts plus a skill detector that named every
         // SKILL.md reference it saw. Only v2 may later back "no skill used".
+        // A folder named like an id is not in the list, so it is not named.
         let capability_collection_version =
             self.source.emits_capability_collection_version().then(|| {
-                if self.skill_detector_incomplete {
+                if self.skill_detector_incomplete
+                    || self.activity_skills.iter().any(|name| named_by_id(name))
+                {
                     "agent_capability_usage:v1"
                 } else {
                     "agent_capability_usage:v2"
@@ -238,6 +242,7 @@ impl SnapshotAccumulator {
             skills: self
                 .activity_skills
                 .iter()
+                .filter(|name| !named_by_id(name))
                 .take(MAX_ACTIVITY_SKILLS)
                 .map(|skill| {
                     self.provider_skills

@@ -46,7 +46,7 @@ pub(super) fn table<R: Serialize>(rows: &[R]) -> Result<Value> {
 // A short quoted name can grow when replaced by a position. Even a
 // single large piece has fewer distinct names than bytes in its batch.
 // Reserve that many digits without depending on the other pieces.
-fn position_growth(value: &Value) -> usize {
+pub(super) fn position_growth(value: &Value) -> usize {
     match value {
         Value::Array(cells) => cells.iter().map(position_growth).sum(),
         Value::String(text) => {
@@ -55,6 +55,21 @@ fn position_growth(value: &Value) -> usize {
         }
         _ => 0,
     }
+}
+
+/// Upper bound after expanding constant columns into rows with text inline.
+pub(super) fn expanded(table: &Value) -> usize {
+    let n = table[0].as_u64().unwrap_or(0) as usize;
+    let mut bytes = 2 + 2 * n;
+    for column in table.as_array().into_iter().flatten().skip(1) {
+        let size = column.to_string().len();
+        bytes += if column.is_array() {
+            size
+        } else {
+            n * (1 + size)
+        };
+    }
+    bytes
 }
 
 /// Choose boundaries on the independent text form. Even an empty first
@@ -73,6 +88,8 @@ pub(super) fn split<R: Serialize>(first: Value, base: Value, mut rows: &[R]) -> 
         let mut piece = Piece {
             envelope,
             rows: Vec::new(),
+            growth: 0,
+            expanded: 0,
         };
         loop {
             let table = table(&rows[..count])?;
@@ -82,7 +99,15 @@ pub(super) fn split<R: Serialize>(first: Value, base: Value, mut rows: &[R]) -> 
                 .iter()
                 .map(to_raw_value)
                 .collect::<serde_json::Result<_>>()?;
-            if piece.bytes() + extra + position_growth(&table) <= PIECE_BYTES {
+            piece.growth = extra + position_growth(&table);
+            if piece.bytes() + piece.growth <= PIECE_BYTES {
+                piece.expanded = piece.envelope.to_string().len()
+                    + expanded(&table)
+                    + TABLES
+                        .iter()
+                        .filter_map(|key| piece.envelope.get(*key))
+                        .map(expanded)
+                        .sum::<usize>();
                 break;
             }
             // A list of start parts is taken only beside rows of its own piece.
@@ -111,15 +136,21 @@ pub(super) fn name_positions(units: &mut [Value]) -> Vec<String> {
             *cell = Value::from(*position);
         }
     };
-    for unit in units {
-        for key in TABLES {
-            let Some(Value::Array(table)) = unit.get_mut(key) else {
-                continue;
-            };
-            for column in &mut table[1..] {
-                match column {
-                    Value::Array(cells) => cells.iter_mut().for_each(&mut index),
-                    cell => index(cell),
+    // Reserve all existing item positions before indexing the wider file tables.
+    for detail in [false, true] {
+        for unit in units.iter_mut() {
+            for key in TABLES {
+                let Some(Value::Array(table)) = unit.get_mut(key) else {
+                    continue;
+                };
+                if detail != (key == "file_reads" && table.len() == 17) {
+                    continue;
+                }
+                for column in &mut table[1..] {
+                    match column {
+                        Value::Array(cells) => cells.iter_mut().for_each(&mut index),
+                        cell => index(cell),
+                    }
                 }
             }
         }

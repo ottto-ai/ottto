@@ -624,7 +624,7 @@ pub(in crate::agent_status) fn run_codex_app_server_rate_limits_for_home(
     if !may_start() {
         return Err(CODEX_READ_HELD.to_string());
     }
-    let mut child = crate::cloud_sessions::CodexChild::new(
+    let mut child = super::child::CodexChild::new(
         crate::local_resource_diagnostics::cli_children::spawn(&mut command)
             .map_err(|_| "Codex app-server could not be started.".to_string())?,
     );

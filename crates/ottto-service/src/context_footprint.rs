@@ -47,7 +47,9 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
-use crate::upload_policy::{filter_footprint, harvest_allowed, FootprintRules, NamesWithheld};
+use crate::upload_policy::{
+    filter_footprint, harvest_allowed, leave_out_ids, FootprintRules, NamesWithheld,
+};
 use anyhow::{anyhow, Result};
 use ottto_core::{compiled_release_version, default_support_dir, LocalDeviceBinding};
 use serde::{Deserialize, Serialize};
@@ -606,7 +608,7 @@ fn harvest_recent_workspaces(
         pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
     if workspaces.is_empty() {
         eprintln!(
-            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {} {}",
+            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 rows_left_out=0 discovery_path_scopes={path_scopes} {} {}",
             account.log_fields("footprint", 0, left),
             projection.metrics()
         );
@@ -640,6 +642,7 @@ fn harvest_recent_workspaces(
     let mut failed = 0usize;
     let mut refused = 0usize;
     let mut managed_mcp_blocked = 0usize;
+    let mut rows_left_out = 0usize;
     // Why the fixed working folder stopped this cycle, if it did.
     let mut probe_folder = "ok";
     // Whether this cycle's one run with MCP servers was already given out.
@@ -682,6 +685,7 @@ fn harvest_recent_workspaces(
             salt.as_ref(),
         ) {
             Ok(mut request) => {
+                rows_left_out += leave_out_ids(&mut request, rules.policy);
                 match upload_if_changed(
                     client,
                     mint_relay_token,
@@ -737,7 +741,7 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} rows_left_out={} {} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
@@ -750,6 +754,7 @@ fn harvest_recent_workspaces(
         trust.files_skipped,
         trusted_workspaces,
         empty_folder_workspaces,
+        rows_left_out,
         account.log_fields("footprint", uploaded, left),
         projection.metrics()
     );
@@ -1561,7 +1566,7 @@ fn parse_context_markdown(markdown: &str) -> Result<ParsedContextFootprint> {
     for line in markdown.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("**Model:**") {
-            model = clean_inline_markup(rest).unwrap_or_default();
+            model = saved_text(&rest.replace("**", ""), 256).unwrap_or_default();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("**Tokens:**") {
@@ -1777,9 +1782,14 @@ fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> 
     if cells.len() < 3 {
         return None;
     }
+    let (name, server) = (safe_mcp_identity(&cells[0])?, safe_mcp_identity(&cells[1])?);
+    // A key can start in the server's name and end in the tool's.
+    if crate::key_shapes::holds_key(&format!("mcp__{server}__{name}")) {
+        return None;
+    }
     Some(ContextFootprintMcpToolInput {
-        name: safe_mcp_identity(&cells[0])?,
-        server: safe_mcp_identity(&cells[1])?,
+        name,
+        server,
         tokens: parse_token_count(&cells[2])?,
     })
 }
@@ -1907,12 +1917,25 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     safe_text(&candidate, 512)
 }
 
+/// A name, label or path as it may be sent, whitespace normalized and cut to
+/// `max_len` characters. The whole text is checked, and again what the cut
+/// leaves: its new end can read like a key.
 pub(crate) fn safe_text(raw: &str, max_len: usize) -> Option<String> {
+    let whole = saved_text(raw, usize::MAX)?;
+    let sent: String = whole.chars().take(max_len).collect();
+    let refused =
+        |text: &str| crate::key_shapes::holds_key(text) || saved_text(text, usize::MAX).is_none();
+    (!refused(&whole) && (sent.len() == whole.len() || !refused(&sent))).then_some(sent)
+}
+
+/// `safe_text` for a name that is only counted and saved here, and checked for
+/// the shape of a key when it is sent.
+pub(crate) fn saved_text(raw: &str, max_len: usize) -> Option<String> {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return None;
     }
-    let lowered = normalized.to_ascii_lowercase();
+    let lowered = normalized.to_lowercase();
     if ottto_protocol::path_roots::contains_home_root(&lowered)
         || lowered.contains("\\users\\")
         || lowered.contains("\\home\\")
@@ -1924,7 +1947,7 @@ pub(crate) fn safe_text(raw: &str, max_len: usize) -> Option<String> {
         || lowered.contains("otdev_")
         || lowered.contains("otsi_")
         || lowered.contains("otsr_")
-        || lowered.contains("otel_")
+        || crate::key_shapes::holds_ingest_key_start(&lowered)
         || lowered.contains("otrelay_")
     {
         return None;

@@ -1,8 +1,10 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
 mod columns;
+mod file_costs;
 mod skills_cache;
 use skills_cache::{project_key, projected_sums};
 
+use super::aggregate::{day_of, Day};
 use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
 };
@@ -36,6 +38,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 pub(super) struct Hint {
     destination: String,
     labels_on_since: Option<i128>,
+    // Saved for a pass without an answer. `ALL_DAYS`: every day. `None`: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    names_first_day: Option<Day>,
     at: i64,
     folders: bool,
     // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
@@ -50,6 +55,11 @@ pub(super) struct Hint {
     // Only a live response can let the files read go out.
     #[serde(skip)]
     file_reads: bool,
+    #[serde(skip)]
+    file_costs: bool,
+    // Only a live response can let the large results go out.
+    #[serde(skip)]
+    large_outputs: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -115,6 +125,7 @@ impl FetchedHint {
                 .filter(|_| crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names())
                 .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
                 .map(OffsetDateTime::unix_timestamp_nanos),
+            names_first_day: h.names_first_day,
             at,
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
@@ -123,6 +134,8 @@ impl FetchedHint {
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             instruction_paths: h.workspace_labels_explicit == Some(true),
             file_reads: h.session_days_file_reads_ok,
+            file_costs: h.session_days_file_costs_ok,
+            large_outputs: h.session_days_large_outputs_ok,
         });
         Ok(fetched)
     }
@@ -360,29 +373,21 @@ fn credential_failure() {
 
 const MAX_HINT_AGE_SECS: i64 = 6 * 60 * 60;
 
-pub(crate) fn window_credential_change(erase: bool) -> Option<File> {
+pub(crate) fn window_credential_change() -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, erase, false, destination, ADMISSION_LIMIT)
+    credential_change(&dir, false, ADMISSION_LIMIT)
 }
 
 pub(crate) fn finish_window_switch() -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, false, true, destination, ADMISSION_LIMIT)
+    credential_change(&dir, true, ADMISSION_LIMIT)
 }
 
-// Keep the guard through the local binding replacement. A missing destination on
-// logout is ambiguous, so cover all accounts in that case. If both writes
-// fail, logout still proceeds without a durable erase boundary. Signing back
-// into the same account can then send its pending units. If the admission
-// lock fails or exceeds ADMISSION_LIMIT, logout or switch proceeds and an
-// already admitted upload can still send afterwards.
-fn credential_change(
-    dir: &Path,
-    erase: bool,
-    resumed_only: bool,
-    destination: impl FnOnce() -> Result<Option<String>>,
-    limit: Duration,
-) -> Option<File> {
+// Keep the guard through the local binding replacement. Pending units stay on
+// the Mac and go only to their own destination. If the admission lock fails or
+// exceeds ADMISSION_LIMIT, logout or switch proceeds and an already admitted
+// upload can still send afterwards.
+fn credential_change(dir: &Path, resumed_only: bool, limit: Duration) -> Option<File> {
     let Ok(guard) = super::checkpoint::create_dir_durable(dir)
         .map_err(anyhow::Error::from)
         .and_then(|()| lock(dir))
@@ -393,14 +398,9 @@ fn credential_change(
         }
         return None;
     };
-    let dest = if erase {
-        destination().ok().flatten()
-    } else {
-        None
-    };
     for source in [Source::Claude, Source::Codex] {
         let path = install_path(dir, source.label());
-        update_install(&path, erase, resumed_only, dest.as_deref(), write_json);
+        update_install(&path, resumed_only, write_json);
     }
     // No new fence can pass while the local credentials are being replaced.
     // An already admitted sender needs no directory lock to finish its POST.
@@ -412,9 +412,7 @@ fn credential_change(
 
 fn update_install(
     path: &Path,
-    erase: bool,
     resumed_only: bool,
-    destination: Option<&str>,
     mut save: impl FnMut(&Path, &InstallRecord) -> std::io::Result<u64>,
 ) {
     match read_json::<InstallRecord>(path) {
@@ -423,13 +421,6 @@ fn update_install(
             let gate = &mut saved.gate;
             if resumed_only && !gate.counting() {
                 return;
-            }
-            if erase {
-                if let Some(id) = destination {
-                    gate.erased_through.insert(id.to_owned(), gate.epoch);
-                } else {
-                    gate.erased_all_through = gate.epoch;
-                }
             }
             gate.credential_change();
             if gate.ensure_era().is_ok() && save(path, &saved).is_ok() {
@@ -451,6 +442,8 @@ fn new_install() -> std::io::Result<InstallRecord> {
         ..Default::default()
     };
     saved.gate.ensure_era()?;
+    // Only a first epoch may import history, so a new record is past it.
+    saved.gate.epoch = 1;
     Ok(saved)
 }
 
@@ -789,7 +782,7 @@ impl Gate {
         self.labels_confirmed_at = None;
     }
 
-    fn observe_at(&mut self, h: Hint, now: i64) {
+    fn observe_at(&mut self, h: Hint, now: i64, bound: i64) {
         if h.destination != self.current.destination
             || h.labels_on_since != self.current.labels_on_since
         {
@@ -798,7 +791,7 @@ impl Gate {
         }
         if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
-            self.since_nanos = now;
+            self.since_nanos = bound;
         }
         if !h.destination.is_empty() {
             let latest = self.latest.entry(h.destination.clone()).or_default();
@@ -900,18 +893,29 @@ impl Gate {
         (dir, samples): (&Path, &PassClock),
         clock: impl FnOnce() -> OffsetDateTime,
         source: Source,
-        hint: FetchedHint,
+        mut hint: FetchedHint,
         target: Option<&UploadTarget>,
         pass: Option<&Self>,
         stats: &mut SourceStats,
     ) -> Option<Self> {
         let _guard = lock(dir).ok()?;
         let path = install_path(dir, source.label());
-        let Some(mut saved) = read_json::<InstallRecord>(&path).ok()? else {
-            return pass.is_none().then(Self::default);
+        let counting = matches!(&hint.settings, Some(h) if !h.destination.is_empty());
+        let found = read_json::<InstallRecord>(&path).ok()?;
+        let remade = found.is_none();
+        let mut saved = match found {
+            Some(saved) => saved,
+            // The record was lost and its index was not. Counting starts again.
+            None if counting && pass.is_none() => new_install().ok()?,
+            None => return pass.is_none().then(Self::default),
         };
         let gate = &mut saved.gate;
         gate.claude = source == Source::Claude;
+        // The later of two first days. An unclear start only stops new names.
+        if let (Some(hint), Some(start)) = (&mut hint.settings, target.and_then(|t| t.start)) {
+            let later = hint.names_first_day.map(|first| first.max(start));
+            hint.names_first_day = later.filter(|first| *first != Day::MAX);
+        }
         let expected = hint.settings.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
             || target.is_some_and(|t| !t.uploader.binding_current(&expected.destination))
@@ -933,18 +937,28 @@ impl Gate {
         if dirty {
             stats.record_install(write_json(&path, &saved).ok()?);
         }
+        if remade {
+            stats.count("record_remade", 1);
+        }
         Some(saved.gate)
     }
 
     fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
         self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
-        let fresh = fetched.settings.is_some();
+        // Only a fresh hint caps the saved mark. An unknown or unreadable mark
+        // counts as the cap.
+        let limit = (fetched.settings.as_ref()).map_or(i64::MAX, |h| clock_limit(h.at));
+        let bound = now.max(match sample {
+            ClockSample::Known(mark) => mark.min(limit),
+            ClockSample::Unknown | ClockSample::Unreadable => limit,
+        });
         if let Some(hint) = fetched.settings {
             let persisted = |gate: &Self, destination: &str| {
                 (
                     gate.epoch,
                     gate.current.labels_on_since,
+                    gate.current.names_first_day,
                     gate.confirmed,
                     gate.day(destination),
                     gate.current.folders,
@@ -953,22 +967,15 @@ impl Gate {
                 )
             };
             let before = persisted(self, &hint.destination);
-            self.observe_at(hint, now);
+            self.observe_at(hint, now, bound);
             dirty |= before != persisted(self, &self.current.destination);
         }
         if self.active()
             && self.current.labels_on_since.is_some()
             && self.labels_confirmed_at.is_none()
-            && let ClockSample::Known(mark) = sample
+            && matches!(sample, ClockSample::Known(_))
         {
-            // Only the confirming hint can cap the mark. A legacy gate
-            // loaded without a fresh hint keeps the full known bound.
-            let bound = if fresh {
-                mark.min(clock_limit(self.current.at))
-            } else {
-                mark
-            };
-            self.labels_confirmed_at = Some(now.max(bound));
+            self.labels_confirmed_at = Some(bound);
             dirty = true;
         }
         dirty
@@ -994,9 +1001,24 @@ impl Gate {
             eprintln!("session_days erased={}", before - records.len());
         }
     }
+    /// From when on a line may give a name; `None` while none may.
+    fn names_since(&self) -> Option<i128> {
+        let (on, confirmed) = self.current.labels_on_since.zip(self.labels_confirmed_at)?;
+        let first = (self.current.names_first_day).filter(|_| !self.clock_unreadable)?;
+        // Lines from before counting began here give no name. Whoever lifts
+        // this decides anew what guards against a clock that ran ahead.
+        let counted = (self.since_nanos != 0).then_some(self.since_nanos.into());
+        let began = counted.unwrap_or(on.max(confirmed.into()));
+        Some(began.max(day_start(first)))
+    }
     fn day(&self, dest: &str) -> i32 {
         (self.latest.get(dest).copied().unwrap_or_default() / 86_400_000_000_000) as i32
     }
+}
+
+fn day_start(day: Day) -> i128 {
+    let days = i128::from(day) - i128::from(day_of(OffsetDateTime::UNIX_EPOCH.date()));
+    days * 86_400_000_000_000
 }
 
 /// Starts only divide what is counted elsewhere. Those a later build saved in
@@ -1024,6 +1046,9 @@ pub(super) struct Record {
     session: Box<str>,
     agent: bool,
     withheld: bool,
+    // The earliest time of a line that could give a name here; 0 is not known.
+    #[serde(default)]
+    pub(super) names_first: i128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1050,7 +1075,7 @@ pub(super) struct Record {
     #[serde(skip)]
     skills_cache: bool,
     #[serde(skip)]
-    clock_unreadable: bool,
+    pub(super) names_since: Option<i128>,
 }
 
 pub(super) fn heap(records: &[Record]) -> usize {
@@ -1111,7 +1136,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         // a unit or invalidate a receipt on its own.
         if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
             if let Some((sent, saved)) = r.units.get_mut(&sums.day) {
-                if sums.files.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                if sums.has_files() {
                     *sent = revision;
                 }
                 saved.merge(&sums);
@@ -1168,9 +1193,11 @@ impl Record {
             return false;
         }
         let stamp = gate.current.labels_on_since;
+        let first = gate.current.names_first_day;
+        let early = first.is_some_and(|day| self.names_first < day_start(day));
         if self.labels_on_since == stamp
             && self.labels_confirmed_at == gate.labels_confirmed_at
-            && (self.withheld || (stamp.is_some() && self.labels_confirmed_at.is_some()))
+            && (self.withheld || (!early && stamp.is_some() && self.labels_confirmed_at.is_some()))
         {
             return false;
         }
@@ -1236,15 +1263,14 @@ pub(super) fn first_read(metadata: &std::fs::Metadata, imported: bool) -> Option
     if imported {
         return Some(FirstRead::Imported);
     }
-    metadata
-        .created()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos()
-        .try_into()
-        .ok()
-        .map(FirstRead::Born)
+    born(metadata.created().ok()?, std::time::SystemTime::now())
+}
+
+/// `None` for a birth time after `now`: the file goes on from its end.
+fn born(created: std::time::SystemTime, now: std::time::SystemTime) -> Option<FirstRead> {
+    let since = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let nanos = since.as_nanos().try_into().ok()?;
+    (created <= now).then_some(FirstRead::Born(nanos))
 }
 
 impl Index {
@@ -1294,6 +1320,7 @@ impl Index {
             s.skill_links.clear();
             for call in s.open_calls.values_mut() {
                 call.skill = None;
+                call.labels = false;
             }
             finish(records, revision, true);
             records.retain_mut(|r| {
@@ -1320,6 +1347,7 @@ impl Index {
                 session: s.session.clone(),
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
+                names_first: i64::MAX.into(),
                 next_model: None,
                 claude_charged: None,
                 codex_charged: None,
@@ -1331,7 +1359,7 @@ impl Index {
                 floor: 0,
                 limit: None,
                 skills_cache: false,
-                clock_unreadable: false,
+                names_since: None,
             });
             if !from_zero {
                 return Ok(());
@@ -1348,7 +1376,7 @@ impl Index {
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
         r.skills_cache = gate.claude && gate.current.skills_cache;
-        r.clock_unreadable = gate.clock_unreadable;
+        r.names_since = gate.names_since();
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
         }
@@ -1357,19 +1385,16 @@ impl Index {
 }
 
 impl LineSink<'_> {
-    pub(super) fn counter_labels(&self, state: &ParseState, at: Option<OffsetDateTime>) -> bool {
+    pub(super) fn counter_labels(&self, s: &mut ParseState, at: Option<OffsetDateTime>) -> bool {
         // Only this line can establish its time. File birth and the previous
         // request's time say nothing about consent for its names.
-        state
-            .counts
-            .last()
-            .filter(|r| r.limit.is_some() && !r.withheld && !r.clock_unreadable)
-            .and_then(|r| r.labels_on_since.zip(r.labels_confirmed_at))
-            .zip(at)
-            .is_some_and(|((since, confirmed), line)| {
-                let boundary = since.max(i128::from(confirmed));
-                line.unix_timestamp_nanos() >= boundary && line <= OffsetDateTime::now_utc()
-            })
+        let at = at.filter(|line| *line <= OffsetDateTime::now_utc());
+        let record = s.counts.last_mut();
+        (record.filter(|r| r.limit.is_some() && !r.withheld))
+            .zip(at.map(OffsetDateTime::unix_timestamp_nanos))
+            .filter(|(r, line)| r.names_since.is_some_and(|since| *line >= since))
+            .map(|(r, line)| r.names_first = r.names_first.min(line))
+            .is_some()
     }
     pub(super) fn counting_record<'a>(
         &self,
@@ -1518,6 +1543,9 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_applied: Option<u8>,
     withheld: bool,
+    // The answer had no first day: only this copy goes without names.
+    #[serde(skip)]
+    no_names_day: bool,
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
@@ -1528,6 +1556,10 @@ pub(super) struct Receipt {
     instruction_paths: bool,
     #[serde(skip)]
     file_reads: bool,
+    #[serde(skip)]
+    file_costs: bool,
+    #[serde(skip)]
+    large_outputs: bool,
     #[serde(skip)]
     claude: bool,
     #[serde(skip)]
@@ -1572,8 +1604,10 @@ impl Gate {
     }
 
     fn mask_stamp(&self) -> MaskStamp {
+        let first = (self.current.names_first_day).filter(|day| *day != super::upload::ALL_DAYS);
+        let from = first.map_or(String::new(), |day| format!("|names from {day}"));
         (
-            self.current.destination.clone(),
+            self.current.destination.clone() + &from,
             self.current.labels_on_since,
             self.labels_confirmed_at,
         )
@@ -1589,6 +1623,7 @@ impl Gate {
                 caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_settled());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
+            let floor = r.floor;
             r.units.retain(|&day, (revision, _)| {
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
                 let confirmed = ack
@@ -1606,6 +1641,11 @@ impl Gate {
                 }
                 true
             });
+            if r.floor > floor
+                && let Some(w) = r.window.as_deref_mut()
+            {
+                w.restart_file_shares();
+            }
             r.starts.retain(r.window.as_deref(), &r.units);
         }
         unsent
@@ -1656,12 +1696,16 @@ impl Receipt {
         !refused && (!self.answered || revision > self.revision)
     }
 
+    fn hides_names(&self) -> bool {
+        self.withheld || self.no_names_day
+    }
+
     fn project(&self, sums: &DaySums) -> (DaySums, usize) {
         let mut sums = sums.clone();
         let hidden = sums.hide_models(|model| !model_id_ok(model));
         // Nulling unsafe models can also collapse two keys.
         (
-            projected_sums(&sums, self.claude, self.withheld, self.skills_cache),
+            projected_sums(&sums, self.claude, self.hides_names(), self.skills_cache),
             hidden,
         )
     }
@@ -1677,6 +1721,7 @@ const PIECE_BYTES: usize = 2 * 1024 * 1024;
 // A file read for fewer estimated tokens in the day goes under its type.
 const NAMED_FILE_TOKENS: u64 = 300;
 const POST_BYTES: usize = 512_000;
+const EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 const POST_UNITS: usize = 2_000;
 const CHARGE_HOLD_DAYS: i32 = 2;
 // A unit answered `not_applied` this many times in a row is not sent again by this build.
@@ -1799,15 +1844,13 @@ impl Receipt {
         let (mut s, hidden) = self.project(s);
         let start_parts = divided.then(|| {
             let names = NameRules {
-                labels: !self.withheld,
+                labels: !self.hides_names(),
                 paths: self.instruction_paths,
             };
             let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
             s = divided;
             parts
         });
-        let named = !self.withheld && self.instruction_paths;
-        s.fold_files(if named { NAMED_FILES } else { 0 }, NAMED_FILE_TOKENS);
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1819,7 +1862,7 @@ impl Receipt {
             "revision": self.wire_revision.unwrap_or(self.revision),
             "workspace_hash": info.workspace_hash,
             "agent_thread": r.agent,
-            "names_withheld": self.withheld,
+            "names_withheld": self.hides_names(),
             "rows": [],
             "piece": 0
         });
@@ -1830,7 +1873,7 @@ impl Receipt {
             base["config_root_id"] = json!(id);
         }
         let rows = if self.by_column {
-            s.column_rows()
+            s.column_rows(self.large_outputs)
         } else {
             s.wire_rows()
         };
@@ -1884,16 +1927,18 @@ impl Receipt {
             }
             piece["wake_ups"] = columns::table(&table)?;
         }
-        if self.file_reads
-            && let Some(files) = &s.files
-        {
-            piece["file_reads"] = columns::table(files)?;
-        }
-        let pieces = if self.by_column {
+        let mut pieces = if self.by_column {
             columns::split(piece, base, &rows)?
         } else {
             split_pieces(piece, base, &rows)?
         };
+        if self.by_column && (self.file_reads || self.file_costs) {
+            self.fit_files(
+                &mut pieces[0],
+                &mut s,
+                info.identity.repository_hash.is_some(),
+            );
+        }
         Ok((hidden, pieces.into_iter()))
     }
 }
@@ -1905,6 +1950,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
     let mut pieces = vec![Piece {
         envelope: first,
         rows: Vec::new(),
+        growth: 0,
+        expanded: 0,
     }];
     let mut size = pieces[0].envelope.to_string().len();
     anyhow::ensure!(size <= PIECE_BYTES);
@@ -1919,6 +1966,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
             pieces.push(Piece {
                 envelope: base.clone(),
                 rows: Vec::new(),
+                growth: 0,
+                expanded: 0,
             });
         }
         size += bytes;
@@ -1931,6 +1980,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
 /// The envelope plus the serialized entries of its `rows` array. These
 /// are either individual rows or the row count followed by columns.
 struct Piece {
+    growth: usize,
+    expanded: usize,
     envelope: Value,
     rows: Vec<Box<RawValue>>,
 }
@@ -1949,7 +2000,10 @@ impl Piece {
     fn charge(&self, bytes: usize) -> usize {
         // By column, the first entry is the number of rows.
         let rows = self.rows.first().and_then(|entry| entry.get().parse().ok());
-        bytes.max(rows.unwrap_or(self.rows.len()) * 100)
+        // Reserve room for constant columns across the complete post.
+        bytes
+            .max(rows.unwrap_or(self.rows.len()) * 100)
+            .max(self.expanded.div_ceil(EXPANDED_BYTES / POST_BYTES))
     }
 }
 
@@ -2087,7 +2141,7 @@ impl SourceStats {
     }
 }
 
-fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
+pub(super) fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
     #[cfg(test)]
     if tests::marker::FAIL_ACK.take() {
         return Err(io::Error::other("receipt save"));
@@ -2211,8 +2265,11 @@ impl Projections {
                 by_column,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 file_reads: by_column && gate.current.file_reads,
+                file_costs: by_column && gate.current.file_costs,
+                large_outputs: by_column && gate.current.large_outputs,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
+                no_names_day: gate.current.names_first_day.is_none(),
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
                 // The count outlives each new attempt; only an accepted answer clears it.
                 not_applied: receipt.not_applied,
@@ -2667,6 +2724,9 @@ pub(super) fn send(
         return None;
     };
     gate.restore_check(index);
+    if !gate.fresh_hint {
+        stats.count("session_waited_no_answer", index.owed_windows.len());
+    }
     let pass = &index.gate;
     if !gate.same_pass(pass)
         || !gate.fresh_hint
@@ -2776,6 +2836,15 @@ pub(super) fn send(
                 stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
+                // Days with a file list, by its form: with costs or without.
+                let units = body["units"].as_array().unwrap();
+                for (name, cells) in [("days_file_costs", 16), ("days_file_reads", 4)] {
+                    let listed = |unit: &&Value| {
+                        let table = unit["file_reads"].as_array();
+                        table.is_some_and(|table| table.len() == 1 + cells)
+                    };
+                    stats.count(name, units.iter().filter(listed).count());
+                }
                 Some(target.uploader.post_windows(&bytes))
             }) else {
                 stats.count("fenced", 1);

@@ -14,9 +14,9 @@
 pub(crate) use crate::local_resource_diagnostics::cache_lifecycle::JsonCacheKind;
 use crate::local_resource_diagnostics::cache_lifecycle::{add, json_cache, Event};
 use crate::state_dir_lock::{StateDirLock, StateDirLockError};
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use serde::Serialize;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -82,6 +82,28 @@ impl Drop for FileLock {
         // SAFETY: flock on the live descriptor this guard owns.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+/// Waits for an exclusive flock on `<state_path>.lock` (0600) in an owner-only
+/// (0700) directory.
+pub(crate) fn lock_state_file(state_path: &Path, label: &str) -> anyhow::Result<FileLock> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = state_path
+        .parent()
+        .ok_or_else(|| anyhow!("cloud-session {label} path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    let path = state_path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open cloud-session {label} lock"))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    FileLock::exclusive(file).map_err(|_| anyhow!("lock cloud-session {label}"))
 }
 
 /// Opens `path` read-write for locking: created 0600, never through a

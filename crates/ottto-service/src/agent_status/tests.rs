@@ -4843,13 +4843,12 @@ fn write_fake_codex_script(dir: &Path, script: &str) {
 }
 
 /// The fake app-server's answers to one probe session, as Python lines run for
-/// each request `line`; the quota answer waits a second while `slow` exists.
+/// each request `line`.
 const FAKE_CODEX_APP_SERVER_ANSWERS: &str = r#"    if '"id":1' in line:
         print('{"id":1,"result":{"userAgent":"fake"}}', flush=True)
     if '"id":"ottto_account"' in line:
         print('{"id":"ottto_account","result":{"account":{"type":"chatgpt","email":"synthetic-user","planType":"pro"},"requiresOpenaiAuth":true}}', flush=True)
     if "account/rateLimits/read" in line:
-        time.sleep(1 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow")) else 0)
         print('{"id":"ottto_rate_limits","result":{"rateLimitResetCredits":{"availableCount":2},"rateLimitsByLimitId":{},"rateLimits":{}}}', flush=True)
 "#;
 
@@ -4916,86 +4915,6 @@ fn codex_probe_child_ends_by_drain_then_kill() {
             assert!(elapsed >= drain, "{mode}: SIGKILL only after the drain");
         }
     }
-}
-
-/// [regress] One Codex child per home: a `codex cloud list` page waits out a
-/// limits read of its own home, which may be refreshing that login, and
-/// starts beside a read of another home.
-#[cfg(unix)]
-#[test]
-#[serial]
-fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
-    use crate::cloud_sessions::CloudSessionRunner;
-    let runner = crate::cloud_sessions::CodexCloudCliRunner {
-        source_on: &|| true,
-    };
-    let dir = crate::test_scratch::ScratchDir::new("codex-one-child-per-home");
-    let events = dir.join("events");
-    write_fake_codex_script(
-        &dir,
-        &format!(
-            "import os, sys, time\nEVENTS = {:?}\n\
-             def event(text):\n    open(EVENTS, 'a').write(text + '\\n')\n\
-             if sys.argv[1:3] == ['cloud', 'list']:\n    event('start cloud')\n    print('{{\"tasks\":[],\"has_more\":false}}', flush=True)\n    sys.exit(0)\n\
-             event('start probe')\n\
-             for line in sys.stdin:\n{answers}\
-             event('end probe')\n",
-            events.display().to_string(),
-            answers = FAKE_CODEX_APP_SERVER_ANSWERS,
-        ),
-    );
-    let _commands =
-        EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
-    std::fs::write(dir.join("slow"), b"").expect("slow quota answers");
-    let cloud_home = crate::test_scratch::ScratchDir::new("codex-one-child-cloud-home");
-    let other_home = crate::test_scratch::ScratchDir::new("codex-one-child-other-home");
-    let _cloud_home = EnvVarGuard::set_os("CODEX_HOME", cloud_home.as_os_str().to_os_string());
-    for (probe_home, same) in [
-        (cloud_home.to_path_buf(), true),
-        (other_home.to_path_buf(), false),
-    ] {
-        let _ = std::fs::remove_file(&events);
-        let reader = std::thread::spawn(move || {
-            codex_saved_quota::read_provider_and_save(
-                &probe_home,
-                CodexHomeTrust::Managed,
-                |_, _| true,
-                &|| true,
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&events)
-            .unwrap_or_default()
-            .contains("start probe")
-        {
-            assert!(Instant::now() < deadline, "the read's child started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        runner
-            .list_page_bounded(None, 20, Duration::from_secs(10))
-            .expect("cloud page");
-        reader
-            .join()
-            .expect("reader")
-            .expect("admitted")
-            .expect("read");
-        let log = std::fs::read_to_string(&events).expect("events");
-        let at = |event: &str| log.lines().position(|line| line == event).expect(event);
-        assert_eq!(
-            at("start cloud") > at("end probe"),
-            same,
-            "same home {same}: {log}"
-        );
-    }
-    // A page whose home stays busy past its deadline starts nothing.
-    let _ = std::fs::remove_file(&events);
-    let page = crate::agent_status::with_codex_home_read_lock(&cloud_home, || {
-        runner.list_page_bounded(None, 20, Duration::from_millis(300))
-    });
-    assert!(page.is_err(), "a busy home ends the page");
-    assert!(!std::fs::read_to_string(&events)
-        .unwrap_or_default()
-        .contains("start cloud"));
 }
 
 /// [regress] A probe confirms only the login its home named before the read:
@@ -9610,15 +9529,52 @@ fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert_eq!(all.last(), Some(&at("copied", 200)));
-    assert_eq!(take_plan_readings_left_out(), (0, 0));
-    // One more is left out and counted, for its account and for its workspace.
+    let until = "2026-08-12T08:15:00Z";
+    let status = || {
+        base_snapshot(
+            SourceKind::ClaudeCode,
+            AgentStatusState::Available,
+            AgentStatusCollectionMethod::CommandProbe,
+            "2026-08-12T08:00:00Z".to_string(),
+            until.to_string(),
+        )
+    };
+    // The counts of a pass whose logins upload `rows`, the first of them with
+    // the readings by account when it is the default login's.
+    let left_out = |mut rows: Vec<AgentStatusSnapshot>, default_login: bool| {
+        let at = "2026-08-12T08:00:00Z";
+        let cache = &mut ClaudeDesktopMetadataCache::default();
+        let scan = claude_desktop_scan_from_root(&root, at, cache);
+        if default_login {
+            rows[0].plan_observations = scan.observations;
+        }
+        append_claude_desktop_pairs_snapshot(&mut rows, &scan.pairs, at, until);
+        take_plan_readings_left_out()
+    };
+    assert_eq!(left_out(vec![status()], true), (0, 0));
+    // One more is left out, by account and by workspace, and counts once.
     write(code, 1, 11, "one-more", 210);
     write(code, 2, 12, "one-more", 100);
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert!(!all.contains(&at("copied", 200)));
-    assert_eq!(take_plan_readings_left_out(), (2, 2));
+    assert_eq!(left_out(vec![status()], true), (1, 1));
     assert_eq!(take_plan_readings_left_out(), (0, 0));
+    // Without the default login's status, the workspace's own reading and 19 of
+    // the 65 copied sessions fill the Desktop status; with no room for that
+    // status either, all 66 are left out.
+    assert_eq!(left_out(Vec::new(), false), (46, 46));
+    let full = vec![status(); AGENT_STATUS_UPLOAD_SNAPSHOT_MAX];
+    assert_eq!(left_out(full, false), (66, 66));
+    // An account with an uploaded login of its own never sends these readings.
+    let hash = |kind: &str, n: u32| billing_identity_hash("anthropic", kind, &uuid(n));
+    let mut own_login = status();
+    own_login.account = Some(AgentAccountStatus {
+        account_identifier_hash: hash("account", 1),
+        organization_identifier_hash: hash("organization", 11),
+        ..unsupported_account("anthropic")
+    });
+    assert_eq!(left_out(vec![own_login], false), (0, 0));
 
     std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
     std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
@@ -9812,6 +9768,7 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
     let desktop = ClaudeDesktopPairs {
         pairs: (0..22).map(pair).collect(),
         duplicate_sessions: vec![duplicate],
+        ..ClaudeDesktopPairs::default()
     };
     let at = "2026-08-12T08:00:00Z";
     let until = "2026-08-12T08:15:00Z";
@@ -9831,6 +9788,23 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
         only.plan_observations.len(),
         CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX
     );
+    // Two pairs and the copied session found no room.
+    assert_eq!(take_plan_readings_left_out(), (3, 3));
+    // Sent by account alone, the last pair's session still does not name it;
+    // the copied session needs no other reading.
+    let mut by_account = only.clone();
+    by_account.plan_observations = vec![
+        desktop.pairs[21].observation.clone(),
+        desktop.duplicate_sessions[0].observation.clone(),
+    ];
+    for reading in &mut by_account.plan_observations {
+        reading.organization_id = None;
+        reading.organization_identifier_hash = None;
+    }
+    let mut beside = vec![by_account];
+    append_claude_desktop_pairs_snapshot(&mut beside, &desktop, at, until);
+    assert_eq!(beside.len(), 2);
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
     assert_eq!(
         only.plan_observations[0].source_session_id.as_deref(),
         Some("session-0")
@@ -9895,6 +9869,7 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
     let covered_desktop = ClaudeDesktopPairs {
         pairs: desktop.pairs[2..22].to_vec(),
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     append_claude_desktop_pairs_snapshot(&mut covered, &covered_desktop, at, until);
     assert_eq!(covered.len(), 1);
@@ -16210,6 +16185,7 @@ fn unresolved_accounts_use_only_strong_desktop_evidence_and_subtract_full_accoun
             pair("strong-unresolved", "unresolved-org"),
         ],
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     pairs.pairs[1].observation.organization_label = Some("Other org".to_string());
     let unresolved = derive_unresolved_claude_accounts(
@@ -17814,6 +17790,7 @@ fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
     let pairs = ClaudeDesktopPairs {
         pairs: (0..22).map(desktop).collect(),
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     let mut carrier = Vec::new();
     append_claude_desktop_pairs_snapshot(&mut carrier, &pairs, at, until);

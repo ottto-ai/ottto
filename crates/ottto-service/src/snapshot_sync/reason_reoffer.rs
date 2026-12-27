@@ -1020,8 +1020,10 @@ impl SnapshotUploadProgress {
     }
 
     /// Re-witness a quarantined retry at the active witness and give it the
-    /// ordinary backoff, without spending a failure.
-    pub(super) fn pace_retry(&mut self, fingerprint: &str) {
+    /// ordinary backoff, without spending a failure. A busy backend did not
+    /// look at the body: its own time `busy_until` counts, and it never
+    /// shortens a wait that another answer has set.
+    pub(super) fn pace_retry(&mut self, fingerprint: &str, busy_until: Option<u64>) {
         let record = self
             .quarantined_fingerprints
             .get_mut(fingerprint)
@@ -1030,7 +1032,10 @@ impl SnapshotUploadProgress {
             .active_quarantine_witness
             .clone()
             .expect("upload progress always has an active quarantine witness");
-        record.retry_after_unix_seconds = quarantine_retry_after(fingerprint);
+        record.retry_after_unix_seconds = match busy_until {
+            Some(until) => record.retry_after_unix_seconds.max(until),
+            None => quarantine_retry_after(fingerprint),
+        };
     }
 
     /// Source-held retries use ordinary pacing without spending a failure.

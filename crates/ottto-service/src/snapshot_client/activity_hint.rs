@@ -39,8 +39,6 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .get("local_account_reads_contract")
         .and_then(Value::as_str)
         == Some("local_account_reads.v1");
-    hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
-    hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
     hint.entrypoint_inherited_supported = flag("entrypoint_inherited_supported") == Some(true);
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
@@ -62,6 +60,8 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
     hint.session_days_file_reads_ok = flag("session_days_file_reads_ok") == Some(true);
+    hint.session_days_file_costs_ok = flag("session_days_file_costs_ok") == Some(true);
+    hint.session_days_large_outputs_ok = flag("session_days_large_outputs_ok") == Some(true);
     hint.session_days_token_types_ok = value
         .get("session_days_token_types_ok")
         .and_then(Value::as_u64)
@@ -189,10 +189,14 @@ mod tests {
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             value["session_days_file_reads_ok"] = flag.clone();
+            value["session_days_file_costs_ok"] = flag.clone();
+            value["session_days_large_outputs_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
             assert_eq!(hint.session_days_file_reads_ok, flag == true);
+            assert_eq!(hint.session_days_file_costs_ok, flag == true);
+            assert_eq!(hint.session_days_large_outputs_ok, flag == true);
         }
         value["session_days_skills_cache_ok"] = json!(false);
         // A number: the lowest counting rules the server accepts. Anything

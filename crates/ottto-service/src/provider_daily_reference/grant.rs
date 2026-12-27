@@ -271,7 +271,7 @@ impl GrantStore {
         excluded: bool,
         expected: Option<&BackendGrantBinding>,
     ) -> Result<bool> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         if !is_fingerprint(account_fingerprint) {
             return Err(anyhow!("account fingerprint is invalid"));
         }
@@ -299,7 +299,7 @@ impl GrantStore {
     /// Record local consent. The grant is not live until the backend binds it:
     /// `backend_create_pending` is set, so [`grant_runtime_ready`] refuses it.
     pub fn enable(&self, setup: &GrantSetup, now: OffsetDateTime) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         if !is_uuid(&setup.installation_id) {
             return Err(anyhow!("installation id is not a device uuid"));
         }
@@ -445,7 +445,7 @@ impl GrantStore {
         expected_installation_id: &str,
         rebind: Option<&RebindProposal<DailyReferenceGrant>>,
     ) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let mut state = self
             .read()?
             .ok_or_else(|| anyhow!("codex daily aggregates consent is absent"))?;
@@ -548,16 +548,41 @@ impl GrantStore {
     }
 
     pub fn revoke(&self, now: OffsetDateTime) -> Result<()> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        self.revoke_where(None, now).map(|_| ())
+    }
+
+    /// [`Self::revoke`] from inside a tick, for an approval the server says was
+    /// withdrawn: writes only while the grant is still the `expected` binding,
+    /// so an approval given meanwhile stays. `Ok(false)` wrote nothing.
+    pub(super) fn revoke_for(
+        &self,
+        expected: &BackendGrantBinding,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        self.revoke_where(Some(expected), now)
+    }
+
+    fn revoke_where(
+        &self,
+        expected: Option<&BackendGrantBinding>,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let Some(mut state) = self.read()? else {
-            return Ok(());
+            return Ok(false);
         };
+        if expected
+            .is_some_and(|expected| !same_binding(state.grant.backend_binding.as_ref(), expected))
+        {
+            return Ok(false);
+        }
         state.grant.status = GrantStatus::Revoked;
         state.grant.revoked_at = Some(timestamp(now));
         if let Some(binding) = state.grant.backend_binding.as_mut() {
             binding.backend_revoked = true;
         }
-        atomic_json_write(&self.path, &state)
+        atomic_json_write(&self.path, &state)?;
+        Ok(true)
     }
 
     /// The exact backend grant to DELETE after a local revoke.
@@ -588,7 +613,7 @@ impl GrantStore {
         response: &GrantResponse,
         expected_installation_id: &str,
     ) -> Result<DailyReferenceGrant> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let mut state = self
             .read()?
             .ok_or_else(|| anyhow!("codex daily aggregates consent is absent"))?;
@@ -655,7 +680,7 @@ impl GrantStore {
         success_at: Option<&str>,
         error_category: Option<&str>,
     ) -> Result<bool> {
-        let _lock = crate::cloud_sessions::lock_state_file(&self.path, "daily reference grant")?;
+        let _lock = crate::locked_state_dir::lock_state_file(&self.path, "daily reference grant")?;
         let Some(mut state) = self.read()? else {
             return Ok(false);
         };

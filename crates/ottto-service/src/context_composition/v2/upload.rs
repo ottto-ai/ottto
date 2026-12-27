@@ -30,7 +30,7 @@ use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
-use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
+use crate::composition_kinds::names::{tool_holds_key, without_ids, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
 use crate::snapshots::SnapshotUploadPolicy;
@@ -120,12 +120,15 @@ pub(super) struct UploadTarget<'a> {
     pub(super) start: Option<Day>,
 }
 
+/// Between a receipt's destination and the start it counts from.
+const FROM: &str = "|from ";
+
 impl UploadTarget<'_> {
     /// Whom a receipt is for: this destination, from its start on. Days left
     /// out under another start are not received.
     pub(super) fn receipt_key(&self) -> String {
         match self.start {
-            Some(first) => format!("{}|from {first}", self.destination),
+            Some(first) => format!("{}{FROM}{first}", self.destination),
             None => self.destination.to_string(),
         }
     }
@@ -179,7 +182,7 @@ pub(super) fn start_lost(
 ) -> bool {
     let from_a_start = |ack: &UploadAck| {
         let rest = ack.destination.strip_prefix(destination);
-        rest.is_some_and(|rest| rest.starts_with("|from "))
+        rest.is_some_and(|rest| rest.starts_with(FROM))
     };
     start.is_none() && receipt.is_some_and(from_a_start)
 }
@@ -224,6 +227,11 @@ impl UploadAck {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether a start was saved for this receipt's destination.
+    pub(super) fn names_start(&self) -> bool {
+        self.destination.contains(FROM)
     }
 
     /// `load`, with the file's stamp when the file did not change during the
@@ -842,9 +850,11 @@ fn safe_repository_label(raw: &str) -> Option<String> {
     (!remote && !text.contains('/') && !text.contains('\\')).then_some(text)
 }
 
-/// A file name the server accepts: display-safe, relative, no `..` part.
+/// A file name the server accepts: display-safe, relative, no `..` part. It is
+/// saved as it is and checked for the shape of a key when it is sent.
 pub(super) fn safe_file_name(raw: &str) -> Option<String> {
-    let text = safe_text(raw, MAX_FILE_NAME_CHARS)?;
+    let text = crate::context_footprint::saved_text(raw, MAX_FILE_NAME_CHARS)?;
+    let text = text.trim_end().to_string();
     let absolute =
         text.starts_with(['/', '\\', '~']) || text.contains(":/") || text.contains(":\\");
     let parent = text.replace('\\', "/").split('/').any(|part| part == "..");
@@ -1018,14 +1028,12 @@ pub(super) fn build_request(
         session_count_30d,
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
-        history_reset_at: if recent_only {
-            // A folder that restarted later than that covers less.
-            Some(ymd(window
-                .period_floor
-                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
-        } else {
-            scope.history_reset_at.map(ymd)
-        },
+        // The lists are limited to a first day only under a start. A folder
+        // that restarted later than that covers less.
+        history_reset_at: recent_only.then(|| {
+            let restarted = scope.history_reset_at.unwrap_or(Day::MIN);
+            ymd(window.period_floor.max(restarted))
+        }),
         upload_mode: "changed_days",
     };
     (request, dropped)
@@ -1237,7 +1245,9 @@ fn tool_row(
         dropped.non_v2 += 1;
         return None;
     }
-    let Some(label) = safe_text(tool, MAX_TOOL_LABEL_CHARS) else {
+    let label = safe_text(tool, MAX_TOOL_LABEL_CHARS)
+        .filter(|label| ![tool, label.as_str()].into_iter().any(tool_holds_key));
+    let Some(label) = label else {
         dropped.unsafe_text += 1;
         return None;
     };
@@ -1364,7 +1374,7 @@ fn all_file_rows(
             non_v2 += 1;
             return None;
         }
-        let name = safe_file_name(path);
+        let name = safe_file_name(path).filter(|_| !crate::key_shapes::holds_key(path));
         unsafe_names += u64::from(name.is_none());
         name
     };

@@ -14,7 +14,9 @@ use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
+use crate::context_counter::files::{count, Limit, Name, Place as FilePlace};
 use crate::context_counter::{Key, Window};
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -74,6 +76,8 @@ pub(super) struct LineStats {
 /// read, so a file removed before then has none. No list keeps an absolute
 /// path.
 pub(super) enum Names<'a> {
+    /// The shared scope keeps tokens without file names.
+    Withheld,
     Resolve {
         /// One per scan, shared by every scope.
         cache: &'a mut GitRootCache,
@@ -85,8 +89,19 @@ pub(super) enum Names<'a> {
 }
 
 impl Names<'_> {
+    /// `GitRootCache::full_path`.
+    fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
+        match self {
+            Names::Withheld => None,
+            Names::Resolve { cache, .. } => cache.full_path(raw),
+            #[cfg(test)]
+            Names::Raw => Some(raw.into()),
+        }
+    }
+
     fn name(&mut self, raw: &str) -> Option<String> {
         match self {
+            Names::Withheld => None,
             Names::Resolve {
                 cache,
                 repository_hash,
@@ -102,17 +117,98 @@ impl Names<'_> {
     /// The path of a file inside the scope's repository, in the form the
     /// server takes; anything else has no name.
     pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
-        let path = match self {
+        let path = self.relative_path(raw)?;
+        plain_name(&path).or_else(kinds::names::refused)
+    }
+
+    fn relative_path(&mut self, raw: &str) -> Option<String> {
+        Some(match self {
+            Names::Withheld => return None,
             Names::Resolve {
                 cache,
                 repository_hash,
             } => cache.path_in_repository(raw, (*repository_hash)?)?,
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
-        };
-        // A file outside the repository has no path to send: not counted.
-        plain_name(&path).or_else(kinds::names::refused)
+        })
     }
+
+    /// A file of the scope's repository has its path, wherever the repository
+    /// lies. Another file goes by the group it is in. A missing one can only be
+    /// told from its folder: outside the agent and temporary ones it has none.
+    pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
+        let mut name = Name(None, None, Some(file_type(Some(raw))));
+        if !labels {
+            return name;
+        }
+        let Some(full) = self.full_path(raw) else {
+            return name;
+        };
+        if let Some(relative) = self.relative_path(&full) {
+            name.1 = checked_file_path(&relative).or_else(kinds::names::refused);
+            return name;
+        }
+        let path = Path::new(full.as_ref());
+        let home = match self {
+            Self::Resolve { cache, .. } => cache.home.as_deref(),
+            _ => None,
+        };
+        let folder = home.and_then(|h| path.strip_prefix(h).ok());
+        let agent = |p: &Path| p.starts_with(".claude") || p.starts_with(".codex");
+        name.0 = if !path.is_absolute() {
+            None
+        } else if folder.is_some_and(agent) {
+            Some(FilePlace::Agent)
+        } else if folder.is_none() && temporary(path) {
+            Some(FilePlace::Temporary)
+        } else {
+            let there = match self {
+                Self::Resolve { cache, .. } => cache.is_present(&full),
+                _ => false,
+            };
+            if !there {
+                count(Limit::Gone);
+            }
+            there.then_some(FilePlace::Outside)
+        };
+        name
+    }
+}
+
+/// A temporary folder of the system, also by its real path under `/private`.
+fn temporary(path: &Path) -> bool {
+    let inside = path
+        .strip_prefix("/private")
+        .or_else(|_| path.strip_prefix("/"))
+        .unwrap_or(path);
+    let folders = ottto_protocol::path_roots::var_folders().trim_start_matches('/');
+    ["tmp", "var/tmp", folders]
+        .iter()
+        .any(|dir| inside.starts_with(dir))
+}
+
+/// Apply the same check to newly resolved names and to saved names.
+pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
+    if crate::key_shapes::holds_key(path) {
+        return None;
+    }
+    if let Ok(home) = crate::snapshot_sync::home_dir() {
+        let lower = path.to_lowercase();
+        let user = home
+            .file_name()
+            .and_then(|v| v.to_str())
+            .map(str::to_lowercase);
+        if user.is_some_and(|user| lower.split('/').any(|part| part == user)) {
+            return None;
+        }
+        if let Some(home) = home.to_str().filter(|v| v.len() > 1) {
+            let home = home.to_lowercase();
+            if lower.contains(&home) || lower.contains(&home.replace('/', "-")) {
+                return None;
+            }
+        }
+    }
+    plain_name(path)
 }
 
 /// The last part of a full path, when a file is there.
@@ -405,19 +501,18 @@ impl LineSink<'_> {
         )
     }
 
-    /// The files a result read, beside the counts and apart from their
-    /// totals. A name needs readable labels on the call and on the result.
-    pub(super) fn files_read(&mut self, w: &mut Window, cells: &[CellShare], labels: bool) {
-        for cell in cells {
-            if !matches!(cell.part, Part::FileTool | Part::ShellRead) || cell.tokens == 0 {
-                continue;
-            }
-            let raw = cell.file.as_deref();
-            let path = raw
-                .filter(|_| labels)
-                .and_then(|raw| self.names.repository_path(raw));
-            w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
-        }
+    /// Preserve the origin even when this share cannot have a name.
+    pub(super) fn file_share(
+        &mut self,
+        part: Part,
+        raw: Option<&str>,
+        labels: bool,
+    ) -> Option<Name> {
+        matches!(part, Part::FileTool | Part::ShellRead).then(|| {
+            raw.map_or(Name(None, None, None), |raw| {
+                self.names.file_name(raw, labels)
+            })
+        })
     }
 
     /// One tool call's result, split into the call's shares (`cells`, from
@@ -550,7 +645,8 @@ impl LineSink<'_> {
         );
         if !copied {
             let name = file.and_then(|raw| {
-                let name = self.names.name(raw);
+                let full = self.names.full_path(raw);
+                let name = full.and_then(|raw| self.names.name(&raw));
                 self.stats.unnamed_files += u64::from(name.is_none());
                 name
             });
@@ -594,6 +690,7 @@ pub(super) struct ReadEnd {
 #[derive(Debug)]
 pub(super) struct ReadError {
     pub(super) bytes: u64,
+    pub(super) error: std::io::Error,
 }
 
 #[cfg(test)]
@@ -602,6 +699,7 @@ thread_local! {
 }
 
 /// Read complete lines from `offset` to `end` (the length at open).
+#[cfg(test)]
 pub(super) fn read_lines(
     file: File,
     offset: u64,
@@ -611,6 +709,20 @@ pub(super) fn read_lines(
     out: &mut LineSink,
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
+    let mut reader = LineReader::open(file.try_clone().unwrap(), offset, end).unwrap();
+    read_from(&file, &mut reader, end, source, state, out, deadline)
+}
+
+pub(super) fn read_from(
+    file: &File,
+    reader: &mut LineReader,
+    end: u64,
+    source: Source,
+    state: &mut ParseState,
+    out: &mut LineSink,
+    deadline: Instant,
+) -> Result<ReadEnd, ReadError> {
+    let offset = reader.position();
     let again = (source == Source::Claude && !state.counts.is_empty())
         .then(|| file.try_clone().ok())
         .flatten();
@@ -619,7 +731,6 @@ pub(super) fn read_lines(
         at: At::default(),
         bytes: 0,
     });
-    let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     // A compaction can activate the window partway through this page.
     let _meter = if state.counts.is_empty() {
         None
@@ -644,9 +755,10 @@ pub(super) fn read_lines(
         let from = reader.position();
         let event = match reader.next_event() {
             Ok(event) => event,
-            Err(_) => {
+            Err(error) => {
                 out.settle_text(state);
                 return Err(ReadError {
+                    error,
                     bytes: reader.position() - offset,
                 });
             }
@@ -680,9 +792,28 @@ pub(super) fn read_lines(
     Ok(ReadEnd {
         offset: reader.position(),
         bytes: reader.position() - offset + again,
-        cut: cut && reader.position() < end,
+        cut: cut && (reader.position() < end || reader.samples().is_some()),
         buffer_bytes,
     })
+}
+
+fn probe(path: &Path, mut limit: u64) -> std::io::Result<LineReader> {
+    let file = File::open(path)?;
+    let compressed = path.extension().is_some_and(|e| e == "zst");
+    if !compressed {
+        limit = limit.min(file.metadata()?.len());
+    }
+    LineReader::with_buffer(file, 0, limit, compressed, true)
+}
+
+pub(super) fn first_time(path: &Path) -> std::io::Result<Option<time::OffsetDateTime>> {
+    let mut reader = probe(path, HEAD_BYTES)?;
+    let Some(LineEvent::Line(line)) = reader.next_event()? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<super::decode::CodexLine>(line)
+        .ok()
+        .and_then(|row| super::decode::line_timestamp(row.timestamp, row.ts)))
 }
 
 const HEAD_LINES: usize = 64;
@@ -704,9 +835,7 @@ fn head_scan(
             "run wall cap reached",
         ));
     }
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut reader = LineReader::with_buffer(file, 0, len.min(HEAD_BYTES).min(byte_limit), 8192)?;
+    let mut reader = probe(path, HEAD_BYTES.min(byte_limit))?;
     let mut lines = 0usize;
     while lines < HEAD_LINES {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

@@ -338,7 +338,7 @@ pub(super) struct Pin {
     /// a run loads it.
     #[serde(default)]
     pub(super) waiting: bool,
-    /// A compressed archive copy replaced the file: nothing more to read.
+    /// Only the compressed copy was found.
     #[serde(default)]
     pub(super) done: bool,
     pub(super) last_seen: Day,
@@ -372,6 +372,8 @@ pub(super) struct Pin {
 pub(super) struct Index {
     #[serde(skip)]
     pub(super) gate: super::window_upload::Gate,
+    #[serde(skip)]
+    pub(super) starts: Vec<Fingerprint>,
     pub(super) last_window_ms: u64,
     // A first marker still awaiting its history check or durable write.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -456,7 +458,7 @@ pub(super) const FINGERPRINT_BYTES: u64 = 4096;
 pub(super) enum Status {
     /// Read forward as it grows.
     Live,
-    /// Archived (compressed) or abandoned: never read again.
+    /// Archived until the plain file returns.
     Done,
 }
 
@@ -1253,13 +1255,16 @@ pub(super) fn fingerprint(file: &File, at: u64, len: u64) -> std::io::Result<Fin
         #[cfg(test)]
         record_transcript_read(count as u64);
     }
-    bytes.truncate(read);
+    Ok(sample(&bytes[..read]))
+}
+
+pub(super) fn sample(bytes: &[u8]) -> Fingerprint {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(&bytes);
-    Ok(Fingerprint {
-        len: read as u32,
+    let digest = Sha256::digest(bytes);
+    Fingerprint {
+        len: bytes.len() as u32,
         hash: u64::from_le_bytes(digest[..8].try_into().unwrap_or_default()),
-    })
+    }
 }
 
 #[cfg(unix)]

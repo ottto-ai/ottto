@@ -3,6 +3,8 @@
 use super::*;
 use ottto_protocol::AgentQuotaWindowFreshness;
 
+mod home_lock;
+
 /// Canonical: the credential reader refuses symlinked path components
 /// (macOS `$TMPDIR` sits under the `/var` symlink).
 fn scratch(label: &str) -> PathBuf {

@@ -548,14 +548,6 @@ fn codex_group_finish_uploads_after_its_capture_on_a_state_store() {
     // First source-aware load: the unsettled group re-arms.
     fixture::codex_rearm_unsettled(&mut committed);
     let generation = committed.generation;
-    // The body the pass will fold, for the receiver's exact ACK.
-    let (_, expected, _) = page(&c, &E2ScanFixture::default(), committed.clone());
-    assert_eq!(
-        expected.snapshots.len(),
-        1,
-        "one upload body for both files"
-    );
-    assert_eq!(expected.snapshots[0].request_count, 96);
     // The collected page, before the finish binds, filters and captures it.
     let (index, scan, _) = E2ScanFixture::default().scan_other(
         SOURCE,
@@ -564,6 +556,16 @@ fn codex_group_finish_uploads_after_its_capture_on_a_state_store() {
         committed.clone(),
         true,
     );
+    // The body the pass will fold, for the receiver's exact ACK. It is bound
+    // on a copy: the files are read once in six hours.
+    let mut expected = scan.clone();
+    bind_page(&mut index.clone(), &mut expected);
+    assert_eq!(
+        expected.snapshots.len(),
+        1,
+        "one upload body for both files"
+    );
+    assert_eq!(expected.snapshots[0].request_count, 96);
 
     // Relay credentials whose destination is this store's namespace.
     let support = c.base.join("service-support");

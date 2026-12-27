@@ -76,8 +76,6 @@ pub enum CallKind {
     /// lets Codex refresh its login when due. Counts the requests sent,
     /// answered or not: 3, or 4 with the detailed read.
     CodexAppServerQuota,
-    /// One `codex cloud list` page.
-    CodexCloudList,
     /// Verify smoke prompts (`claude -p`, `pi --print` on a route).
     ClaudeSmokePrompt,
     PiSmokePrompt,
@@ -98,7 +96,6 @@ impl CallKind {
             Self::ClaudeOauthProfile => "claude_oauth_profile",
             Self::CodexDailyWorkspaceUsage => "codex_daily_workspace_usage",
             Self::CodexAppServerQuota => "codex_app_server_quota",
-            Self::CodexCloudList => "codex_cloud_list",
             Self::ClaudeSmokePrompt => "claude_smoke_prompt",
             Self::PiSmokePrompt => "pi_smoke_prompt",
             Self::ClaudeLoginRefresh => "claude_login_refresh",

@@ -4,7 +4,7 @@ use super::*;
 
 /// A completed browser sign-in by another account. It plans no rotation: the
 /// old device was disconnected on the server, so its credential is ignored.
-const OTHER_ACCOUNT_COMPLETION: &str = r#"{
+pub(super) const OTHER_ACCOUNT_COMPLETION: &str = r#"{
     "setup_run_id":"setup-next","setup_run_token":"setup-token-next",
     "setup_run_token_expires_at":"2099-01-01T00:00:00Z","machine_id":"machine_test",
     "relay_device_credential_preparation":{
@@ -18,7 +18,7 @@ const OTHER_ACCOUNT_COMPLETION: &str = r#"{
     "organization":{"id":"org-next","name":"Next Org"},
     "backfill_policy":"from","backfill_cutoff_at":"2026-05-05T09:00:00Z"}"#;
 
-const OTHER_ACCOUNT_CONFIRMATION: &str = r#"{
+pub(super) const OTHER_ACCOUNT_CONFIRMATION: &str = r#"{
     "preparation_id":"preparation-next","status":"confirmed",
     "confirmed_at":"2026-05-05T09:20:01Z","credential_generation":1,
     "device":{"id":"device-next","machine_id":"machine_test","sources":["codex"]},

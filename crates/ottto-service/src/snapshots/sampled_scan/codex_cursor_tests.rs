@@ -7,6 +7,8 @@ use crate::transcript_cache::ENTRY_BYTES;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
+#[path = "codex_cursor/tests/archived_name.rs"]
+mod archived_name;
 #[path = "codex_cursor/unavailable.rs"]
 mod unavailable;
 
@@ -4771,9 +4773,8 @@ impl CreatedThreadHome {
         Self::with_lineage(written, fork, "agent_created_thread", None)
     }
 
-    /// `new` with the state row's `thread_source` (anything but
-    /// `agent_created_thread` leaves the thread declared by its rollout
-    /// header only) and an optional `thread_spawn_edges` parent.
+    /// `new` with the state row's `thread_source` (without `agent_created_thread`
+    /// only the header declares it) and an optional `thread_spawn_edges` parent.
     fn with_lineage(
         written: usize,
         fork: bool,
@@ -4783,8 +4784,7 @@ impl CreatedThreadHome {
         Self::with_lineage_aged(written, fork, state_source, spawn_parent, 0)
     }
 
-    /// `with_lineage` whose content and state row are `age_ms` older than the
-    /// rollout file's birth: a copied or recreated rollout.
+    /// `with_lineage`, `age_ms` older than its file's birth: a copied rollout.
     fn with_lineage_aged(
         written: usize,
         fork: bool,

@@ -1999,8 +1999,8 @@ fn counted_at(now: OffsetDateTime, millis: i64) -> String {
 }
 
 /// Fifty-five positive requests of `n` thousand tokens, a zero-size and an
-/// ID-less response among the first, and 66 boundaries: one after each
-/// request from the fifth, then fifteen after the last. `duplicate` adds a
+/// ID-less response among the first, and 258 boundaries: one after each
+/// request from the fifth, then 207 after the last. `duplicate` adds a
 /// second response under request 3's ID.
 fn counted_lines(session: &str, now: OffsetDateTime, duplicate: bool) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2040,7 +2040,7 @@ fn counted_lines(session: &str, now: OffsetDateTime, duplicate: bool) -> Vec<Str
             boundary_at(n * 100 + 50, &mut lines);
         }
     }
-    for extra in 1..=15 {
+    for extra in 1..=207 {
         boundary_at(5_550 + extra, &mut lines);
     }
     lines
@@ -2055,7 +2055,7 @@ fn counted_lines(session: &str, now: OffsetDateTime, duplicate: bool) -> Vec<Str
 fn claude_counted_curve_uses_owned_resolved_responses() {
     let dir = temp_dir("claude-file-birth-counted-curve");
     let now = OffsetDateTime::now_utc();
-    let kept_indices = (7..=55).chain([55; 15]).map(Some).collect::<Vec<_>>();
+    let kept_indices = (7..=55).chain([55; 207]).map(Some).collect::<Vec<_>>();
     let copied_opening = |session: &str| {
         let mut lines = vec![assistant(session, "req_c0", &stamp(now, COPIED), 900_000)];
         lines.extend(counted_lines(session, now, false));

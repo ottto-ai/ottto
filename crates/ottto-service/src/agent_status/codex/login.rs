@@ -7,7 +7,6 @@ use crate::agent_status::codex_app_server_rate_limit_snapshots;
 use crate::agent_status::codex_credit_grants;
 use crate::agent_status::codex_home_slots;
 use crate::agent_status::codex_saved_quota;
-use crate::agent_status::default_codex_home;
 use crate::agent_status::effective_user_identity;
 use crate::agent_status::extract_email;
 use crate::agent_status::extract_plan_type;
@@ -29,7 +28,6 @@ use crate::agent_status::Deserialize;
 use crate::agent_status::FileCodexAccountSlotSettingsStore;
 use crate::agent_status::OffsetDateTime;
 use crate::agent_status::Path;
-use crate::agent_status::PathBuf;
 use crate::agent_status::Rfc3339;
 use crate::agent_status::UtcOffset;
 use crate::agent_status::Value;
@@ -267,20 +265,6 @@ pub(crate) fn codex_home_claimed_account_hash(
     }
     let credentials = read_codex_auth_credentials_at(codex_home, home_trust).ok()??;
     codex_credential_claimed_account_hash(&credentials)
-}
-
-/// The Codex home a Codex CLI run started with the daemon's environment uses:
-/// its `CODEX_HOME`, else `~/.codex`.
-pub(crate) fn codex_cli_home() -> PathBuf {
-    std::env::var_os("CODEX_HOME")
-        .filter(|home| !home.is_empty())
-        .map_or_else(default_codex_home, PathBuf::from)
-}
-
-/// The account a Codex CLI run started with the daemon's environment signs
-/// in as ([`codex_cli_home`]), for the provider-call log.
-pub(crate) fn codex_cli_home_claimed_account_hash() -> Option<String> {
-    codex_home_claimed_account_hash(&codex_cli_home(), CodexHomeTrust::ProviderDefault)
 }
 
 /// The user a Codex access token claims (not validated), hashed like

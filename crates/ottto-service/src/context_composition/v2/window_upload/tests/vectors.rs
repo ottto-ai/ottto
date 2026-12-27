@@ -332,7 +332,10 @@ fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input()
     window.close();
     let counted = window.drain().pop().unwrap();
     let days = [ordinary, divided, counted];
-    let expected_rows: Vec<_> = days.iter().map(|sums| json!(sums.column_rows())).collect();
+    let expected_rows: Vec<_> = days
+        .iter()
+        .map(|sums| json!(sums.column_rows(false)))
+        .collect();
     let example = send_days("token-types", days, true, true);
     assert_eq!(example.relay.bodies[0]["counting_version"], 2);
     let expected = include_bytes!(concat!(

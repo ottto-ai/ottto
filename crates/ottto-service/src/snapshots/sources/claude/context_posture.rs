@@ -291,7 +291,7 @@ where
     (id_less, points_refused)
 }
 
-pub(crate) const MAX_COMPACTION_TIMESTAMPS: usize = 64;
+pub(crate) const MAX_COMPACTION_TIMESTAMPS: usize = 256;
 
 pub(crate) fn bounded_compaction_timestamps(mut timestamps: Vec<String>) -> Vec<String> {
     timestamps.sort();

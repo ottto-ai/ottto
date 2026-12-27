@@ -60,7 +60,7 @@ fn offpass_thread_cpu_folds_and_always_serializes() {
         r#"{"count":1,"cpu_user_us":2,"cpu_sys_us":5,"wall_max_us":7}"#
     );
     let cases = [
-        ("offpass_cloud_sessions", [Some(0), Some(0)], Some(0_u64)),
+        ("offpass_account_check", [Some(0), Some(0)], Some(0_u64)),
         ("offpass_codex_quota", [Some(3), Some(4)], Some(7)),
         ("offpass_agent_status", [Some(3), None], None),
         ("offpass_mcp_inventory", [Some(u64::MAX), Some(1)], None),

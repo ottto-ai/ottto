@@ -672,6 +672,9 @@ impl OwnedSourceScan {
                         independent_contributions,
                     )?;
                 }
+                if independent_group {
+                    codex_file_join::admit_sum(&self.index, &aliases, parsed.snapshots.first())?;
+                }
                 Ok(parsed)
             }) {
                 Ok(parsed) => parsed,
@@ -1019,6 +1022,10 @@ impl OwnedSourceScan {
                     .map(|item| codex_protected_owner(&item.source_session_id))
             })
             .flatten();
+            let sent_counts = parsed
+                .first()
+                .filter(|_| independent_group)
+                .map(|sum| Box::new(codex_file_join::SentCounts::of(sum)));
             let joined_keys = aliases
                 .iter()
                 .map(|member| local_index_key(&member.path))
@@ -1092,12 +1099,16 @@ impl OwnedSourceScan {
                         .complete_native_recomposition(&index_key, &source_file_fingerprint);
                 }
                 for key in joined_keys {
+                    if independent_group {
+                        sampled_audit::settle_growth(&mut self.index, &key);
+                    }
                     if let Some(entry) = self.index.files.get_mut(&key) {
                         if source_verified {
                             entry.scan_identity_version =
                                 Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.into());
                         }
                         entry.codex_joined_member_set = joined_marker.clone();
+                        entry.codex_sent_counts = sent_counts.clone();
                         entry.codex_protected_owner = protected_owner.clone();
                         // Every completed Codex replacement carries V2.
                         entry.codex_counting_v2 = true;

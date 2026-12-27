@@ -4,6 +4,7 @@
 
 pub(super) mod app_server;
 pub(super) mod bindings;
+pub(super) mod child;
 pub(super) mod collect;
 pub(super) mod login;
 pub(super) mod quota;

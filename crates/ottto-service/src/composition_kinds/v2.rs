@@ -12,7 +12,8 @@
 //!   servers themselves have a tool called `computer`.
 
 use super::shell::{
-    classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS,
+    classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment,
+    FROM_ROOT, SHELLS,
 };
 use super::{
     is_memory_path, names, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem,
@@ -84,7 +85,11 @@ fn is_memory_file(path: &str) -> bool {
 fn read_share(path: Option<&str>, default: Part, weight: u32) -> CallShare {
     CallShare {
         kind: Kind::FilesRead,
-        part: path.map_or(default, |path| read_part(path, default)),
+        part: path.map_or(default, |path| {
+            // The folder git ran in does not tell what was read.
+            let path = path.split_once(FROM_ROOT).map_or(path, |(_, path)| path);
+            read_part(path, default)
+        }),
         weight,
         file: path.map(Into::into),
         tool: None,
@@ -317,9 +322,11 @@ pub(super) fn claude_attachment(ctx: &LineCtx, att: &super::ClaudeAttachment) ->
 /// Claude Code entry points that are another program driving the agent.
 const CLAUDE_SDK_ENTRYPOINTS: [&str; 3] = ["sdk-cli", "sdk-ts", "sdk-py"];
 
-/// What Claude Code's `turnOrigin` calls a message the app or another
-/// session wrote, and a notice the app sends to let the agent go on.
+/// What Claude Code's `turnOrigin` calls a message the app wrote, one
+/// another session sent (also the `kind` of its `origin`), and a notice the
+/// app sends to let the agent go on.
 const CLAUDE_WRITTEN_BY_APP: &str = "host_synthetic";
+pub(crate) const CLAUDE_FROM_SESSION: &str = "peer";
 const CLAUDE_CONTINUED_BY_APP: &str = "auto_continuation";
 
 const REMINDER: &str = "<system-reminder>";
@@ -395,6 +402,10 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
         return count(Part::BackgroundReports);
     }
     if truthy(line, "isMeta") {
+        // Another session's message arrives marked as an addition.
+        if line["turnOrigin"] == CLAUDE_FROM_SESSION {
+            return prompt(ctx, true);
+        }
         // A skill's body, loaded when the skill is used.
         return if text.starts_with(names::SKILL_TEXT) {
             count(Part::SkillFile)

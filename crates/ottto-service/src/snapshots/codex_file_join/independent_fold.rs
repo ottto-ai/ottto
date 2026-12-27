@@ -124,7 +124,7 @@ fn merge_rows(into: &mut Vec<SnapshotModelUsage>, rows: Vec<SnapshotModelUsage>)
 /// exactly: the peak is the highest member peak (ties keep the earlier
 /// member), the last request is the most recently active member's, and the
 /// compactions are every member's (count summed; markers through the same
-/// newest-64 order the parser uses, the earlier member winning an equal
+/// newest-first cut the parser uses, the earlier member winning an equal
 /// timestamp). The first request and the opening block stay the original's:
 /// the session starts there.
 fn compose_context_posture(item: &mut SnapshotItem, next: &mut SnapshotItem) {

@@ -21,6 +21,5 @@ collectors = [
   "logs2_trace",
   "otel_config",
   "quota_status",
-  "identity_probe",
-  "cloud_sessions"
+  "identity_probe"
 ]

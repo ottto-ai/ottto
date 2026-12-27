@@ -75,6 +75,8 @@ fn names_need_readable_labels() {
         for kind in [
             Kind::ToolFull,
             Kind::ToolListed,
+            Kind::KeptToolResults,
+            Kind::KeptMessages,
             Kind::Skill,
             Kind::ServerListed,
             Kind::ServerInstructions,
@@ -93,7 +95,7 @@ fn names_need_readable_labels() {
 /// holds its copy to the same digest, so the list changes on both sides or
 /// on neither.
 const START_PART_NAMES_SHA256: &str =
-    "1ecea09be505216e6e4ad7b3cf7cd253824acace6089d9625728eaa4344f9de7";
+    "647bfaabee991fbdd474bcd60842594e32152bf2b89cbff0bf817d81310bb453";
 
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
@@ -117,8 +119,10 @@ fn part_names_follow_the_shared_list() {
         for kind in case[0].as_array().unwrap() {
             let sent: Option<Box<str>> = match kind.as_str().unwrap() {
                 "server_listed" | "server_instructions" | "agent" => owner_name(raw, true),
-                // A loaded tool without this name goes by a general label.
-                "tool_listed" | "tool_full" => checked_name(raw, true),
+                // A loaded or kept tool without this name goes by a general label.
+                "tool_listed" | "tool_full" | "kept_tool_results" | "kept_messages" => {
+                    checked_name(raw, true)
+                }
                 "skill" => names::skill_name(raw, true)
                     .as_deref()
                     .and_then(|name| name.strip_prefix("Skill/"))
@@ -198,4 +202,29 @@ fn neighbours_of_one_key_are_one_place() {
         charged,
         [(Some(15), [10, 0, 0, 5, 0]), (Some(5), [2, 0, 0, 3, 0])]
     );
+}
+
+/// [privacy] A name with the shape of a key is cleared and its size stays.
+#[test]
+fn a_name_with_a_key_shape_is_cleared() {
+    // Made here, so that the repository holds no such text.
+    let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
+    let shaped = format!("{front}{}", "kV7q".repeat(3));
+    // The last one holds it only as the tool was written, `<server>__<tool>`.
+    for (name, kept) in [
+        ("docs/list".to_string(), true),
+        (shaped.clone(), false),
+        (format!("docs/{shaped}"), false),
+        (format!("{front}/{}", "kV7q".repeat(2)), false),
+    ] {
+        let mut parts = Parts::default();
+        let key = Key::Start(Group::YourSetup, Kind::Instructions, Some(name.into()));
+        parts.push(key.clone(), 7);
+        parts.hide_names(NameRules {
+            labels: true,
+            paths: true,
+        });
+        let cleared = Key::Start(Group::YourSetup, Kind::Instructions, None);
+        assert!(parts.0 == [(if kept { key } else { cleared }, 7)]);
+    }
 }

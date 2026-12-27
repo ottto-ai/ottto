@@ -23,6 +23,11 @@ pub(in crate::context_composition::v2::window_upload) fn inline_names(mut body: 
     for unit in body["units"].as_array_mut().unwrap() {
         for (key, width) in TEXT_COLUMNS {
             if let Some(Value::Array(table)) = unit.get_mut(key) {
+                let width = if key == "file_reads" && table.len() == 17 {
+                    10
+                } else {
+                    width
+                };
                 for column in table.iter_mut().skip(1).take(width) {
                     match column {
                         Value::Array(cells) => cells.iter_mut().for_each(text),

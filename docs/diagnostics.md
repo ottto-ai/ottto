@@ -656,7 +656,6 @@ The stable stage names and boundaries are:
 | `offpass_mcp_inventory` | Inventory harvest across granted sources. |
 | `offpass_context_footprint` | Shared Claude/Codex context harvest. |
 | `offpass_context_composition` | Parent composition wake, including worker wait and health report. |
-| `offpass_cloud_sessions` | Cloud session collection cycle. |
 | `offpass_daily_reference` | Provider daily-reference cycle. |
 
 These rows add `counts.count` (completed work units), `counts.cpu_user_us` and
@@ -1183,21 +1182,24 @@ records it (length, modification time and birth; the re-arm itself changes none
 of these): one attempt per unchanged file per process, and a changed file is
 attempted again no sooner than six hours after its last attempt. Attempts are
 remembered in RAM only, for at most 4,096 files, so a restart allows one more
-attempt per file. The re-read reads Full as `census_verify`, and a loss-free one
-releases the root. When an attempt's read finishes on the same file state and
-leaves the record unverified (a parse that is never loss-free), the root stays
-held and the file is not read again until it changes.
+attempt per file. The re-read reads Full as `census_verify`, also when the file
+has grown since it was queued, and a loss-free one releases the root. It takes
+no growth claim, so another Full of the same file keeps its own six-hour pace.
+A re-read that has started is not repeated for a file that grew: the next page
+reads its appended bytes as usual. When an attempt's read finishes on the same
+file state and leaves the record unverified (a parse that is never loss-free),
+the root stays held and the file is not read again until it changes.
 `census_hold_release_full{outcome}` counts these attempts as process totals on
 the existing `local snapshot census claude parse reasons` stderr line, after
 `identity_incomplete_holds_cleared_process_total`, one
 ` census_hold_release_full{outcome="<name>"}=<count>` field per nonzero
-outcome: `attempted` (a re-read was queued), `verified` (its read finished on
-the same file state with the record verified, so the root is released),
-`unverifiable` (it finished with the record still unverified; counted once per
-file state) and `waiting` (owed, but the attempt memory was full of files it
-must remember, so it waits for a later page). A read's outcome is counted at
-the next pre-save step, so it shows on a later line; the line prints only on a
-page with one of its other reasons. Counts only, no path or id. A
+outcome: `attempted` (a re-read was queued), `verified` (the record is verified
+at the next look, also after the file grew), `unverifiable` (it finished on
+the same file state with the record still unverified; counted once per file
+state) and `waiting` (owed, but the attempt memory was full of files it must
+remember, so it waits for a later page). A read's outcome is counted at the
+next pre-save step, so it shows on a later line; the line prints only on a page
+with one of its other reasons. Counts only, no path or id. A
 held account is retired only after two consecutive rooted NotFound observations at least
 600 seconds apart under the same validated parent, after a later directory
 walk has started and completed (details below). Elapsed witness time uses
@@ -1298,6 +1300,16 @@ reader-health recovery) wakes only after restart: a delay while a recorded hold
 keeps the file discoverable, not an age-based drop. A never-binding account
 keeps usage off the server; token/age disclosure is implemented, and
 bounded-lifetime release remains a SOURCE follow-up.
+
+## Heap Points Of A Collection Page
+
+After each source's `native_collection_page` line on macOS, a `native_page_heap`
+line carries `counts.malloc_in_use_bytes`: the heap in use at `page_start`,
+`sidecars_read` (title and state files), `files_listed`, `work_list_built`,
+`codex_files_planned` (Codex only: its files' headers read and grouped by
+session) and `files_read`. The page line's own `malloc_in_use_bytes` is the
+value at the end. A page that resumes an earlier one can miss points. Sizes
+only, local diagnostics only; nothing in the service reads them.
 
 ## Change Reason Counters
 
@@ -1402,6 +1414,9 @@ counts, with no paths or values:
   Code starts still counts): workspaces routed to a read inside the folder
   because you trusted it in Claude Code, and workspaces routed to the empty
   folder.
+- `rows_left_out` (this cycle, also on the Codex line below): skills and custom
+  agents left out of the lists read, because an id is in their name. The kind's
+  total still includes them. A list whose upload is then skipped counts too.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
@@ -1559,10 +1574,9 @@ costs at most a brief wait, and the attempt is then missing from the history.
 `history_rows_not_written` in `ottto receipts --json` counts those missing
 attempts since the daemon started; it is omitted while none are missing.
 
-SQLite history (schema version 1) is created on the first live receipt append
-or when Cloud task collection opens its checkpoint store. Until then,
-`ottto receipts` prints “No upload receipts.” Only `ottto receipts --json` shows
-`state_path_present`, which is `false` until SQLite history exists. Any legacy
+SQLite history (schema version 1) is created on the first live receipt append.
+Until then, `ottto receipts` prints “No upload receipts.” Only
+`ottto receipts --json` shows `state_path_present`, which is `false` until SQLite history exists. Any legacy
 JSON receipt file stays on disk and contributes no attempts. An unsupported
 history schema produces `could not read snapshot upload receipts`.
 
@@ -1633,9 +1647,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex cloud
-task listing, Codex daily usage totals, and Verify smoke prompts. Use it to
-count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, and Codex daily
+usage totals. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests
@@ -1650,9 +1663,10 @@ the Ottto support directory, readable only by the user:
 ```
 
 - `provider` is `openai`, `anthropic`, or `unknown` for a model request whose
-  provider the daemon cannot tell (the Pi smoke prompt on Pi's default route).
+  provider the daemon cannot tell. Retained logs can include
+  `pi_smoke_prompt` and `claude_smoke_prompt`.
 - `trigger` is `schedule`, `explicit_refresh`, `setup`, `startup` or `other`.
-  A person's Verify is `setup`; the first status pass after the daemon starts
+  The first status pass after the daemon starts
   is `startup`, and the first pass after the Mac wakes is `schedule`. Older
   retained lines may still show `older_app_compat`.
 - `account` is the first 8 hex characters of the account identifier hash, or
@@ -1817,6 +1831,12 @@ bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
 fields were removed from that line. Ordinary quarantine retry activity appears
 in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
 
+The `collector status` line is written after a sent status report when its enabled
+flag, `code` or `cause` changed, and once after a start. `cause` follows only a report
+that carries a block cause (`code=census_blocked`) and uses the report's words:
+`unreadable_events`, `disappeared_files`, `state_loader`, `ownership_incomplete` or
+`other`, the first failed check in that order.
+
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`
 include `recensus_armed` (boolean) and `context_fingerprint` (only the first
@@ -1900,18 +1920,20 @@ inputs: a change to them waits for the next walk.
 
 Each pass that starts a walk instead of resting
 emits one `local_resources` point with stage `walk_gate` and a fixed-enum
-`rest_veto`: the first condition that failed, in the gate's order. The values
+`rest_veto`: the first condition that failed, in the gate's order, and
+`rest_vetoes`: every one of them in that order, joined by commas. The values
 are `uncovered` (no live watcher over every root), `upload:<kind>` (owed
-upload or cycle work: `backfill`, `reoffer`, `fresh_index`, `copy_prefix`,
+upload or cycle work: `unavailable`, `backfill`, `reoffer`, `fresh_index`, `copy_prefix`,
 `ack_capacity`, `cache_heads`, `context_resend`, `head_conflict`,
 `identity_503`, `quarantine_retry`, `reason_reoffer`, `quarantine_due`,
 `continuation`, `telemetry`), `gap` (no pass within the pass gap, including
-the first pass after a start), `key:<input>` (the first gate input that moved:
+the first pass after a start), `key:<input>` (a gate input that moved:
 `scope`, `index_path`, `context`, `replay`, `hint`, `policy`, `upload_context`,
-`telemetry`, `launch_inbox`, `sidecar_epoch`), `generation`, `backstop`,
-`owes:<kind>` (index debt: `persistence`, `unsettled_upload`, `decode_hold`,
-`account_hold`, `authority_quarantine`, `authority_correction`,
-`growth_claim`, `file_debt`), `cleared:<why>` (the record was dropped by a
+`telemetry`, `launch_inbox`, `sidecar_epoch`, `unknown`), `generation`,
+`backstop`,
+`owes:<kind>` (index debt: `unsettled_upload`, `decode_hold`, `account_hold`,
+`growth_claim`, and `file_debt`, which is looked for only when nothing else
+stands against the rest), `cleared:<why>` (the record was dropped by a
 `hint`, a `listing` request, `disabled` collection, a `window_zero` stop, an
 `account_switch`, `walk_all`, a `failure`, a `resumed` source or an
 `idle_page_walked`) and
@@ -1922,8 +1944,11 @@ nothing. A finish that retires a walk emits one `walk_gate` point with `arm`:
 `owes:<kind>`, `no_start`, `key:<input>` for an input that moved during the
 walk, or `generation`; a retiring finish that exits before arming reports
 `entity_deferred`, `entity_refused` or `receipt_failed`; one whose terminal
-receipt read a zero window reports `window_zero` and clears the record).
-Counts and enum names only.
+receipt read a zero window reports `window_zero` and clears the record). A
+walk that did not arm also carries `arm_vetoes`: every reason, joined by
+commas, with each upload kind as `upload:<kind>` (the kinds above, `walk_loss`
+for a walk with disclosed loss and `unsettled` for an upload that did not
+settle). Counts and enum names only.
 
 A pass that starts a walk while cache heads are pending emits a second
 `walk_gate` point, whatever its `rest_veto`, with counts of those rows, one
@@ -2399,7 +2424,7 @@ writer counters in `counts` (all sources; the row's `source` is `unknown`):
 | Field | Measurement |
 | --- | --- |
 | `{claude,codex,pi}_sqlite_pager_wal_page_bytes_cumulative` | Per verified state-store source: SQLite `SQLITE_DBSTATUS_CACHE_WRITE` pages multiplied by the 4096-byte page size already verified at connection setup. In WAL mode these are pager writes to the WAL, not checkpoint writes to the main database. |
-| `upload_history_sqlite_pager_wal_page_bytes_cumulative` | The same pager/WAL page measurement for the upload-history connection, including its cloud ACK cache. |
+| `upload_history_sqlite_pager_wal_page_bytes_cumulative` | The same pager/WAL page measurement for the upload-history connection. |
 | `sqlite_tempbuf_spill_bytes_cumulative` | Remaining SQLite `SQLITE_DBSTATUS_TEMPBUF_SPILL` bytes after resetting `CACHE_WRITE`, across the same verified state-store and upload-history connections. In SQLite 3.54.1 this remainder is external-sort temp-file bytes only; ephemeral intermediate tables and statement journals are in neither counter, so a low value does not rule out other TEMP file writes. |
 | `sqlite_checkpoint_reported_pages_cumulative` | Sum of the checkpointed-frame count each existing state-store WAL checkpoint call returns, including partial/busy results. Each call reports every frame backfilled so far in the current WAL, so a PASSIVE call re-reports frames an earlier call already copied: this is a sum of reported frames, not bytes copied. Successful TRUNCATE can return zero. The sum is neither an upper nor a lower bound on copy-back; upload-history automatic checkpoints are not included. |
 | `sqlite_checkpoint_logical_write_bytes_cumulative` | Process `ri_logical_writes` (`proc_pid_rusage`) delta across each state-store WAL checkpoint call (PASSIVE and idle TRUNCATE), plus the upload-history daily TRUNCATE. Process-wide: other threads writing during the call are included, so it is an upper bound on the checkpoint's own writes. macOS only; zero elsewhere or when either read fails. |

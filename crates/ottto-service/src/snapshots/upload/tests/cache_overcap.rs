@@ -127,6 +127,41 @@ fn long_session_uploads_every_break_across_patches_with_exact_omitted_count() {
     }
 }
 
+/// [money] A tool name with the shape of a key is left out of an upload. The
+/// cache rows that go with it and the rows the server keeps stay the same, also
+/// when the server holds a row of a request this Mac did not read.
+#[test]
+fn a_hidden_tool_name_changes_no_cache_row() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let requests = session("", 2);
+    let prior = settle(&session("", 3), None);
+    let [plain, hidden] = ["Read", shaped.as_str()].map(|name| {
+        let mut item = crate::snapshots::tests::sample_session_artifact_item();
+        item.tool_usage = Some(vec![SnapshotActivityCount {
+            name: name.to_string(),
+            count: 3,
+        }]);
+        item.cache_observations = Some(cache_wire("s", &requests, true));
+        item.cache_requests = requests.clone();
+        apply_upload_policy(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            SnapshotUploadPolicy::default(),
+        );
+        prepare_cache_observations(&mut item, Some(&prior));
+        item
+    });
+    assert_eq!(plain.tool_usage.as_ref().unwrap()[0].name, "Read");
+    let rows = hidden.tool_usage.as_ref().unwrap();
+    assert!(rows[0].name != shaped && rows[0].count == 3);
+    assert_eq!(hidden.cache_observations, plain.cache_observations);
+    assert_eq!(hidden.cache_observations_state.as_ref(), Some(&prior));
+    assert_eq!(plain.cache_observations_state.as_ref(), Some(&prior));
+    let wire = hidden.cache_observations.as_ref().unwrap();
+    assert_eq!((upserted(wire), retracted(wire)), (colds(0..2), 0));
+}
+
 #[test]
 fn over_cap_duplicates_and_out_of_order_times_keep_session_order() {
     let requests = session("", 65);
@@ -339,6 +374,91 @@ fn large_accepted_prior_small_replacements_validate_actual_merge_after_every_tri
     assert_eq!(state, cache_state_from_patch(Some(&prior), &wire).unwrap());
     for row in prior["observations"].as_array().unwrap() {
         assert!(state["observations"].as_array().unwrap().contains(row));
+    }
+}
+
+/// What a receiver that keeps the rows that fit returns: each row is added to
+/// the ones it holds if the list stays within the limits, else left out.
+fn returned(rows: &[cache_observations::Observation]) -> Value {
+    let mut kept = Vec::new();
+    for row in rows {
+        kept.push(row.clone());
+        let mut list = partial(Vec::new());
+        list.omitted_observation_count = None;
+        list.operations = partial(kept.clone()).operations;
+        if !cache_state_within_limits(&cache_state_from_patch(None, &list).unwrap()) {
+            kept.pop();
+        }
+    }
+    let mut list = partial(kept);
+    list.omitted_observation_count = None;
+    cache_state_from_echo(&cache_state_from_patch(None, &list).unwrap()).unwrap()
+}
+
+/// [behaviour] A list that never fits settles from the list the receiver
+/// returned: one upload states how many rows are left out, and after it the
+/// same session makes the same body. This holds for the row limit, for the
+/// byte limit, and for a longer version of a row that no longer fits.
+#[test]
+fn a_returned_list_that_is_full_settles_after_one_upload() {
+    let all = rows(&cache_wire("s", &session("", MAX_ROWS + 30), true));
+    let large = all[..90]
+        .iter()
+        .map(|row| large_row(row.clone(), 32))
+        .collect::<Vec<_>>();
+    // The receiver holds later rows than the ones this file starts with.
+    let mut by_rows = all[20..].to_vec();
+    by_rows.extend_from_slice(&all[..20]);
+    let mut by_bytes = large[10..].to_vec();
+    by_bytes.extend_from_slice(&large[..10]);
+    let mut older_version = vec![all[0].clone()];
+    older_version.extend_from_slice(&large[1..]);
+    for (label, desired, held) in [
+        ("rows", &all, by_rows),
+        ("bytes", &large, by_bytes),
+        ("longer version", &large, older_version),
+    ] {
+        let returned = returned(&held);
+        let kept = returned["observations"].as_array().unwrap().len();
+        assert!(kept < desired.len(), "{label}");
+        let project = |prior: &Value| {
+            let mut item = crate::snapshots::tests::sample_session_artifact_item();
+            let mut list = partial(desired.clone());
+            (list.coverage, list.omitted_observation_count) = ("complete".into(), None);
+            item.cache_observations = Some(list);
+            prepare_cache_observations(&mut item, Some(prior));
+            assert!(item.cache_observations.as_ref().unwrap().validate());
+            item
+        };
+        let first = project(&returned);
+        let state = first.cache_observations_state.as_ref().unwrap();
+        assert!(
+            first
+                .cache_observations
+                .as_ref()
+                .unwrap()
+                .operations
+                .is_empty(),
+            "{label}"
+        );
+        assert_eq!(state["observations"], returned["observations"], "{label}");
+        assert_eq!(state["coverage"], "partial", "{label}");
+        assert_eq!(
+            state["omitted_observation_count"],
+            json!(desired.len() - kept),
+            "{label}"
+        );
+        let second = project(state);
+        assert_eq!(
+            second.cache_observations_state.as_ref(),
+            Some(state),
+            "{label}"
+        );
+        assert_eq!(
+            snapshot_upload_body_witness(&second),
+            snapshot_upload_body_witness(&first),
+            "{label}"
+        );
     }
 }
 

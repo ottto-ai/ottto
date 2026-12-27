@@ -1,6 +1,8 @@
 //! move snapshot upload calls into upload.
 
 use super::anyhow;
+use crate::snapshot_client::{settled_cache_state_echo, SnapshotBatchResponse};
+use crate::snapshots::snapshot_upload_body_witness_with_cache_state;
 
 use super::conflict_probe_after;
 use super::current_unix_seconds;
@@ -35,6 +37,7 @@ use super::SNAPSHOT_BATCH_LIMIT;
 use super::SNAPSHOT_BATCH_MAX_BYTES;
 use super::SNAPSHOT_INPLACE_RETRY_LIMIT;
 use super::SNAPSHOT_INPLACE_RETRY_WAIT_BUDGET;
+use crate::snapshot_client::UploadShedCode;
 
 impl std::error::Error for SnapshotBatchPreflightRejected {}
 
@@ -132,7 +135,7 @@ pub(super) fn bootstrap_cache_heads_with_budget(
                 |_| 0,
                 |_| None,
                 inplace_retry,
-                |items| upload(items, enforce_head_cas),
+                |items| upload(items, enforce_head_cas).map_err(ordinary_pacing),
                 |progress| persist(progress),
             )?;
             match outcome {
@@ -161,6 +164,15 @@ pub(super) fn bootstrap_cache_heads_with_budget(
         progress.finish_reason_reoffers(&leased, shed, poison_scope);
     }
     result
+}
+
+/// A busy probe does not pause the source, so its body keeps the ordinary
+/// wait: only the pause makes the backend's short time safe.
+fn ordinary_pacing(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(shed) = error.downcast_mut::<UploadShed>() {
+        shed.code = shed.code.filter(|code| *code != UploadShedCode::IngestBusy);
+    }
+    error
 }
 
 pub(super) fn cache_head_probe(item: &SnapshotItem) -> SnapshotItem {
@@ -402,6 +414,18 @@ pub(super) fn prepare_snapshot_cache_for_upload(
         snapshot,
         progress.accepted_cache_states.get(&key),
     );
+    // An owed answer without a saved state cannot tell which rows the receiver
+    // holds. A partial list merges onto them, so it could pass the state bounds
+    // there and refuse the whole body. It goes without rows: the receiver keeps
+    // its own and returns them, and the next upload is prepared against them.
+    if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
+        patch.coverage == "partial"
+            && progress.head_conflict_challenges.contains_key(&key)
+            && !progress.accepted_cache_states.contains_key(&key)
+    }) {
+        *patch = crate::snapshots::cache_observations::CacheObservations::partial(None);
+        snapshot.cache_observations_state = crate::snapshots::cache_state_from_patch(None, patch);
+    }
 }
 
 /// Reserve growth from the ACKed cache predecessor without changing the local
@@ -456,7 +480,8 @@ pub(super) fn snapshot_upload_batch_class(snapshot: &SnapshotItem) -> u8 {
 /// body itself, its fingerprint and its witness are unchanged.
 /// `replacement_owed` (negotiated, real-Full session) may also mark the patch
 /// a full replacement when no local cache state exists: that patch already
-/// completes from empty, so only the receiver's predecessor changes.
+/// completes from empty, so only the receiver's predecessor changes. Only a
+/// complete list replaces; a partial one merges onto the receiver's rows.
 pub(super) fn attach_head_conflict_answers(
     snapshots: &mut [SnapshotItem],
     progress: &SnapshotUploadProgress,
@@ -493,6 +518,7 @@ pub(super) fn attach_head_conflict_answers(
         ));
         if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
             replacement_owed(&key)
+                && patch.coverage == "complete"
                 && !progress.accepted_cache_states.contains_key(&key)
                 && patch.operations.iter().all(|operation| {
                     matches!(operation, crate::snapshots::cache_observations::Operation::Upsert { observation }
@@ -933,18 +959,30 @@ where
                 || error.downcast_ref::<SnapshotAckRejected>().is_some()
         })
     {
-        let mut retry_attempted = false;
+        let busy_until = response.as_ref().err().and_then(|error| {
+            let shed = error.downcast_ref::<UploadShed>()?;
+            (shed.code == Some(UploadShedCode::IngestBusy))
+                .then(|| current_unix_seconds() + shed_backoff(shed.retry_after).as_secs())
+        });
+        let mut retries = 0;
         for index in indices {
             let fp = fingerprint(&items[*index]);
             if progress.active_quarantine_retries.contains(fp)
                 && progress.quarantined_fingerprints.contains_key(fp)
             {
-                progress.pace_retry(fp);
-                retry_attempted = true;
+                progress.pace_retry(fp, busy_until);
+                retries += 1;
             }
         }
-        if retry_attempted {
+        if retries > 0 {
             persist(progress)?;
+            if busy_until.is_some() {
+                crate::local_resource_diagnostics::traversal_point(
+                    "quarantine_retry",
+                    poison_scope,
+                    &serde_json::json!({"reason": "busy_again", "count": retries}),
+                );
+            }
         }
     }
     let response = response?;
@@ -1276,6 +1314,57 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
     let mut length = SnapshotPackingLength { bytes: 0 };
     serde_json::to_writer(&mut length, item)?;
     Ok(length.bytes)
+}
+
+/// Every session upload goes through here (`finish_sync_source`). A session
+/// goes up with one shared server name for each connector that its log knows
+/// only by an id. Only the sent copy changes: the session as read, its
+/// fingerprint and what this Mac keeps about it have the logged name, so a
+/// settled session is not sent again for the name it goes up under. If an
+/// update renames tools between a session's two head probes, the second can
+/// conflict; a successful retry then sends both probes once more. A session
+/// whose last answer was lost before the update can need one more full send.
+///
+/// The server answers with the digest of the body it stored. For a renamed
+/// session the answer returns with the digest which that body has under the
+/// logged name: the caller compares and keeps digests of the session as read.
+pub(super) fn send_named(
+    request: &SnapshotBatchRequest<&SnapshotItem>,
+    send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>) -> Result<SnapshotBatchResponse>,
+) -> Result<SnapshotBatchResponse> {
+    let source = SnapshotSource::from_api_slug(&request.source);
+    if !source.is_some_and(SnapshotSource::names_connectors_by_id) {
+        return send(request);
+    }
+    let named = crate::upload_policy::name_connectors;
+    let sent: Vec<(usize, SnapshotItem)> = request
+        .snapshots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, named(item)?)))
+        .collect();
+    if sent.is_empty() {
+        return send(request);
+    }
+    let mut response = send(&request_with_replacements(request, &sent))?;
+    let stored = response.accepted_entities.iter_mut();
+    for reference in stored.chain(&mut response.unchanged_entities) {
+        let Some((index, copy)) = sent.iter().find(|(_, copy)| {
+            copy.source_session_id == reference.source_session_id
+                && copy.snapshot_fingerprint == reference.snapshot_fingerprint
+        }) else {
+            continue;
+        };
+        if reference.body_witness_digest.is_none() {
+            continue;
+        }
+        let item = request.snapshots[*index];
+        let digest = settled_cache_state_echo(reference, copy)
+            .and_then(|state| snapshot_upload_body_witness_with_cache_state(item, &state))
+            .unwrap_or_else(|| snapshot_upload_body_witness(item));
+        reference.body_witness_digest = Some(digest);
+    }
+    Ok(response)
 }
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in
@@ -2013,3 +2102,6 @@ where
         Ok(ResumableUploadResult::Completed)
     }
 }
+
+#[cfg(test)]
+mod tests;

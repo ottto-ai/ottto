@@ -25,6 +25,7 @@ fn hint(name: &str, day: i64) -> Hint {
         destination: name.to_owned(),
         at: day * DAY * 1_000_000,
         labels_on_since: Some(0),
+        names_first_day: Some(super::super::upload::ALL_DAYS),
         ..Default::default()
     }
 }
@@ -225,6 +226,7 @@ fn response(changed: &str, labels: Value) -> Hint {
         "session_titles_enabled":true, "workspace_labels_enabled":true,
         "context_composition_session_days_contract":"context_composition_session_days:v2",
         "window_counts_changed_at":changed, "window_labels_on_since":labels,
+        "names_first_day_state":"every_day", "names_first_day":null,
     }))
     .unwrap();
     FetchedHint::from_response(decoded, || Ok(Some("a".into())))
@@ -262,26 +264,27 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     );
 }
 
+const BOUNDARY: i64 = 10 * DAY * 1_000_000 + 1_000_000_001;
+
 #[test]
 fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
     // The server boundary is one nanosecond later than local confirmation.
-    deferred_read(
-        "1970-01-11T00:00:01.000000001Z",
-        10 * DAY * 1_000_000 + 1_000_000_000,
-    );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-11T00:00:01.000000001Z", BOUNDARY - 1, began);
+    }
 }
 
 #[test]
 fn five_minute_fast_clock_masks_off_period_but_keeps_names_after_confirmation() {
     // The server switches on at 23:55:01. The Mac already wrote before_tool
     // at 00:00:01, one nanosecond before seeing that change at 00:00:01.000000001.
-    deferred_read(
-        "1970-01-10T23:55:01.000000001Z",
-        10 * DAY * 1_000_000 + 1_000_000_001,
-    );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-10T23:55:01.000000001Z", BOUNDARY, began);
+    }
 }
 
-fn deferred_read(server_since: &str, confirmed: i64) {
+/// `began` is when counting began, 0 when that is not known.
+fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
     let born = 10 * DAY * 1_000_000;
@@ -307,13 +310,9 @@ fn deferred_read(server_since: &str, confirmed: i64) {
     );
     index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
     assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(born));
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
         // Each subsequent request must grow to credit the preceding call.
         for (name, at, input) in [
@@ -459,7 +458,6 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
         assert_eq!(gate.labels_confirmed_at, Some(fast));
         assert_deferred_names(
             gate,
-            corrected,
             "1970-01-11T08:04:00Z",
             "1970-01-11T08:05:30Z",
             "1970-01-11T08:06:00Z",
@@ -490,7 +488,6 @@ fn first_install_uses_local_time_even_far_ahead_or_behind() {
         assert_eq!(gate.since_nanos, now);
         assert_deferred_names(
             gate,
-            now + 1,
             "1970-01-11T11:59:59Z",
             "1970-01-11T12:00:01Z",
             "1970-01-11T12:00:02Z",
@@ -503,7 +500,6 @@ fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
     use super::super::harvest::begin_run;
     let start = server_nanos("1970-01-11T07:58:00Z").unwrap();
     let corrected = server_nanos("1970-01-11T08:02:00Z").unwrap();
-    let born = server_nanos("1970-01-11T08:04:00Z").unwrap();
     let fast = server_nanos("1970-01-11T08:30:00.000000001Z").unwrap();
     for next_pass in [false, true] {
         let dir = ScratchDir::new("first-correction");
@@ -556,11 +552,10 @@ fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
         assert!(!stats.windows.contains_key("clock_recovered"));
         assert_eq!(saved_mark(&dir), fast);
         assert_eq!(gate.labels_confirmed_at, Some(fast));
-        assert!(born > gate.since_nanos);
-        // The file and its 08:30 line predate confirmation on the fast clock.
+        assert_eq!(gate.since_nanos, fast);
+        // The 08:30 line predates confirmation on the fast clock.
         assert_deferred_names(
             gate,
-            born,
             "1970-01-11T08:30:00Z",
             "1970-01-11T08:30:01Z",
             "1970-01-11T08:30:02Z",
@@ -633,6 +628,37 @@ fn missing_install_recovers_from_counting_index_without_any_scopes() {
     }
 }
 
+/// [behaviour] A lost install record is made again only by an answer that
+/// allows counting. The new epoch counts new work and imports no history.
+#[test]
+fn a_lost_record_is_made_again_and_counts_from_now() {
+    let on = hint("a", 12);
+    let dir = clock_state(on.at);
+    let path = install_path(&dir, SOURCE.label());
+    let before = refresh_at(&dir, SOURCE, on.at, on.clone());
+    fs::remove_file(&path).unwrap();
+
+    let nothing = FetchedHint::default();
+    let closed = refresh_at(&dir, SOURCE, on.at, nothing);
+    assert!(closed.era.is_none() && !closed.counting());
+    refresh_at(&dir, SOURCE, on.at, Hint::default());
+    assert!(!path.exists());
+
+    let mut stats = SourceStats::default();
+    let gate = refresh_with_stats(&dir, SOURCE, on.at, on.clone(), &mut stats);
+    assert_eq!(stats.windows["record_remade"], 1);
+    assert!(gate.counting() && gate.era != before.era);
+    let mut stats = SourceStats::default();
+    let again = refresh_with_stats(&dir, SOURCE, on.at, on.clone(), &mut stats);
+    assert_eq!((again.era, again.epoch), (gate.era, gate.epoch));
+    assert!(!stats.windows.contains_key("record_remade"));
+
+    let (old, new) = (Born(on.at - 1), Born(on.at + 1));
+    for (first, start) in [(FirstRead::Imported, 30), (old, 30), (new, 0)] {
+        assert_eq!(names::start_in(&again, Some(first)), start);
+    }
+}
+
 #[test]
 fn missing_install_and_index_recover_when_peer_checkpoints_survive() {
     let mut e = Example::new(|_| {});
@@ -675,7 +701,6 @@ fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
         assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
         assert_deferred_names(
             gate,
-            now,
             "1970-01-11T08:04:00Z",
             "1970-01-12T08:02:01Z",
             "1970-01-12T08:02:02Z",
@@ -727,7 +752,6 @@ fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
         );
         assert_deferred_names(
             gate,
-            now,
             "1970-01-11T08:04:00Z",
             "1970-01-12T08:02:01Z",
             "1970-01-12T08:02:02Z",
@@ -741,6 +765,9 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
     let now = on.at;
     let dir = clock_state(now);
     let path = dir.join(CLOCK_FILE);
+    let mut off = on.clone();
+    off.labels_on_since = None;
+    refresh_at(&dir, SOURCE, now, off);
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
     let gate = refresh_at(&dir, SOURCE, now, on.clone());
@@ -772,7 +799,10 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert_eq!(out.counter_labels(&state, Some(instant(now + 2))), readable);
+            assert_eq!(
+                out.counter_labels(&mut state, Some(instant(now + 2))),
+                readable
+            );
         });
     }
 }
@@ -833,17 +863,10 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             index.gate.labels_confirmed_at,
             (source == SOURCE).then_some(now)
         );
-        let mut state = ParseState {
-            session: "session".into(),
-            ..Default::default()
-        };
-        let first = Some(Born(now + 2));
-        index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, first, 1, 100)
-            .unwrap();
+        let mut state = names::open(&mut index, Born(clock_limit(now)));
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert!(!out.counter_labels(&state, Some(instant(now + 3))));
+            assert!(!out.counter_labels(&mut state, Some(instant(now + 3))));
         });
     }
     let next = refresh_at(&dir, Source::Codex, now + 4, on);
@@ -914,7 +937,6 @@ fn stale_hint_cannot_lower_the_other_products_confirmation() {
     assert_eq!(saved_mark(&dir), fast);
     assert_deferred_names(
         gate,
-        now,
         "1970-01-12T08:00:00Z",
         "1970-01-12T08:01:30Z",
         "1970-01-12T08:02:00Z",
@@ -948,23 +970,26 @@ fn backward_correction_before_confirmation_masks_deferred_name() {
     assert_eq!(gate.labels_confirmed_at, Some(fast));
     assert_deferred_names(
         gate,
-        noon,
         "1970-01-11T12:05:00Z",
         "1970-01-11T12:05:30Z",
         "1970-01-11T12:06:00Z",
     );
 }
 
-fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last: &str) {
+fn assert_deferred_names(gate: Gate, before: &str, after: &str, last: &str) {
+    let began = OffsetDateTime::parse(after, &Rfc3339).unwrap();
+    for began in [0, began.unix_timestamp_nanos() as i64] {
+        names_from_after(gate.clone(), began, [before, after, last]);
+    }
+}
+
+fn names_from_after(gate: Gate, began: i64, [before, after, last]: [&str; 3]) {
     let mut index = Index::new(0);
     index.gate = gate;
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let first = Born(index.gate.since_nanos);
+    let mut state = names::open(&mut index, first);
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
         for (name, at, input) in [
             ("before_tool", before, 100),
@@ -1010,20 +1035,17 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(tomorrow));
+    assert_eq!(index.gate.since_nanos, tomorrow);
+    assert_eq!(
+        state.counts[0].names_since,
+        Some(index.gate.since_nanos.into())
+    );
+    // When counting began is not known: from the confirmation on.
+    index.gate.since_nanos = 0;
+    state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
-        let visible = |at: i64| {
-            out.counter_labels(
-                &state,
-                OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok(),
-            )
-        };
+        let mut visible = |at| out.counter_labels(&mut state, Some(instant(at)));
         assert!(!visible(tomorrow - 1));
         assert!(visible(later));
     });
@@ -1200,7 +1222,7 @@ fn switch_keeps_b_debt() {
 }
 
 #[test]
-fn logout_erases_only_its_destination_through_last_commit() {
+fn a_recorded_discard_covers_only_its_destination_through_last_commit() {
     let (mut index, mut s) = counted();
     let mut b = s.counts[0].clone();
     b.destination = "b".into();
@@ -1328,7 +1350,7 @@ fn clock_back_between_passes_keeps_unsent_units() {
 fn withheld_tools_merge_after_masking() {
     let (_, mut state) = enabled();
     state.counts[0].withheld = true;
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(OffsetDateTime::UNIX_EPOCH))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(OffsetDateTime::UNIX_EPOCH))));
     let mut sums = DaySums::default();
     for name in ["alpha", "beta"] {
         let mut cells = [0; 11];
@@ -1415,14 +1437,26 @@ pub(super) fn body_prepared(run: &Run) {
 
 // Apply the durable logout transition without touching any real account.
 pub(in crate::context_composition::v2) fn logout(dir: &Path) {
-    let _guard =
-        credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
+    drop(credential_change(dir, false, ADMISSION_LIMIT).unwrap());
+}
+
+// The mark that a logout in an earlier version left. It still counts.
+pub(in crate::context_composition::v2) fn discarding_logout(dir: &Path) {
+    for source in [Source::Claude, Source::Codex] {
+        let path = install_path(dir, source.label());
+        if let Ok(Some(mut saved)) = read_json::<InstallRecord>(&path) {
+            let epoch = saved.gate.epoch;
+            saved.gate.erased_through.insert("a".into(), epoch);
+            write_json(&path, &saved).unwrap();
+        }
+    }
+    logout(dir);
 }
 
 // Both durable steps of an account change, without touching any real account.
 pub(in crate::context_composition::v2) fn change_account(dir: &Path) {
     for resumed_only in [false, true] {
-        drop(credential_change(dir, false, resumed_only, || Ok(None), ADMISSION_LIMIT).unwrap());
+        drop(credential_change(dir, resumed_only, ADMISSION_LIMIT).unwrap());
     }
 }
 
@@ -1527,6 +1561,8 @@ impl Uploader for Relay {
 }
 
 struct Example {
+    /// The first day that may go.
+    start: Option<aggregate::Day>,
     _support: ScratchDir,
     dir: PathBuf,
     index: Index,
@@ -1588,6 +1624,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            start: None,
             handed: Handed::default(),
         }
     }
@@ -1622,7 +1659,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
-            start: None,
+            start: self.start,
         };
         let mut stats = SourceStats {
             cut,
@@ -1689,7 +1726,7 @@ fn logout_after_commit_sends_nothing_for_a() {
 }
 
 #[test]
-fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
+fn logout_counts_an_admission_timeout_and_ends_the_pass() {
     let mut e = Example::new(|_| {});
     // A separate open file description simulates another process.
     let path = admission_path(&e.dir).unwrap();
@@ -1699,7 +1736,7 @@ fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let before = ADMISSION_FAILED.load(Ordering::Relaxed);
     let limit = Duration::from_millis(50);
     let start = Instant::now();
-    drop(credential_change(&e.dir, true, false, || Ok(Some("a".into())), limit).unwrap());
+    drop(credential_change(&e.dir, false, limit).unwrap());
     assert!(start.elapsed() >= limit);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
@@ -1707,7 +1744,6 @@ fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let saved = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
         .unwrap()
         .unwrap();
-    assert_eq!(saved.gate.erased_through["a"], 1);
     assert_eq!(saved.gate.epoch, 2);
     assert_eq!(e.run(false).windows["fenced"], 1);
     assert!(e.relay.bodies.is_empty());
@@ -1728,14 +1764,11 @@ fn logout_drains_both_the_replacement_and_the_displaced_lock() {
             replacement.lock_shared().unwrap();
         }
         let limit = Duration::from_millis(50);
-        // Exercise logout on the replacement and both switch fences on the old file.
-        for (erase, resumed_only) in [(hold_replacement, false), (false, true)] {
+        // Both fences of a switch; a logout is the first one.
+        for resumed_only in [false, true] {
             let before = ADMISSION_FAILED.load(Ordering::Relaxed);
             let start = Instant::now();
-            drop(
-                credential_change(&e.dir, erase, resumed_only, || Ok(Some("a".into())), limit)
-                    .unwrap(),
-            );
+            drop(credential_change(&e.dir, resumed_only, limit).unwrap());
             assert!(start.elapsed() >= limit);
             assert!(start.elapsed() < Duration::from_secs(5));
             assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
@@ -1834,7 +1867,6 @@ fn paused_logout(attempt: u32) {
                     .unwrap()
                     .unwrap();
                 if saved.gate.epoch == 2 {
-                    assert_eq!(saved.gate.erased_through["a"], 1);
                     break;
                 }
                 assert!(Instant::now() < until);
@@ -2120,7 +2152,7 @@ fn detail_lists_resume_when_sending_off() {
         assert!(example.pass(true));
         assert!(!example.pass(true));
         if erase {
-            logout(&example.dir);
+            discarding_logout(&example.dir);
         } else {
             example.relay.live = Some(Hint::default());
         }
@@ -2258,15 +2290,19 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod answers;
+mod file_costs;
+mod file_forms;
 mod file_reads;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;
+mod names;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;
 mod token_types;
 mod vectors;
+mod waiting_day;
 mod write_bytes;
 
 fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
@@ -2284,12 +2320,12 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
 }
 
 #[test]
-fn logout_covers_unreadable_manifest_and_reset_preserves_gate() {
+fn a_recorded_discard_covers_unreadable_manifest_and_reset_preserves_gate() {
     let mut e = Example::new(|_| {});
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"{").unwrap();
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     std::fs::write(&path, bytes).unwrap();
     install(&e.dir, SOURCE, 1234, true).unwrap();
     let record = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
@@ -2345,9 +2381,9 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
 }
 
 #[test]
-fn logout_preserves_second_destination_debt() {
+fn a_recorded_discard_preserves_second_destination_debt() {
     let mut e = Example::new(|r| r.destination = "b".into());
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     e.pass(true);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
@@ -2422,7 +2458,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
     // Even a timestamp ahead of confirmation cannot make the skipped bytes eligible.
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(instant(born + 2)))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(instant(born + 2)))));
     let mut fresh = ParseState {
         session: "new".into(),
         ..Default::default()
@@ -2850,7 +2886,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .insert("call".into(), "Skill/demo".into());
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
-    logout(&e.dir);
+    discarding_logout(&e.dir);
     let run = Run {
         roster: None,
         clock: &Default::default(),
@@ -2925,7 +2961,7 @@ fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
     let path = install_path(&e.dir, SOURCE.label());
     let before = CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed);
     let mut attempts = 0;
-    update_install(&path, true, false, Some("a"), |_, _| {
+    update_install(&path, false, |_, _| {
         attempts += 1;
         Err(std::io::Error::other("storage unavailable"))
     });

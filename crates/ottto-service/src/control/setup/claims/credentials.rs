@@ -4,10 +4,8 @@ use crate::control::api_url_with_base;
 use crate::control::backend_get_agent_read_json;
 use crate::control::backend_get_json;
 use crate::control::backend_post_json;
-use crate::control::backend_post_json_with_timeout;
 use crate::control::backend_response_unexpected;
 use crate::control::constant_work_eq;
-use crate::control::current_millis;
 use crate::control::default_prior_device_path;
 use crate::control::history_now;
 use crate::control::history_stores;
@@ -20,14 +18,12 @@ use crate::control::remember_revocation_receipt;
 use crate::control::same_backend;
 use crate::control::secret_sha256;
 use crate::control::setup_run_binding_matches;
-use crate::control::source_slug;
 use crate::control::stage_local_release;
 #[cfg(test)]
 use crate::control::tests;
 use crate::control::validate_pending_candidate_secret;
 use crate::control::validate_pending_prior_credential_binding;
 use crate::control::validated_api_base_url;
-use crate::control::wait_for_setup_run_verification_with_base_timeout;
 use crate::control::ControlTokenStore;
 use crate::control::DeviceCredentialConfirmationApiResponse;
 use crate::control::DeviceCredentialPreparationApiResponse;
@@ -60,11 +56,7 @@ use crate::control::RefreshedSetupRunToken;
 use crate::control::SetupRunCredentials;
 use crate::control::SetupRunDisconnectResponse;
 use crate::control::SetupRunRefreshResponse;
-use crate::control::SetupRunVerificationFilters;
-use crate::control::SetupRunVerificationResponse;
-use crate::control::SetupVerificationTimeouts;
 use crate::control::Sha256;
-use crate::control::SourceKind;
 use crate::control::TokenStoreError;
 use crate::control::BACKEND_REQUEST_TIMEOUT;
 use crate::control::DEVICE_CREDENTIAL_PREPARATION_CAPABILITY;
@@ -75,9 +67,6 @@ use crate::control::OTTTO_RELAY_DEVICE_SECRET_ACCOUNT;
 use crate::control::OTTTO_SETUP_RUN_TOKEN_ACCOUNT;
 use crate::control::OWNER_RETURN_CREDENTIAL_SCHEMA_VERSION;
 use crate::control::PENDING_DEVICE_CREDENTIAL_SCHEMA_VERSION;
-use crate::control::SETUP_VERIFICATION_HTTP_TIMEOUT;
-use crate::control::SETUP_VERIFICATION_MARKER_HTTP_TIMEOUT;
-use crate::control::VERIFICATION_WAIT_TIMEOUT;
 
 pub(in crate::control) fn supported_pending_credential_schema(version: u16) -> bool {
     matches!(
@@ -602,98 +591,6 @@ fn disconnect_setup_run_local_client(
         history_now(),
     );
     Ok(response)
-}
-
-/// Call `wait_for_setup_run_verification_with_base` with one transparent
-/// retry on 401: refresh the companion token via device-secret auth, then
-/// re-issue the verify call with the new token. Other errors pass through.
-pub(in crate::control) fn wait_for_verification_with_refresh_mut(
-    api_base_url: &str,
-    credentials: &mut SetupRunCredentials,
-    source: &SourceKind,
-    smoke_after: &str,
-) -> Result<SetupRunVerificationResponse, LocalApiError> {
-    wait_for_setup_run_verification_with_refresh_mut(
-        api_base_url,
-        credentials,
-        source,
-        smoke_after,
-        None,
-    )
-}
-
-fn wait_for_setup_run_verification_with_refresh_mut(
-    api_base_url: &str,
-    credentials: &mut SetupRunCredentials,
-    source: &SourceKind,
-    smoke_after: &str,
-    filters: Option<&SetupRunVerificationFilters>,
-) -> Result<SetupRunVerificationResponse, LocalApiError> {
-    wait_for_setup_run_verification_with_refresh_mut_timeout(
-        api_base_url,
-        credentials,
-        source,
-        smoke_after,
-        filters,
-        SetupVerificationTimeouts {
-            wait: VERIFICATION_WAIT_TIMEOUT,
-            request: SETUP_VERIFICATION_HTTP_TIMEOUT,
-        },
-    )
-}
-
-pub(in crate::control) fn wait_for_setup_run_verification_with_refresh_mut_timeout(
-    api_base_url: &str,
-    credentials: &mut SetupRunCredentials,
-    source: &SourceKind,
-    smoke_after: &str,
-    filters: Option<&SetupRunVerificationFilters>,
-    timeouts: SetupVerificationTimeouts,
-) -> Result<SetupRunVerificationResponse, LocalApiError> {
-    setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
-        wait_for_setup_run_verification_with_base_timeout(
-            api_base_url,
-            active,
-            token,
-            source,
-            smoke_after,
-            filters,
-            timeouts,
-        )
-    })
-}
-
-pub(in crate::control) fn emit_setup_run_fast_verification_marker_with_refresh_mut(
-    api_base_url: &str,
-    credentials: &mut SetupRunCredentials,
-    source: &SourceKind,
-    flow: &str,
-) -> Result<String, LocalApiError> {
-    let marker_id = format!("m3-{}-{}", source_slug(source), current_millis());
-    let body = json!({
-        "source": source_slug(source),
-        "marker_id": marker_id,
-        "details": {
-            "flow": flow,
-            "client": OTTTO_CLIENT_NAME,
-        },
-    });
-    setup_run_request_with_refresh_mut(api_base_url, credentials, |active, token| {
-        let url = api_url_with_base(
-            api_base_url,
-            &format!(
-                "/api/v1/setup-runs/{}/local-client/verification-marker",
-                active.setup_run_id
-            ),
-        );
-        let _: serde_json::Value = backend_post_json_with_timeout(
-            &url,
-            &body,
-            &[("X-Ottto-Setup-Run-Token", token)],
-            SETUP_VERIFICATION_MARKER_HTTP_TIMEOUT,
-        )?;
-        Ok(marker_id.clone())
-    })
 }
 
 pub(in crate::control) fn prepare_telemetry_device_registration(

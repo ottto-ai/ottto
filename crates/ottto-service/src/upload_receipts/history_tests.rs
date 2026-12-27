@@ -1,7 +1,7 @@
 use super::*;
 use crate::snapshots::state_v2::sqlite_sidecar as sidecar;
 use crate::snapshots::state_v2::upload_history::{
-    CLOUD_QUERIES_FOR_TEST, MMAP_BYTES_FOR_TEST, QUERIES_FOR_TEST, RETENTION_NS,
+    MMAP_BYTES_FOR_TEST, QUERIES_FOR_TEST, RETENTION_NS,
 };
 use crate::test_scratch::ScratchDir;
 use std::os::fd::AsRawFd;
@@ -608,23 +608,34 @@ const CHECKPOINT_DIGEST: [u8; 32] = [9; 32];
 const CHECKPOINT_DATE: &str = "2026-11-11";
 const CHECKPOINT_TIME: i64 = 1_800_000_000;
 
-fn assert_cloud_checkpoint(store: &mut Store, key: &str, head: &str) {
-    assert_eq!(
-        store
-            .cloud_read_acks(&CHECKPOINT_SCOPE, &[key], CHECKPOINT_TIME)
-            .unwrap()[key],
-        CloudAck {
-            digest: CHECKPOINT_DIGEST,
-            head_etag: Some(head.into()),
-        }
-    );
-    assert_eq!(
-        store
-            .cloud_crawl_completed_date(&CHECKPOINT_SCOPE)
-            .unwrap()
-            .as_deref(),
-        Some(CHECKPOINT_DATE)
-    );
+/// Every row of the two tables earlier versions wrote.
+fn cloud_rows(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare("SELECT hex(scope_key)||'|'||entity_key||'|'||hex(semantic_digest)||'|'||ifnull(head_etag,'')||'|'||acked_at_unix||'|'||expires_at_unix FROM cloud_task_acks UNION ALL SELECT hex(scope_key)||'|'||ifnull(crawl_completed_date,'') FROM cloud_collector_state")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn insert_cloud_rows(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO cloud_task_acks(scope_key,entity_key,semantic_digest,head_etag,acked_at_unix,expires_at_unix) VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![
+            &CHECKPOINT_SCOPE[..],
+            format!("hmac-sha256:{}", "ab".repeat(32)),
+            &CHECKPOINT_DIGEST[..],
+            "c".repeat(64),
+            CHECKPOINT_TIME,
+            CHECKPOINT_TIME + 30 * 24 * 60 * 60,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cloud_collector_state(scope_key,crawl_completed_date) VALUES(?1,?2)",
+        rusqlite::params![&CHECKPOINT_SCOPE[..], CHECKPOINT_DATE],
+    )
+    .unwrap();
 }
 
 // These release fixtures cover the v1 plain JSON representation. Freeze the
@@ -721,12 +732,6 @@ fn objects(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
     .unwrap()
 }
 
-fn receipt_objects(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
-    let mut all = objects(conn);
-    all.retain(|(_, name, _)| !name.starts_with("cloud_"));
-    all
-}
-
 /// Every stored receipt column, exactly, in append order.
 fn raw_receipts(conn: &rusqlite::Connection) -> Vec<String> {
     conn.prepare("SELECT seq||'|'||uploaded_at_ns||'|'||source||'|'||entity_count||'|'||value_version||'|'||hex(value_digest)||'|'||hex(row_checksum)||'|'||hex(value) FROM upload_history ORDER BY seq")
@@ -737,7 +742,7 @@ fn raw_receipts(conn: &rusqlite::Connection) -> Vec<String> {
         .unwrap()
 }
 
-/// [behaviour] A new file is `user_version` 1 with the receipt and cloud tables.
+/// [behaviour] A new file is `user_version` 1 with the receipt tables.
 #[test]
 fn fresh_history_is_version_one_with_every_table() {
     let dir = temp_dir();
@@ -750,9 +755,6 @@ fn fresh_history_is_version_one_with_every_table() {
     assert_eq!(
         names,
         [
-            "cloud_collector_state",
-            "cloud_task_acks",
-            "cloud_task_acks_expiry",
             "ring_imported",
             "upload_history",
             "upload_history_at",
@@ -762,10 +764,9 @@ fn fresh_history_is_version_one_with_every_table() {
 }
 
 /// [regress] A version-1 file a released build wrote (receipt tables only)
-/// gains the cloud tables at open without a version change; its receipt rows
-/// and definitions stay byte-identical, and the cloud cache works on it.
+/// opens without a change: same version, definitions and receipt rows.
 #[test]
-fn released_version_one_history_gains_cloud_tables_and_keeps_its_version() {
+fn released_version_one_history_opens_unchanged() {
     let donor = temp_dir();
     {
         let mut store = open(&donor);
@@ -811,79 +812,26 @@ fn released_version_one_history_gains_cloud_tables_and_keeps_its_version() {
     };
     assert_eq!(old_rows.len(), 2);
 
-    let mut store = open(&dir);
-    let conn = store.conn_for_test();
-    assert_eq!(user_version(conn), 1);
-    assert_eq!(raw_receipts(conn), old_rows);
-    assert_eq!(receipt_objects(conn), old_objects);
     let fresh = temp_dir();
-    assert_eq!(receipt_objects(open(&fresh).conn_for_test()), old_objects);
-    assert_eq!(objects(conn).len(), old_objects.len() + 3);
-    assert_eq!(all(&store).len(), 2);
-
-    let scope = [7_u8; 32];
-    let other_scope = [8_u8; 32];
-    let key = format!("hmac-sha256:{}", "ab".repeat(32));
-    let etag = "c".repeat(64);
-    let now = 1_800_000_000_i64;
-    store
-        .cloud_commit(
-            &scope,
-            &[CloudAckWrite {
-                entity_key: &key,
-                digest: [1; 32],
-                head_etag: Some(&etag),
-            }],
-            Some("2026-07-21"),
-            now,
-        )
-        .unwrap();
-    assert_eq!(
-        store.cloud_read_acks(&scope, &[key.as_str()], now).unwrap()[&key],
-        CloudAck {
-            digest: [1; 32],
-            head_etag: Some(etag.clone()),
-        }
-    );
-    assert!(store
-        .cloud_read_acks(&other_scope, &[key.as_str()], now)
-        .unwrap()
-        .is_empty());
-    // Entries expire 30 days after their ACK.
-    assert!(store
-        .cloud_read_acks(&scope, &[key.as_str()], now + 30 * 24 * 60 * 60)
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        store.cloud_crawl_completed_date(&scope).unwrap().as_deref(),
-        Some("2026-07-21")
-    );
-    assert_eq!(all(&store).len(), 2);
-    drop(store);
-
-    // A second open is a no-op: same version, rows and ACKs.
-    let mut store = open(&dir);
-    assert_eq!(user_version(store.conn_for_test()), 1);
-    assert_eq!(raw_receipts(store.conn_for_test()), old_rows);
-    assert_eq!(
-        store
-            .cloud_read_acks(&scope, &[key.as_str()], now)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(raw_receipts(store.conn_for_test()), old_rows);
+    assert_eq!(objects(open(&fresh).conn_for_test()), old_objects);
+    for _ in 0..2 {
+        let store = open(&dir);
+        let conn = store.conn_for_test();
+        assert_eq!(user_version(conn), 1);
+        assert_eq!(raw_receipts(conn), old_rows);
+        assert_eq!(objects(conn), old_objects);
+        assert_eq!(all(&store).len(), 2);
+    }
 }
 
-/// The previously released v1 history already holds both receipts and Cloud state.
+/// [regress] A released v1 history that also holds the two cloud tables keeps
+/// their definitions and rows through an open and an append.
 #[test]
 fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
     use std::os::unix::fs::DirBuilderExt;
 
     let dir = temp_dir();
     let path = history_path(&dir);
-    let key = format!("hmac-sha256:{}", "ab".repeat(32));
-    let head = "c".repeat(64);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir.join("snapshots"))
@@ -894,31 +842,15 @@ fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
         .mode(0o600)
         .open(&path)
         .unwrap();
-    let (seq, old_rows, old_objects) = {
+    let (seq, old_rows, old_objects, old_cloud) = {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL;")
             .unwrap();
         conn.execute_batch(&format!("BEGIN;{OLD_SCHEMA}{RELEASED_CLOUD_SCHEMA}COMMIT;"))
             .unwrap();
         let seq = insert_released_v1_receipt(&conn, T0, 3);
-        conn.execute(
-            "INSERT INTO cloud_task_acks(scope_key,entity_key,semantic_digest,head_etag,acked_at_unix,expires_at_unix) VALUES(?1,?2,?3,?4,?5,?6)",
-            rusqlite::params![
-                &CHECKPOINT_SCOPE[..],
-                key,
-                &CHECKPOINT_DIGEST[..],
-                head,
-                CHECKPOINT_TIME,
-                CHECKPOINT_TIME + 30 * 24 * 60 * 60,
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO cloud_collector_state(scope_key,crawl_completed_date) VALUES(?1,?2)",
-            rusqlite::params![&CHECKPOINT_SCOPE[..], CHECKPOINT_DATE],
-        )
-        .unwrap();
-        (seq, raw_receipts(&conn), objects(&conn))
+        insert_cloud_rows(&conn);
+        (seq, raw_receipts(&conn), objects(&conn), cloud_rows(&conn))
     };
 
     let mut store = open(&dir);
@@ -932,14 +864,11 @@ fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
         all(&store),
         [(next, SourceKind::Pi, 2), (seq, SourceKind::Codex, 3)]
     );
-    assert_cloud_checkpoint(&mut store, &key, &head);
-    assert!(store
-        .cloud_read_acks(&[8; 32], &[key.as_str()], CHECKPOINT_TIME)
-        .unwrap()
-        .is_empty());
     let conn = store.conn_for_test();
     assert_eq!(user_version(conn), 1);
     assert_eq!(objects(conn), old_objects);
+    assert_eq!(old_cloud.len(), 2);
+    assert_eq!(cloud_rows(conn), old_cloud);
     assert_eq!(&raw_receipts(conn)[..1], old_rows.as_slice());
     assert_eq!(read_released_v1_receipts(conn), all(&store));
 }
@@ -950,45 +879,20 @@ fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
 #[test]
 fn version_two_history_returns_to_version_one_and_others_are_refused() {
     let dir = temp_dir();
-    let scope = [5_u8; 32];
-    let key = format!("hmac-sha256:{}", "cd".repeat(32));
-    let now = 1_800_000_000_i64;
-    let rows = {
+    let (rows, cloud) = {
         let mut store = open(&dir);
         store.append(&row(T0, SourceKind::Codex, 3), T0).unwrap();
-        store
-            .cloud_commit(
-                &scope,
-                &[CloudAckWrite {
-                    entity_key: &key,
-                    digest: [4; 32],
-                    head_etag: None,
-                }],
-                Some("2026-11-11"),
-                now,
-            )
-            .unwrap();
-        store
-            .conn_for_test()
-            .execute_batch("PRAGMA user_version=2;")
-            .unwrap();
-        raw_receipts(store.conn_for_test())
+        let conn = store.conn_for_test();
+        conn.execute_batch(RELEASED_CLOUD_SCHEMA).unwrap();
+        insert_cloud_rows(conn);
+        conn.execute_batch("PRAGMA user_version=2;").unwrap();
+        (raw_receipts(conn), cloud_rows(conn))
     };
-    let mut store = open(&dir);
+    let store = open(&dir);
     assert_eq!(user_version(store.conn_for_test()), 1);
     assert_eq!(raw_receipts(store.conn_for_test()), rows);
+    assert_eq!(cloud_rows(store.conn_for_test()), cloud);
     assert_eq!(all(&store).len(), 1);
-    assert_eq!(
-        store.cloud_read_acks(&scope, &[key.as_str()], now).unwrap()[&key],
-        CloudAck {
-            digest: [4; 32],
-            head_etag: None,
-        }
-    );
-    assert_eq!(
-        store.cloud_crawl_completed_date(&scope).unwrap().as_deref(),
-        Some("2026-11-11")
-    );
     assert!(old_build_accepts(user_version(store.conn_for_test())));
 
     store
@@ -1001,12 +905,12 @@ fn version_two_history_returns_to_version_one_and_others_are_refused() {
     assert_eq!(user_version(&conn), 3);
 }
 
-/// [regress] The v0.1.268 reader and append SQL work on a history this build wrote.
+/// [regress] Going back to an earlier version: its open adds the cloud tables
+/// this build does not create, its reader and append SQL work on this build's
+/// rows, and this build then opens the file again.
 #[test]
 fn released_builds_open_and_append_to_a_history_this_build_wrote() {
     let dir = temp_dir();
-    let key = format!("hmac-sha256:{}", "ef".repeat(32));
-    let head = "d".repeat(64);
     let (old, seq, current) = {
         let mut store = open(&dir);
         let old = store
@@ -1016,27 +920,16 @@ fn released_builds_open_and_append_to_a_history_this_build_wrote() {
             )
             .unwrap();
         let seq = store.append(&row(T0, SourceKind::Codex, 3), T0).unwrap();
-        store
-            .cloud_commit(
-                &CHECKPOINT_SCOPE,
-                &[CloudAckWrite {
-                    entity_key: &key,
-                    digest: CHECKPOINT_DIGEST,
-                    head_etag: Some(&head),
-                }],
-                Some(CHECKPOINT_DATE),
-                CHECKPOINT_TIME,
-            )
-            .unwrap();
         (old, seq, raw_receipts(store.conn_for_test()).pop().unwrap())
     };
 
     let path = history_path(&dir);
     let mut conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(user_version(&conn), 1);
-    // The floor admits 0, 1 and 2. On an initialized v1 file, open only adds
-    // any missing Cloud tables. Its page reader checks both v1 digests.
+    // Earlier versions admit 0, 1 and 2. On an initialized v1 file, their open
+    // only adds the missing cloud tables. The page reader checks both digests.
     conn.execute_batch(RELEASED_CLOUD_SCHEMA).unwrap();
+    insert_cloud_rows(&conn);
     assert_eq!(
         read_released_v1_receipts(&conn),
         [(seq, SourceKind::Codex, 3), (old, SourceKind::Codex, 1)]
@@ -1070,130 +963,8 @@ fn released_builds_open_and_append_to_a_history_this_build_wrote() {
     assert_eq!(check, "ok");
     drop(conn);
 
-    let mut store = open(&dir);
+    let store = open(&dir);
     assert_eq!(user_version(store.conn_for_test()), 1);
     assert_eq!(all(&store), expected);
-    assert_cloud_checkpoint(&mut store, &key, &head);
-}
-
-/// [behaviour] Expired cloud rows are pruned a bounded page per commit.
-#[test]
-fn expired_cloud_acks_are_pruned_in_bounded_pages() {
-    let dir = temp_dir();
-    let mut store = open(&dir);
-    let scope = [3_u8; 32];
-    let keys = (0..450)
-        .map(|index| format!("hmac-sha256:{index:064x}"))
-        .collect::<Vec<_>>();
-    let writes = keys
-        .iter()
-        .map(|key| CloudAckWrite {
-            entity_key: key,
-            digest: [2; 32],
-            head_etag: None,
-        })
-        .collect::<Vec<_>>();
-    store.cloud_commit(&scope, &writes, None, 0).unwrap();
-    let count = |store: &Store| -> i64 {
-        store
-            .conn_for_test()
-            .query_row("SELECT count(*) FROM cloud_task_acks", [], |r| r.get(0))
-            .unwrap()
-    };
-    let later = 31 * 24 * 60 * 60;
-    store.cloud_commit(&scope, &[], None, later).unwrap();
-    assert_eq!(count(&store), 250);
-    store.cloud_commit(&scope, &[], None, later).unwrap();
-    store.cloud_commit(&scope, &[], None, later).unwrap();
-    assert_eq!(count(&store), 0);
-}
-
-#[test]
-fn cloud_query_plans_use_the_primary_key_and_expiry_index() {
-    let dir = temp_dir();
-    let store = open(&dir);
-    for (name, sql) in CLOUD_QUERIES_FOR_TEST {
-        let mut statement = store
-            .conn_for_test()
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        let nulls = vec![rusqlite::types::Null; statement.parameter_count()];
-        let plan = statement
-            .query_map(rusqlite::params_from_iter(nulls), |r| r.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-            .join(" | ");
-        eprintln!("cloud_ack_plan {name}: {plan}");
-        assert!(!plan.contains("SCAN cloud_"), "{name} scans: {plan}");
-        let index = if name == "expired" {
-            "USING COVERING INDEX cloud_task_acks_expiry (expires_at_unix<?)"
-        } else {
-            "USING PRIMARY KEY"
-        };
-        assert!(plan.contains(index), "{name}: {plan}");
-    }
-}
-
-/// [behaviour] A fixed provider page reads and retains the same ACK working
-/// set at 1x/10x/100x history. Historical cache rows never hydrate a graph.
-#[test]
-fn cloud_cache_history_does_not_expand_the_active_page() {
-    let mut active_heap = None;
-    for history_rows in [200, 2_000, 20_000] {
-        let dir = temp_dir();
-        let mut store = open(&dir);
-        let scope = [9_u8; 32];
-        let keys = (0..history_rows)
-            .map(|index| format!("hmac-sha256:{index:064x}"))
-            .collect::<Vec<_>>();
-        let etag = "e".repeat(64);
-        let writes = keys
-            .iter()
-            .map(|key| CloudAckWrite {
-                entity_key: key,
-                digest: [3; 32],
-                head_etag: Some(&etag),
-            })
-            .collect::<Vec<_>>();
-        store.cloud_commit(&scope, &writes, None, 0).unwrap();
-        let active_keys = keys[..20].to_vec();
-        drop(writes);
-        drop(keys);
-        let page = active_keys.iter().map(String::as_str).collect::<Vec<_>>();
-        let probe = crate::local_resource_diagnostics::StateV2Probe::begin();
-        let found = store.cloud_read_acks(&scope, &page, 0).unwrap();
-        let observed = probe.finish();
-        let (cpu_us, steady, peak) = (
-            observed.cpu_us,
-            observed.end.rss_bytes,
-            observed.peak.rss_bytes,
-        );
-        assert_eq!(found.len(), page.len());
-        let heap = found.capacity() * std::mem::size_of::<(String, CloudAck)>()
-            + found
-                .iter()
-                .map(|(key, ack)| {
-                    key.capacity() + ack.head_etag.as_ref().map_or(0, String::capacity)
-                })
-                .sum::<usize>();
-        assert_eq!(*active_heap.get_or_insert(heap), heap);
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "cloud_cache_resource_receipt": 1,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "seed": 0,
-                "history_rows": history_rows,
-                "active_rows": found.len(),
-                "retained_page_bytes": heap,
-                "parent_cpu_us": cpu_us,
-                "parent_steady_bytes": steady,
-                "parent_peak_bytes": peak,
-                "cli_calls": 0,
-                "scope": "indexed ACK read only; provider and mixed local workload not measured"
-            })
-        );
-    }
+    assert_eq!(cloud_rows(store.conn_for_test()).len(), 2);
 }

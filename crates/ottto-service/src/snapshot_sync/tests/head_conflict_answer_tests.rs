@@ -149,14 +149,16 @@ pub(super) fn cycle_with_transport(
             .active_quarantine_retries
             .insert(item.snapshot_fingerprint.clone());
     }
-    let page = selected_page(progress, items, now, class, enforce, server, false);
+    let page = selected_page(progress, items, now, class, enforce, server, false, None);
     progress.active_quarantine_retries.clear();
     page
 }
 
 /// `cycle_with_transport` under only the retry leases already in `progress`,
-/// as the real quarantine retry selection left them.
-fn selected_page(
+/// as the real quarantine retry selection left them. `source` sets the
+/// requests' source where the fixture's own is not the one under test.
+#[expect(clippy::too_many_arguments, reason = "test helper, 8 case inputs")]
+pub(super) fn selected_page(
     progress: &mut SnapshotUploadProgress,
     items: &[SnapshotItem],
     now: u64,
@@ -167,6 +169,7 @@ fn selected_page(
         &Value,
     ) -> Result<SnapshotBatchResponse>,
     replacement: bool,
+    source: Option<SnapshotSource>,
 ) -> (Result<ResumableUploadResult>, Vec<Value>) {
     let root = crate::test_scratch::ScratchDir::canonical("head-conflict-cycle");
     let native_index = progress
@@ -210,7 +213,10 @@ fn selected_page(
         |_| None,
         &mut InplaceRetryBudget::default(),
         |batch| {
-            let request = request(batch.to_vec());
+            let mut request = request(batch.to_vec());
+            if let Some(source) = source {
+                request.source = source.api_slug().into();
+            }
             let cas = enforce(request.snapshots.as_slice());
             let wire = if cas {
                 serde_json::to_value(request.wire_with_head_cas())?
@@ -641,6 +647,7 @@ fn a_named_witness_refusal_sets_aside_only_its_body_and_resends_the_owed_answer(
                 Ok(ack)
             },
             false,
+            None,
         );
         progress.active_quarantine_retries.clear();
         let carried = |wire: &Value| {
@@ -1413,6 +1420,7 @@ fn replacing_cycle(
         |_| true,
         |request, _| server(request.snapshots[0]),
         true,
+        None,
     );
     progress.active_quarantine_retries.clear();
     (result, wires.pop().unwrap_or(Value::Null))
@@ -1566,8 +1574,8 @@ fn negotiated_answer_without_cache_state_marks_a_full_replacement() {
     assert_eq!(restored.accepted_cache_states.len(), 1);
 }
 
-/// [behaviour] Only an owed answer with no local cache state that fits the
-/// patch bound is marked; every other body keeps today's unmarked wire.
+/// [behaviour] Only an owed answer with a complete list and no local cache
+/// state that fits the patch bound is marked; every other body keeps today's unmarked wire.
 #[test]
 fn full_replacement_marks_only_the_owed_empty_state_answer() {
     let item = item();
@@ -1898,6 +1906,7 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
         |_| true,
         |_, _| panic!("a settled body is not posted again"),
         false,
+        None,
     );
     assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
     assert!(wires.is_empty(), "zero bytes");
@@ -1930,6 +1939,67 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
     assert_eq!(usage(&wires[0]), old_server_usage, "usage and accounts");
     assert_eq!(*stored.borrow(), server_state);
     assert_eq!(restored.accepted_cache_states[&key], server_state);
+}
+
+/// [money] An owed answer with no local cache state and a partial list goes
+/// without rows and without the marker. The rows only the server holds stay,
+/// the ledger adopts the echoed state and the challenge is settled. The next
+/// upload adds the file's own rows to them.
+#[test]
+fn a_partial_answer_without_cache_state_keeps_the_server_rows() {
+    let mut raw = item();
+    let patch = raw.cache_observations.as_mut().unwrap();
+    (patch.coverage, patch.omitted_observation_count) = ("partial".into(), None);
+    let own = patch.operations.len();
+    let key = cache_session_key(&raw.source_session_id);
+    let with_coverage = |coverage: &str| {
+        with_stray_cache_row(&serde_json::json!({"schema_version":1,"observations":[],
+            "coverage":coverage,"omitted_observation_count":null}))
+    };
+    let stored = std::cell::RefCell::new(with_coverage("complete"));
+    let kept = with_coverage("partial");
+    let mut progress = owed(&raw);
+    let upload = |progress: &mut SnapshotUploadProgress, raw: &SnapshotItem, now: u64| {
+        let mut sent = raw.clone();
+        prepare_snapshot_cache_for_upload(&mut sent, progress, true);
+        progress
+            .active_quarantine_retries
+            .insert(sent.snapshot_fingerprint.clone());
+        let (result, mut wires) = selected_page(
+            progress,
+            std::slice::from_ref(&sent),
+            now,
+            |_| 0,
+            |_| true,
+            |request, wire| storing_server(&stored, true, request, wire),
+            true,
+            None,
+        );
+        progress.active_quarantine_retries.clear();
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 1);
+        wires.remove(0)
+    };
+    let operations = |wire: &Value| {
+        let patch = &wire["snapshots"][0]["cache_observations"];
+        assert_eq!(patch["coverage"], "partial");
+        patch["operations"].as_array().unwrap().len()
+    };
+
+    let answer = upload(&mut progress, &raw, 1_001);
+    assert!(marker(&answer).is_none(), "a partial list never replaces");
+    assert_eq!(operations(&answer), 0);
+    assert_eq!(envelope(&answer)["conflict_head_challenge"], challenge(0xc));
+    assert_eq!(*stored.borrow(), kept);
+    assert_eq!(progress.accepted_cache_states[&key], kept);
+    assert!(progress.head_conflict_challenges.is_empty());
+
+    let mut grown = raw.clone();
+    grown.snapshot_fingerprint = "c".repeat(64);
+    assert_eq!(operations(&upload(&mut progress, &grown, 1_002)), own);
+    let state = stored.borrow();
+    assert_eq!(state["observations"].as_array().unwrap().len(), own + 1);
+    assert_eq!(progress.accepted_cache_states[&key], *state);
 }
 
 /// A validated exact repeat, with or without a head.

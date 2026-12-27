@@ -81,14 +81,12 @@ pub(in crate::snapshots) fn codex_sidecar_rollout_file_matches(
     let Some(rollout_path) = thread.rollout_path.as_deref() else {
         return true;
     };
-    let logical;
-    let path = if codex_archive_path(path) {
-        logical = path.with_extension("");
-        logical.as_path()
-    } else {
-        path
-    };
-    if rollout_path.is_empty() || !paths_resolve_to_same_file(path, Path::new(rollout_path)) {
+    let row = Path::new(rollout_path);
+    // Codex compresses a rollout in place and may go on naming the plain file.
+    // A thread archived after that is named by its `.zst`: the opened file.
+    let named = paths_resolve_to_same_file(path, row)
+        || compressed && paths_resolve_to_same_file(&path.with_extension(""), row);
+    if rollout_path.is_empty() || !named {
         return false;
     }
     if compressed {

@@ -1492,6 +1492,8 @@ struct HoldAttempt {
     /// Its read finished and was judged: verified, counted unverifiable, or
     /// superseded by a file change.
     judged: bool,
+    /// Its read has started, whatever became of it.
+    started: bool,
 }
 
 // The verifying re-reads this process queued, by index key. RAM only, so a
@@ -1499,14 +1501,35 @@ struct HoldAttempt {
 crate::local_resource_diagnostics::process_static!(fn with_hold_attempts:
     std::sync::Mutex<BTreeMap<String, HoldAttempt>> = std::sync::Mutex::new(BTreeMap::new()));
 
+fn open_attempt<T>(key: &str, then: impl FnOnce(&mut HoldAttempt) -> T) -> Option<T> {
+    with_hold_attempts(|attempts| {
+        attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(key)
+            .filter(|attempt| !attempt.judged && !attempt.started)
+            .map(then)
+    })
+}
+
+/// Whether `key` has a queued verifying re-read that has not started.
+pub(super) fn verifying_attempt_open(key: &str) -> bool {
+    open_attempt(key, |_| ()).is_some()
+}
+
+/// Start `key`'s queued verifying re-read; false when it has none left.
+pub(super) fn start_verifying_attempt(key: &str) -> bool {
+    open_attempt(key, |attempt| attempt.started = true).is_some()
+}
+
 /// The `census_hold_release_full` outcomes of the verifying re-reads, as
 /// process totals on the existing local census line. Diagnostics only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct HoldReleaseFull {
     /// Re-reads queued, one per held file state.
     pub(super) attempted: u64,
-    /// Attempts whose read finished on the same file state with the record
-    /// verified: the root is no longer held.
+    /// Attempts whose record is verified at the next look, on the same file
+    /// state or a grown one: this file no longer holds the root.
     pub(super) verified: u64,
     /// Attempts whose read finished on the same file state and left the
     /// record unverified: counted once, kept held, and not retried until the
@@ -1601,26 +1624,27 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
             let Some(entry) = index.files.get(key.as_str()) else {
                 continue;
             };
-            if FileStamp::of(entry) != attempt.stamp {
-                attempt.judged = true;
-                continue;
-            }
+            let changed = FileStamp::of(entry) != attempt.stamp;
+            let grown = entry.size_bytes > attempt.stamp.size;
             // The read finished once a parse wrote the entry and its record
             // at one revision again.
-            let Some(record) = index
+            let record = index
                 .claude_request_census
                 .get(key.as_str())
-                .filter(|record| fingerprint_matches(record, &entry.source_file_fingerprint))
+                .filter(|record| fingerprint_matches(record, &entry.source_file_fingerprint));
+            if !changed && record.is_none() {
+                continue;
+            }
+            attempt.judged = true;
+            let Some(record) =
+                record.filter(|record| record.current_derivation() && record.not_twin_or_retired())
             else {
                 continue;
             };
-            attempt.judged = true;
-            if record.current_derivation() && record.not_twin_or_retired() {
-                if record.unverified {
-                    out.counts.unverifiable += 1;
-                } else {
-                    out.counts.verified += 1;
-                }
+            if !record.unverified && (!changed || grown) {
+                out.counts.verified += 1;
+            } else if !changed {
+                out.counts.unverifiable += 1;
             }
         }
         for (key, record) in index.claude_request_census.records() {
@@ -1663,6 +1687,7 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
                     stamp,
                     at: now,
                     judged: false,
+                    started: false,
                 },
             );
             out.queued.push(key.clone());

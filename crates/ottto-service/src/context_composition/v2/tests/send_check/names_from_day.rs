@@ -395,6 +395,8 @@ fn a_damaged_folder_starts_again_under_the_same_rule() {
     folder.work(4, "s2", AFTER);
     let body = folder.pass(4).expect("new work uploads");
     assert!(names(&body, AFTER), "{body}");
+    // Without a start, no first day is named for the lists.
+    assert_eq!(body.get("history_reset_at"), None);
     for body in &folder.server.sent.payloads[..2] {
         assert!(!names(body, BEFORE), "{body}");
     }

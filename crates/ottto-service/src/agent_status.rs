@@ -317,7 +317,8 @@ use claude::selection::collect_claude_status_snapshots;
 use claude::selection::strip_slot_owned_plan_observations;
 #[cfg(test)]
 use claude::selection::ClaudePausedUsageAccount;
-pub(crate) use claude::selection::CLAUDE_OTTTO_SIGNED_IN;
+#[cfg(test)]
+use claude::selection::CLAUDE_OTTTO_SIGNED_IN;
 pub(crate) use claude::selection::CLAUDE_USAGE_CHECKS_PAUSED_DIAGNOSTIC_CODE;
 pub(crate) use claude::slot_state::annotate_claude_accounts_status;
 use claude::slot_state::bounded_claude_collection_timestamp;
@@ -473,7 +474,6 @@ pub(crate) use codex::app_server::with_codex_app_server_test_timeouts;
 use codex::app_server::CodexAppServerObservation;
 #[cfg(test)]
 use codex::app_server::CodexAppServerTestTimeouts;
-pub(crate) use codex::app_server::CODEX_CHILD_DRAIN;
 use codex::app_server::CODEX_CLI_NOT_FOUND_FOR_PROBE;
 use codex::app_server::CODEX_READ_HELD;
 pub(crate) use codex::bindings::annotate_codex_accounts_status;
@@ -551,8 +551,6 @@ use codex::login::chatgpt_subscription_product;
 pub(crate) use codex::login::codex_access_token_claimed_account_hash;
 use codex::login::codex_app_server_account;
 use codex::login::codex_app_server_account_absent;
-pub(crate) use codex::login::codex_cli_home;
-pub(crate) use codex::login::codex_cli_home_claimed_account_hash;
 use codex::login::codex_credential_claim_lapses_at;
 use codex::login::codex_credential_claimed_account_hash;
 use codex::login::codex_credential_claimed_binding;
@@ -614,11 +612,8 @@ use pi::collect_pi_status;
 pub(crate) use pi::pi_agent_dir;
 #[cfg(test)]
 use pi::pi_agent_dir_from;
-pub(crate) use pi::pi_identity_hints_for_route;
 use pi::pi_route_classification;
 pub(crate) use pi::pi_sessions_dir;
-pub(crate) use pi::read_pi_agent_auth;
-pub(crate) use pi::read_pi_smoke_routes;
 use redaction::collect_model_names_from_json;
 use redaction::command_diagnostic;
 use redaction::command_output_text;
@@ -795,7 +790,6 @@ pub use codex_saved_quota::start_codex_quota_scheduler;
 pub(crate) use codex_saved_quota::{
     adopt_saved_codex_reading, refresh_codex_quota_now, saved_codex_quota_generation,
     stop_codex_quota_scheduler, wake_codex_quota_scheduler, with_codex_home_read_lock,
-    with_codex_home_read_lock_until,
 };
 #[cfg(test)]
 pub(crate) use codex_setup_gate::SetupGateTestClock;

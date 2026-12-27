@@ -1091,7 +1091,7 @@ pub(super) fn finish_sync_source(
                 &index,
                 &index_path,
                 &scan_result,
-                false,
+                &[],
             );
         }
         return Ok(());
@@ -1427,6 +1427,10 @@ pub(super) fn finish_sync_source(
                 )
             },
         )
+    };
+    // Outermost, so every check and answer in between sees the sent names.
+    let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>, enforce_head_cas| {
+        super::upload::send_named(request, |request| upload_checked(request, enforce_head_cas))
     };
     if !probes.is_empty() {
         // These failures precede the main upload's diagnostic. Preserve only

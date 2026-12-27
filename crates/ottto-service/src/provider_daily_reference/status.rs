@@ -322,12 +322,9 @@ pub(crate) fn control_account_scope(prepare_fallback: bool) -> Option<String> {
 }
 
 /// Replay ledger for this capability's one-time control tokens.
-///
-/// It reuses the audited cloud-sessions ledger mechanics under its own file:
-/// the ledger fails closed at capacity, so a burst on one capability must not
-/// be able to lock the other one out.
-pub fn control_token_use_store() -> crate::cloud_sessions::CloudSessionControlTokenUseStore {
-    crate::cloud_sessions::CloudSessionControlTokenUseStore::new(
+/// It fails closed at capacity.
+pub fn control_token_use_store() -> super::token_uses::CloudSessionControlTokenUseStore {
+    super::token_uses::CloudSessionControlTokenUseStore::new(
         default_support_dir()
             .join(GRANT_DIR)
             .join("control-token-uses.json"),

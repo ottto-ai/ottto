@@ -11,10 +11,10 @@
 //! closing this file, so a WAL left by an earlier process makes the first
 //! append after open truncate.
 //!
-//! The file stays at `user_version` 1. The Codex cloud-task ACK cache
-//! ([`cloud`]) lives in separate tables of the same file and connection,
-//! created if missing at open; older builds ignore them, and receipt rows are
-//! unchanged.
+//! The file stays at `user_version` 1. A file from an earlier version may
+//! also hold the tables `cloud_task_acks` and `cloud_collector_state`. This
+//! build neither reads nor changes them, and earlier versions create them
+//! again when they are missing.
 use super::super::VALUE_BYTES;
 use super::{
     linked_engine, lock_owner, pragmas, private_file, private_parent, same_object, sidecar,
@@ -27,11 +27,6 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-mod cloud;
-#[cfg(test)]
-pub(crate) use cloud::QUERIES_FOR_TEST as CLOUD_QUERIES_FOR_TEST;
-pub(crate) use cloud::{CloudAck, CloudAckWrite};
 
 pub(crate) const FILE_NAME: &str = "upload_history.sqlite";
 /// Rows older than this expire at the next append, except each source's newest.
@@ -214,14 +209,13 @@ impl Store {
         pragmas(&conn, false, Checkpoint::Auto(1000))?;
         match version {
             // One transaction each: a fresh file gets every table and version
-            // 1; version 1 gains any missing cloud tables; version 2 (written
-            // only by unreleased builds) returns to 1 so released builds open it.
+            // 1; version 2 (written only by unreleased builds) returns to 1 so
+            // released builds open it.
             0 | USER_VERSION | 2 => {
                 let tx = conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA)?;
                 }
-                tx.execute_batch(cloud::SCHEMA)?;
                 if version != USER_VERSION {
                     tx.execute_batch(&format!("PRAGMA user_version={USER_VERSION};"))?;
                 }

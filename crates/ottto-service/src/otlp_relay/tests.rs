@@ -345,8 +345,6 @@ fn browser_control_forwards_only_backend_token_commands_untrusted() {
         api_base_url: None,
         key_id: None,
         organization_id: None,
-        otlp_endpoint: None,
-        ingest_key: None,
     };
     let mut cases = Vec::new();
     // Even the daemon's own token cannot widen the browser route.

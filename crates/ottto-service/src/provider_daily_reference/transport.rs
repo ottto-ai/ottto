@@ -24,6 +24,9 @@ pub enum UploadError {
     /// The declared consent epoch is behind the server's. Only re-consent can
     /// fix it, so the collector stops rather than retrying.
     GrantEpochConflict,
+    /// The owner withdrew the approval, possibly in another browser. Only a
+    /// new approval on this Mac ends it.
+    GrantRevoked,
     /// The current opaque account is durably excluded by the owner. This is a
     /// terminal privacy state, not a transient upload failure.
     AccountExcluded,
@@ -38,6 +41,7 @@ impl UploadError {
         match self {
             UploadError::NotAdmitted(_) => "collector_not_admitted",
             UploadError::GrantEpochConflict => "grant_epoch_conflict",
+            UploadError::GrantRevoked => "grant_revoked",
             UploadError::AccountExcluded => "account_excluded",
             UploadError::ContractRejected(_) => "contract_rejected",
             UploadError::Unavailable(_) => "upload_unavailable",
@@ -151,6 +155,9 @@ pub(super) fn map_upload_error(error: &anyhow::Error) -> UploadError {
             }
             crate::snapshot_client::ProviderDailyReferenceContractRejection::GrantEpochConflict => {
                 UploadError::GrantEpochConflict
+            }
+            crate::snapshot_client::ProviderDailyReferenceContractRejection::GrantRevoked => {
+                UploadError::GrantRevoked
             }
             crate::snapshot_client::ProviderDailyReferenceContractRejection::Other => {
                 UploadError::ContractRejected(rejected.status)
