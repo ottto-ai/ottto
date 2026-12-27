@@ -8,7 +8,7 @@ use super::checkpoint::ParseState;
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
-use super::upload::safe_file_name;
+use super::upload::{safe_file_name, safe_repository_label};
 use super::window_start::claude::At;
 use super::{claude, codex};
 use crate::composition_kinds::{
@@ -99,7 +99,7 @@ impl Names<'_> {
         }
     }
 
-    fn name(&mut self, raw: &str) -> Option<String> {
+    pub(super) fn name(&mut self, raw: &str) -> Option<String> {
         match self {
             Names::Withheld => None,
             Names::Resolve {
@@ -134,8 +134,10 @@ impl Names<'_> {
     }
 
     /// A file of the scope's repository has its path, wherever the repository
-    /// lies. Another file goes by the group it is in. A missing one can only be
-    /// told from its folder: outside the agent and temporary ones it has none.
+    /// lies. Outside the agent and temporary folders, a file of another one has
+    /// that repository's name and its path there. Any other file goes by the
+    /// group it is in. A missing one can only be told from its folder: outside
+    /// the agent and temporary ones it has none.
     pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
         let mut name = Name(None, None, Some(file_type(Some(raw))));
         if !labels {
@@ -161,6 +163,9 @@ impl Names<'_> {
             Some(FilePlace::Agent)
         } else if folder.is_none() && temporary(path) {
             Some(FilePlace::Temporary)
+        } else if let Some(found) = self.in_another_repository(&full) {
+            name.1 = Some(found);
+            Some(FilePlace::Outside)
         } else {
             let there = match self {
                 Self::Resolve { cache, .. } => cache.is_present(&full),
@@ -172,6 +177,27 @@ impl Names<'_> {
             there.then_some(FilePlace::Outside)
         };
         name
+    }
+
+    /// `Name::elsewhere` for a file of another repository than the scope's.
+    /// `None` when its place or its name may not go out: it is then a file
+    /// outside, like one of no repository.
+    fn in_another_repository(&mut self, full: &str) -> Option<Box<str>> {
+        let Self::Resolve {
+            cache,
+            repository_hash: Some(own),
+        } = self
+        else {
+            return None;
+        };
+        let (repository, path) = cache.file_in_checkout(full)?;
+        let folder = repository.name.as_deref()?;
+        let sent = repository.hash != *own
+            && kinds::names::label(folder).as_deref() == Some(folder)
+            && safe_repository_label(folder).as_deref() == Some(folder)
+            && checked_file_path(folder).is_some()
+            && checked_file_path(path).is_some();
+        sent.then(|| format!("{}:{folder}:{path}", repository.hash).into())
     }
 }
 

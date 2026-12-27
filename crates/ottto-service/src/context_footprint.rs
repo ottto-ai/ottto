@@ -1507,7 +1507,7 @@ fn read_git_command(
 /// `<main-checkout>/.git`, so this is its parent. Returns `None` when the
 /// common dir does not end in `.git` (bare or unusual layouts), signalling the
 /// caller to fall back to the workspace toplevel.
-fn main_checkout_dir(common_dir: &Path) -> Option<&Path> {
+pub(crate) fn main_checkout_dir(common_dir: &Path) -> Option<&Path> {
     (common_dir.file_name()? == ".git")
         .then(|| common_dir.parent())
         .flatten()

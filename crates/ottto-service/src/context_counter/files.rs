@@ -53,6 +53,7 @@ pub(crate) fn take_limits() -> impl Iterator<Item = (&'static str, usize)> {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Place {
     Agent,
+    /// With a path: a file of another repository, see `Name::elsewhere`.
     Outside,
     Smaller,
     /// Only as sent: reads without a name or group that may go out.
@@ -71,6 +72,15 @@ pub(crate) struct Name(
 impl Name {
     pub(crate) fn listed(&self) -> bool {
         self.0.is_some() || self.1.is_some()
+    }
+
+    /// The id and name of another repository, and the file's path in it. They
+    /// share the path's cell, with colons no path or name may hold. An earlier
+    /// reader refuses that text as a path and counts the file by type.
+    pub(crate) fn elsewhere(&self) -> Option<[&str; 3]> {
+        let text = self.1.as_deref().filter(|_| self.0.is_some())?;
+        let mut cells = text.splitn(3, ':');
+        Some([cells.next()?, cells.next()?, cells.next()?])
     }
 
     fn bytes(&self) -> usize {
@@ -244,6 +254,7 @@ impl Costs {
         }
     }
 
+    /// The shorter form: a path there is always the session's own repository's.
     pub(crate) fn reads(&self) -> Vec<FileRow> {
         let mut totals = BTreeMap::new();
         for (name, rows) in &self.entries {
@@ -251,14 +262,15 @@ impl Costs {
                 if *reads == 0 && *size == 0 {
                     continue;
                 }
-                let pair = totals.entry((&name.1, &name.2)).or_insert((0, 0));
+                let path = name.1.as_ref().filter(|_| name.0.is_none());
+                let pair = totals.entry((path, &name.2)).or_insert((0, 0));
                 bump(&mut pair.0, *reads);
                 bump(&mut pair.1, *size);
             }
         }
         totals
             .into_iter()
-            .map(|((path, kind), (reads, size))| (path.clone(), kind.clone(), reads, size))
+            .map(|((path, kind), (reads, size))| (path.cloned(), kind.clone(), reads, size))
             .collect()
     }
 }

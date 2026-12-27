@@ -772,7 +772,7 @@ pub(super) fn safe_server(raw: &str) -> Option<String> {
 
 /// A repository label the server accepts: display-safe text, not a git
 /// remote, no path separators.
-fn safe_repository_label(raw: &str) -> Option<String> {
+pub(super) fn safe_repository_label(raw: &str) -> Option<String> {
     let text = safe_text(raw, MAX_LABEL_CHARS)?;
     let lowered = text.to_ascii_lowercase();
     let remote = lowered.contains("://")

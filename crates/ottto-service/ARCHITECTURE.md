@@ -1232,17 +1232,38 @@ The separate daily list (`top_files`) can still use a bare file name outside it.
 
 With `session_days_file_costs_ok`, labels and path permission, a typed day
 can send 16 columns. Each row identifies a file or group, its type and
-its parent model, part, tool and command. The two repository cells stay
-empty. A file of the session's own repository has its path inside it. Others
+its parent model, part, tool and command. The two repository cells are filled
+only for a file of another repository. A file of the session's own repository
+has its path inside it. Others
 go as `agent`, `temporary` or `outside`; one that is gone when its line is
-first read has neither, except in the agent and temporary folders. Reads
+first read has neither, except in the agent and temporary folders. In a session
+with a repository, a file of another one goes with place `repository`, that
+repository's id, its name and the path inside it. The name is the folder name of
+the main checkout, or of the file's own checkout when the shared git folder is
+not called `.git`; the place checked below is then that git folder itself.
+In a checkout as git lays it out, id and name equal those of
+`resolve_repository_identity`. Git's config file is not read, so a folder named
+by `core.worktree` is not seen, and a repository that git cannot open is named
+by its folder. Id and name come from the folders and the small
+files git keeps in a checkout, never from a remote address. Git is not run, and
+the disk is asked about the same paths as for a file of the session's own
+repository, once a scan for each path a file or checkout is named by. It stays
+`outside` where the checkout, or its main one, is the home folder of any account
+or above it, is inside another account's folder, also on another disk, or inside
+an agent's own folder, or is the top folder of a disk or a cloud drive, where the
+checkout, its main one, its own git folder or the shared one belongs to another
+account than the service, and where the name or path may not go out. In a session
+without a repository it stays `outside` too. A day keeps a named one as `outside`
+with the three texts in the path's cell, colons between: a version without this
+place refuses that text as a path and counts the file by type. Reads
 and size belong to the request before the result. The input counts follow
 the charge through the prompt: a result's text earns each of its files the
 increase in a rounded-down share per paying day and model. An image, or a
 file with no name, keeps its weight and earns nothing here.
 In a command that also does something else, the files earn the whole output.
 The reader of the table applies the command's file part once.
-Turning labels off removes waiting and live names and keeps reads by type.
+A file that has a name of its own takes more of the limits below than one in a
+group. Turning labels off removes waiting and live names and keeps reads by type.
 
 A window allows 256 KiB of file detail. Results beyond it keep their
 weight in the parent. The saved day groups up to 2,000 rows by name.
