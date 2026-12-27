@@ -1,4 +1,5 @@
 //! The file table is independent of item layouts, checkpoint age and retries.
+use super::super::super::file::checked_file_path;
 use super::*;
 use crate::context_counter::files::{tests::previous, Costs, Name, Parent, Place, ResultFiles};
 use crate::context_counter::{Charge, Usage};
@@ -401,4 +402,66 @@ fn a_table_that_does_not_fit_never_changes_pieces_or_start_parts() {
     }
     .fit_files(&mut piece, &mut day, true);
     assert!(piece.envelope.get("file_reads").is_none());
+}
+
+/// An earlier version takes the saved name for a path of the session's own
+/// repository and refuses it, which leaves the reads by type.
+#[test]
+fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
+    let id = "b".repeat(64);
+    let text = format!("{id}:other:src/a.rs");
+    assert!(checked_file_path(&text).is_none());
+    let mut costs = Costs::default();
+    let name = Name(Some(Place::Outside), Some(text.into()), Some("rs".into()));
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    costs.add(named("src/a.rs"), parent(), [1, 300, 0, 0, 0, 70]);
+    let saved = serde_json::to_string(&costs).unwrap();
+    assert!(serde_json::from_str::<Costs>(&saved).unwrap() == costs);
+
+    let (index, mut state) = enabled();
+    let record = &mut state.counts[0];
+    let w = record.window.as_mut().unwrap();
+    request_with_input(w, 1);
+    finish(std::slice::from_mut(record), 7, false);
+    record.units.get_mut(&10).unwrap().1.file_costs = Some(costs);
+    let sums = record.units[&10].1.clone();
+    let rows = send(record, &sums, true, true, false)[0]["file_reads"].take();
+    let cells = |place: Value, id: Value, folder: Value, counts: [u64; 6]| {
+        let mut row = vec![json!("file"), place, id, folder];
+        row.extend(["src/a.rs", "rs", "model", "file_tool", "Read"].map(Value::from));
+        row.push(Value::Null);
+        row.extend(counts.map(Value::from));
+        json!(row)
+    };
+    let none = || Value::Null;
+    let mut rows = rows.as_array().unwrap().clone();
+    rows.sort_by_key(|row| row[2].is_string());
+    assert_eq!(
+        rows,
+        [
+            cells(none(), none(), none(), [1, 300, 0, 0, 0, 70]),
+            cells(
+                json!("repository"),
+                json!(id),
+                json!("other"),
+                [1, 400, 5, 0, 0, 100]
+            ),
+        ]
+    );
+    assert_eq!(
+        send(record, &sums, false, true, false)[0]["file_reads"],
+        json!([[null, "rs", 1, 400], ["src/a.rs", "rs", 1, 300]])
+    );
+
+    // Names turned off: no id, name or path is kept or sent, all reads are.
+    let mut off = index.gate.clone();
+    off.current.labels_on_since = None;
+    assert!(record.apply_labels(&off));
+    let kept = json!(record).to_string();
+    for part in [id.as_str(), "other", "a.rs"] {
+        assert!(!kept.contains(part), "{part}");
+    }
+    let hidden = record.units[&10].1.clone();
+    let sent = send(record, &hidden, true, true, true);
+    assert_eq!(sent[0]["file_reads"], json!([[null, "rs", 2, 700]]));
 }

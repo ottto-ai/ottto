@@ -78,12 +78,16 @@ fn cells((name, parent): &Key, counts: &Counts) -> [Value; 16] {
             (m.as_deref(), Some(p.as_ref()), t.as_deref(), c.as_deref())
         });
     let [reads, size, cached, hour, short, fresh] = counts.map(Value::from);
+    let [place, id, repository, path] = match name.elsewhere() {
+        Some([id, repository, path]) => ["repository", id, repository, path].map(Value::from),
+        None => [json!(name.0), Value::Null, Value::Null, json!(name.1)],
+    };
     [
         json!("file"),
-        json!(name.0),
-        Value::Null,
-        Value::Null,
-        json!(name.1),
+        place,
+        id,
+        repository,
+        path,
         json!(name.2),
         json!(model),
         json!(part),
@@ -114,7 +118,10 @@ pub(super) fn cut(
     let mut names = Vec::new();
     let mut fixed = BTreeMap::<Key, Counts>::new();
     for (name, parents) in &costs.entries {
-        let named = |path: &str| repository && sendable(path);
+        let named = |path: &str| match name.elsewhere() {
+            Some([_, folder, path]) => sendable(folder) && sendable(path),
+            None => repository && sendable(path),
+        };
         if !name.listed() || !name.1.as_deref().is_none_or(named) {
             // Reads and size stay, by type. What they cost has no file.
             let unknown = Name(Some(Place::Unknown), None, name.2.clone());

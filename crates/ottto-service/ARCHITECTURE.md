@@ -1235,7 +1235,18 @@ can send 16 columns. Each row identifies a file or group, its type and
 its parent model, part, tool and command. The two repository cells stay
 empty. A file of the session's own repository has its path inside it. Others
 go as `agent`, `temporary` or `outside`; one that is gone when its line is
-first read has neither, except in the agent and temporary folders. Reads
+first read has neither, except in the agent and temporary folders. In a session
+with a repository, a file of another one goes with place `repository`, that
+repository's id, the folder name of its main checkout and the path inside it.
+Id and name equal those of `resolve_repository_identity`. They come from the
+small files git keeps in a checkout, so git is not run, and the disk is asked
+about the same paths as for a file of the session's own repository. It stays
+`outside` where the checkout, or its main one, is the home folder of any account
+or above it, is inside another account's folder, or is the top folder of a disk
+or a cloud drive, and where the name or path may not go out. In a session
+without a repository it stays `outside` too. A day keeps such a file as `outside`
+with the three texts in the path's cell, colons between: a version without this
+place refuses that text as a path and counts the file by type. Reads
 and size belong to the request before the result. The input counts follow
 the charge through the prompt: a result's text earns each of its files the
 increase in a rounded-down share per paying day and model. An image, or a

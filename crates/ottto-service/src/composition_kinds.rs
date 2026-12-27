@@ -744,18 +744,40 @@ pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
 pub(crate) struct GitRootCache {
     /// The folder `~/` stands for.
     pub(crate) home: Option<PathBuf>,
-    /// Checkout root -> repository hash.
-    hashes: std::collections::HashMap<String, Option<String>>,
+    /// Checkout root -> its repository.
+    hashes: std::collections::HashMap<String, Option<Repository>>,
     /// Checkouts not looked up because `hashes` was full.
     skipped: u64,
     /// Paths checked in this scan.
     checked: u64,
-    repository_hash: fn(&Path) -> Option<String>,
-    /// Files already checked, by the path as logged: the hash of
-    /// the repository and the path in it, when that path is plain.
+    repository: fn(&Path, Option<&Path>) -> Option<Repository>,
+    /// Files already checked, by the path as logged: the root of
+    /// the checkout and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
     /// Whether something is at a full path outside the repository.
     present: std::collections::HashMap<String, bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ASKED: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> =
+        Default::default();
+}
+
+/// Every path `GitRootCache` asks the disk about goes through here, so a test
+/// can name them.
+fn asked<P: AsRef<Path>>(path: P) -> P {
+    #[cfg(test)]
+    ASKED.with_borrow_mut(|all| all.insert(path.as_ref().to_path_buf()));
+    path
+}
+
+/// The repository of a checkout.
+pub(crate) struct Repository {
+    pub(crate) hash: String,
+    /// The folder name of the main checkout, as `resolve_repository_identity`
+    /// has it. `None` where the place alone says whose folder it is.
+    pub(crate) name: Option<String>,
 }
 
 /// Largest `.git` or `commondir` file read.
@@ -769,12 +791,12 @@ const MAX_GIT_POINTER_BYTES: u64 = 4096;
 /// `commondir` file, when present, names the shared one. `None` when the
 /// folder is not a git folder as git itself checks it: `HEAD` in the git
 /// folder, `objects` and `refs` in the shared one.
-pub(crate) fn repository_hash(root: &Path) -> Option<String> {
+pub(crate) fn repository(root: &Path, home: Option<&Path>) -> Option<Repository> {
     /// A pointer file's text. Only a regular file is opened, so a FIFO or a
     /// device in its place never blocks the reader.
     fn read_small(path: &Path) -> Option<String> {
         use std::io::Read as _;
-        if !path.is_file() {
+        if !asked(path).is_file() {
             return None;
         }
         let mut text = String::new();
@@ -786,7 +808,7 @@ pub(crate) fn repository_hash(root: &Path) -> Option<String> {
         Some(text)
     }
     let dot_git = root.join(".git");
-    let git_dir = if dot_git.is_dir() {
+    let git_dir = if asked(&dot_git).is_dir() {
         dot_git
     } else {
         let text = read_small(&dot_git)?;
@@ -797,20 +819,67 @@ pub(crate) fn repository_hash(root: &Path) -> Option<String> {
         }
         root.join(target)
     };
-    if !git_dir.join("HEAD").is_file() {
+    if !asked(git_dir.join("HEAD")).is_file() {
         return None;
     }
-    let common_dir = match read_small(&git_dir.join("commondir")) {
-        Some(text) if !text.trim().is_empty() => git_dir.join(text.trim()),
-        _ => git_dir,
+    let (common_dir, linked) = match read_small(&git_dir.join("commondir")) {
+        Some(text) if !text.trim().is_empty() => (git_dir.join(text.trim()), true),
+        _ => (git_dir, false),
     };
-    if !common_dir.join("objects").is_dir() || !common_dir.join("refs").is_dir() {
+    if !asked(common_dir.join("objects")).is_dir() || !asked(common_dir.join("refs")).is_dir() {
         return None;
     }
-    let common_dir = common_dir.canonicalize().unwrap_or(common_dir);
-    Some(crate::context_footprint::sha256_hex(&[common_dir
-        .to_string_lossy()
-        .as_ref()]))
+    let common_dir = asked(&common_dir).canonicalize().unwrap_or(common_dir);
+    let hash = crate::context_footprint::sha256_hex(&[common_dir.to_string_lossy().as_ref()]);
+    let name = asked(root).canonicalize().ok().and_then(|root| {
+        let main = linked
+            .then(|| crate::context_footprint::main_checkout_dir(&common_dir))
+            .flatten()
+            .unwrap_or(&root);
+        let hidden = |folder: &Path| names_an_owner(folder, home);
+        (!hidden(&root) && !hidden(main)).then(|| main.file_name()?.to_str().map(str::to_string))?
+    });
+    Some(Repository { hash, name })
+}
+
+#[cfg(test)]
+pub(crate) fn repository_hash(root: &Path) -> Option<String> {
+    repository(root, None).map(|found| found.hash)
+}
+
+/// Whether a checkout at this real path gives no name: the home folder of any
+/// account or a folder above it, a folder of another account, and the top
+/// folder of a disk or a cloud drive. Compared without case, as the disk does.
+fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let folder = lower(folder);
+    let folder = match folder.strip_prefix("/system/volumes/data") {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => folder,
+    };
+    let home = home.map(lower);
+    if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
+        return true;
+    }
+    let of_account = |root: &str| {
+        let Ok(rest) = folder.strip_prefix(root.to_lowercase()) else {
+            return false;
+        };
+        let mut parts = rest.components();
+        let shared = parts
+            .next()
+            .is_some_and(|part| part.as_os_str() == "shared");
+        parts.next().is_none() || !(shared || home.as_ref().is_some_and(|h| folder.starts_with(h)))
+    };
+    use ottto_protocol::path_roots;
+    if of_account(path_roots::users()) || of_account(path_roots::home()) {
+        return true;
+    }
+    let drives = home.iter().flat_map(|home| {
+        ["library/cloudstorage", "library/mobile documents"].map(|drives| home.join(drives))
+    });
+    (drives.chain([PathBuf::from("/volumes")]))
+        .any(|top| folder == top || folder.parent() == Some(top.as_path()))
 }
 
 impl GitRootCache {
@@ -820,7 +889,7 @@ impl GitRootCache {
             hashes: Default::default(),
             skipped: 0,
             checked: 0,
-            repository_hash,
+            repository,
             plain_paths: Default::default(),
             present: Default::default(),
         }
@@ -836,17 +905,19 @@ impl GitRootCache {
         self.skipped
     }
 
-    fn root_hash(&mut self, root: &str) -> Option<String> {
-        if let Some(hash) = self.hashes.get(root) {
-            return hash.clone();
+    fn root_repository(&mut self, root: &str) -> Option<&Repository> {
+        if self.hashes.contains_key(root) {
+            return self.hashes.get(root)?.as_ref();
         }
         if self.hashes.len() >= MAX_CACHED_FOLDERS {
             self.skipped += 1;
             return None;
         }
-        let hash = (self.repository_hash)(Path::new(root));
-        self.hashes.insert(root.to_string(), hash.clone());
-        hash
+        let found = (self.repository)(Path::new(root), self.home.as_deref());
+        self.hashes
+            .entry(root.to_string())
+            .or_insert(found)
+            .as_ref()
     }
 
     /// The full path to check for a file a call named: `~/` is the home
@@ -866,8 +937,8 @@ impl GitRootCache {
         let folder = below_home(folder)?;
         // Git looks for the root from the real folder, not from a link to it.
         let folder = folder.starts_with('/').then_some(Path::new(&*folder))?;
-        let folder = folder.canonicalize().ok()?;
-        let is_root = |folder: &&Path| folder.join(".git").symlink_metadata().is_ok();
+        let folder = asked(folder).canonicalize().ok()?;
+        let is_root = |folder: &&Path| asked(folder.join(".git")).symlink_metadata().is_ok();
         let full = folder.ancestors().find(is_root)?.join(path);
         Some(full.to_str()?.to_string().into())
     }
@@ -875,18 +946,27 @@ impl GitRootCache {
     /// A file's path in the checkout of this repository that
     /// holds it, or `None` unless the path is provably plain (`plain_path`).
     pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
+        let (repository, relative) = self.file_in_checkout(raw)?;
+        (repository.hash == hash).then(|| relative.to_string())
+    }
+
+    /// The repository whose checkout holds a file, and the file's path in it.
+    /// The disk is asked once a scan for each path.
+    pub(crate) fn file_in_checkout(&mut self, raw: &str) -> Option<(&Repository, &str)> {
         if !self.plain_paths.contains_key(raw) {
             if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
                 self.plain_paths.clear();
             }
             let plain = plain_path(raw).and_then(|(root, relative)| {
-                Some((self.root_hash(root.to_str()?)?, relative.to_string()))
+                let root = root.to_str()?;
+                self.root_repository(root)?;
+                Some((root.to_string(), relative.to_string()))
             });
             self.checked += 1;
             self.plain_paths.insert(raw.to_string(), plain);
         }
-        let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
-        (repository == hash).then(|| relative.clone())
+        let (root, relative) = self.plain_paths.get(raw)?.as_ref()?;
+        Some((self.hashes.get(root)?.as_ref()?, relative))
     }
 
     /// Whether something is at this full path. The disk is asked once a scan,
@@ -899,7 +979,7 @@ impl GitRootCache {
             self.present.clear();
         }
         self.checked += 1;
-        let present = Path::new(full).symlink_metadata().is_ok();
+        let present = asked(Path::new(full)).symlink_metadata().is_ok();
         self.present.insert(full.to_string(), present);
         present
     }
@@ -915,15 +995,15 @@ fn plain_path(raw: &str) -> Option<(&Path, &str)> {
         return None;
     }
     let file = Path::new(raw);
-    if !file.symlink_metadata().ok()?.is_file() {
+    if !asked(file).symlink_metadata().ok()?.is_file() {
         return None;
     }
     // The first folder with a `.git` is the root, so none lies below it.
     for folder in file.ancestors().skip(1) {
-        if !folder.symlink_metadata().ok()?.is_dir() {
+        if !asked(folder).symlink_metadata().ok()?.is_dir() {
             return None;
         }
-        match folder.join(".git").symlink_metadata() {
+        match asked(folder.join(".git")).symlink_metadata() {
             Ok(_) => return Some((folder, file.strip_prefix(folder).ok()?.to_str()?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,

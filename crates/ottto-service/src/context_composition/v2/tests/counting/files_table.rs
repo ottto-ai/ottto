@@ -5,6 +5,7 @@ use crate::context_counter::FileRow;
 
 mod daily_list;
 mod from_a_root;
+mod other_repositories;
 
 const TEXT: &str = "forty characters of text make ten tokens";
 

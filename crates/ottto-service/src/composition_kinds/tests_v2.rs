@@ -1831,7 +1831,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn repository_hash_matches_the_workspace_identity_without_git() {
+fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     let scratch = crate::test_scratch::ScratchDir::new("composition-repo-hash");
     let main = scratch.join("main");
     std::fs::create_dir_all(&main).unwrap();
@@ -1849,14 +1849,28 @@ fn repository_hash_matches_the_workspace_identity_without_git() {
             worktree.to_str().unwrap(),
         ],
     );
-    let identity = |root: &Path| {
-        crate::context_footprint::resolve_repository_identity(root, false).repository_hash
-    };
-    for root in [&main, &worktree] {
-        let hash = repository_hash(root);
-        assert!(hash.is_some(), "{root:?}");
-        assert_eq!(hash, identity(root), "{root:?}");
+    // Two clones with one folder name, and a git folder kept elsewhere.
+    let text = |folder: &str| scratch.join(folder).to_str().unwrap().to_string();
+    for folder in ["one", "two"] {
+        std::fs::create_dir_all(scratch.join(folder)).unwrap();
     }
+    git(&main, &["clone", "-q", ".", &text("one/clone")]);
+    git(&main, &["clone", "-q", ".", &text("two/clone")]);
+    let apart = format!("--separate-git-dir={}", text("kept"));
+    git(&main, &["clone", "-q", &apart, ".", &text("apart")]);
+    let clones = ["one/clone", "two/clone", "apart"].map(|folder| scratch.join(folder));
+    for (root, name) in [&main, &worktree]
+        .into_iter()
+        .chain(&clones)
+        .zip(["main", "main", "clone", "clone", "apart"])
+    {
+        let found = repository(root, None).unwrap();
+        let identity = crate::context_footprint::resolve_repository_identity(root, true);
+        assert_eq!(Some(found.hash), identity.repository_hash, "{root:?}");
+        assert_eq!(found.name, identity.repository_label, "{root:?}");
+        assert_eq!(found.name.as_deref(), Some(name), "{root:?}");
+    }
+    assert_ne!(repository_hash(&clones[0]), repository_hash(&clones[1]));
     // Both checkouts are one repository.
     assert_eq!(repository_hash(&main), repository_hash(&worktree));
     // A `.git` that is not a git folder names no repository.
@@ -1887,6 +1901,51 @@ fn repository_hash_matches_the_workspace_identity_without_git() {
     assert_eq!(repository_hash(&pointer), repository_hash(&main));
 }
 
+#[test]
+fn a_place_that_tells_whose_folder_it_is_gives_no_repository_name() {
+    use ottto_protocol::path_roots;
+    let users = path_roots::users().replace("users", "Users");
+    let home = format!("{users}me");
+    let hidden = |folder: &str| {
+        let folder = folder.replace('~', &home).replace("USERS/", &users);
+        names_an_owner(Path::new(&folder), Some(Path::new(&home)))
+    };
+    for folder in [
+        "/",
+        "USERS/",
+        "~",
+        "~/",
+        "USERS/other",
+        "USERS/other/work/project",
+        "USERS/Shared",
+        "/System/Volumes/Data",
+        "/System/Volumes/DataUSERS/me",
+        "/System/Volumes/DataUSERS/other/project",
+        "/Volumes",
+        "/Volumes/Disk",
+        "~/Library/CloudStorage",
+        "~/Library/CloudStorage/Drive",
+        "~/Library/Mobile Documents/drive",
+    ] {
+        assert!(hidden(folder), "{folder}");
+    }
+    let server = format!("{}other/project", path_roots::home());
+    assert!(hidden(&server));
+    for folder in [
+        "~/project",
+        "~/Library/project",
+        "USERS/ME/project",
+        "USERS/Shared/project",
+        "/System/Volumes/DataUSERS/me/project",
+        "/Volumes/Disk/project",
+        "~/Library/CloudStorage/Drive/project",
+        "~/Library/Mobile Documents/drive/project",
+        "/opt/project",
+    ] {
+        assert!(!hidden(folder), "{folder}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_fifo_in_place_of_a_git_pointer_never_blocks() {
@@ -1915,20 +1974,20 @@ fn a_fifo_in_place_of_a_git_pointer_never_blocks() {
 fn a_full_cache_stops_looking_up_and_counts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn counted_hash(_root: &Path) -> Option<String> {
+    fn counted(_root: &Path, _home: Option<&Path>) -> Option<Repository> {
         CALLS.fetch_add(1, Ordering::Relaxed);
-        Some("repo-a".to_string())
+        None
     }
     let mut cache = GitRootCache {
-        repository_hash: counted_hash,
+        repository: counted,
         ..GitRootCache::v2()
     };
     for index in 0..MAX_CACHED_FOLDERS {
         cache.hashes.insert(format!("/r/{index}"), None);
     }
-    assert_eq!(cache.root_hash("/r/new"), None);
+    assert!(cache.root_repository("/r/new").is_none());
     // Cached entries still answer.
-    assert_eq!(cache.root_hash("/r/1"), None);
+    assert!(cache.root_repository("/r/1").is_none());
     assert_eq!(cache.skipped(), 1);
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(cache.hashes.len(), MAX_CACHED_FOLDERS);
