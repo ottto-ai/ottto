@@ -1,4 +1,5 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
+mod calls;
 mod command_lists;
 mod content;
 mod files;

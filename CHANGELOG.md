@@ -11,6 +11,8 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Codex: every command and connector call that ran inside one result counts as a call of its own, also when it ended after the result came back. Tokens and costs stay the same.
+- With Readable labels on, tool calls to a connector added through claude.ai now go by the connector's name in session-day counts and in the daily context totals when the Claude app wrote that name in the session.
 - The date an account started on this Mac now also comes from the account's settings. Ottto goes by the later of that date and the one saved on this Mac, also when the saved one is missing or cannot be read.
 - Session-day counts that wait to be sent now stay on the Mac after you log out or Ottto ends the connection. Counts from the last 14 days can be sent once the same account connects this Mac again.
 - A Codex sign-in that you stop now stays stopped, also when its account check finishes afterwards.
@@ -39,3 +41,4 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 - For supported inline images and models, Claude Code and Codex now estimate
   image tokens from dimensions. In our sample, Claude Code image estimates
   averaged about 66% of the previous level. Measured token totals stay the same.
+- The lines and characters of Claude Code's `MEMORY.md` are now counted as Claude Code loads the file: without its frontmatter, comment blocks and blank lines at both ends. A file where that cannot be told is counted whole, as before.

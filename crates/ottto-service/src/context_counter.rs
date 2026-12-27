@@ -751,6 +751,15 @@ struct Row {
     l: LargeCells,
 }
 
+/// A key's calls that brought no text: calls, failed and unknown not yet
+/// credited, and whether one was credited.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Apart {
+    k: Key,
+    held: [u64; 3],
+    called: bool,
+}
+
 fn no_large(l: &LargeCells) -> bool {
     *l == [0; 2]
 }
@@ -912,6 +921,10 @@ pub(crate) struct Window {
     previous_output: Option<u64>,
     previous_thinking: Option<u64>,
     rows: Vec<Row>,
+    /// Calls counted apart from a result. Not rows: a row's place decides
+    /// where a rounded token lands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<Apart>,
     /// Listed tools: name, definition size, already counted as loaded.
     tools: Vec<(Box<str>, u64, bool)>,
     /// One local raw-name hash per definition, in tools order. Zero marks a legacy slot.
@@ -1613,15 +1626,17 @@ impl Window {
     }
 
     /// A share carries its key, length, split weight, estimated tokens and file shares.
+    /// No status: the call was counted apart, the rest stays with the first share.
     pub(crate) fn tool_result_weighted(
         &mut self,
         call: Option<Key>,
         shares: impl IntoIterator<Item = (Key, u64, u64, u64, Option<files::ResultFiles>)>,
-        status: CallStatus,
+        status: impl Into<Option<CallStatus>>,
         hidden: Option<u64>,
         whole: bool,
         images: u64,
     ) {
+        let status = status.into();
         self.items[WAITING] += 1;
         let mut first = None;
         let mut waiting = Vec::new();
@@ -1641,11 +1656,11 @@ impl Window {
         self.marks.admit(waiting);
         if let Some(index) = call.map(|key| self.index(key)).or(first) {
             let counts = [
-                1,
-                u64::from(status == CallStatus::Failed),
+                u64::from(status.is_some()),
+                u64::from(status == Some(CallStatus::Failed)),
                 u64::from(hidden.is_some()),
                 hidden.unwrap_or_default(),
-                u64::from(status == CallStatus::Unknown),
+                u64::from(status == Some(CallStatus::Unknown)),
                 images,
             ];
             for (held, by) in self.rows[index].held.iter_mut().zip(counts) {
@@ -1655,9 +1670,31 @@ impl Window {
         self.whole[WAITING] = whole;
     }
 
+    /// One call of `key`, whatever result its text is in.
+    pub(crate) fn call(&mut self, key: Key, status: CallStatus) {
+        let new = || Apart {
+            k: key.clone(),
+            held: [0; 3],
+            called: false,
+        };
+        let entry = slot(&mut self.calls, |entry| entry.k == key, new);
+        let failed = u64::from(status == CallStatus::Failed);
+        let unknown = u64::from(status == CallStatus::Unknown);
+        for (held, by) in entry.held.iter_mut().zip([1, failed, unknown]) {
+            bump(held, by);
+        }
+    }
+
     /// Keep each raw definition until compaction. A checkpoint without hashes
-    /// can identify an existing definition only by its displayed name.
-    pub(crate) fn listed(&mut self, hash: u64, name: Box<str>, size: u64) {
+    /// can identify an existing definition only by its displayed name. A new
+    /// one goes by its connector's name when it has one.
+    pub(crate) fn listed(
+        &mut self,
+        hash: u64,
+        name: Box<str>,
+        connector: Option<Box<str>>,
+        size: u64,
+    ) {
         self.tool_hashes.resize(self.tools.len(), ToolHash(0));
         let hash = hash.max(1);
         let index = self
@@ -1670,7 +1707,7 @@ impl Window {
             self.tools_changed |= self.tools[i].1 != size;
             self.tools[i].1 = size;
         } else {
-            self.tools.push((name, size, false));
+            self.tools.push((connector.unwrap_or(name), size, false));
             self.tool_hashes.push(ToolHash(hash));
             self.tools_changed = true;
         }
@@ -1680,6 +1717,19 @@ impl Window {
     pub(crate) fn mask_tools(&mut self, key: impl Fn(&Key) -> Key, mask: fn(&str) -> Box<str>) {
         for row in &mut self.rows {
             row.k = key(&row.k);
+        }
+        for entry in take(&mut self.calls) {
+            let k = key(&entry.k);
+            let new = || Apart {
+                k: k.clone(),
+                held: [0; 3],
+                called: false,
+            };
+            let kept = slot(&mut self.calls, |kept| kept.k == k, new);
+            kept.called |= entry.called;
+            for (held, by) in kept.held.iter_mut().zip(entry.held) {
+                bump(held, by);
+            }
         }
         for (name, ..) in &mut self.tools {
             *name = mask(name);
@@ -1693,6 +1743,23 @@ impl Window {
     /// What entered since the last request is credited to this one (or, at
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
+        for entry in &mut self.calls {
+            let [calls, failed, unknown] = take(&mut entry.held);
+            if calls == 0 {
+                continue;
+            }
+            let today = day_sums(&mut self.out, self.day);
+            let cells = today.cells(self.start, &entry.k, &self.model);
+            let called = |row: &Row| row.n[CALLED] > 0 && row.k == entry.k;
+            let called = entry.called || self.rows.iter().any(called);
+            entry.called = true;
+            if carried && !called {
+                cells[FIRST] = self.requests;
+            }
+            for (slot, by) in [(CALLS, calls), (FAILED, failed), (UNKNOWN, unknown)] {
+                bump(&mut cells[slot], by);
+            }
+        }
         for row in &mut self.rows {
             // Without a request that carries it a result costs nothing.
             if carried && !no_large(&row.l) {
@@ -1706,7 +1773,8 @@ impl Window {
             let cells = today.cells(self.start, &row.k, &self.model);
             if row.held[CALLS] > 0 && row.n[CALLED] == 0 {
                 row.n[CALLED] = 1;
-                if carried {
+                let apart = |entry: &Apart| entry.called && entry.k == row.k;
+                if carried && !self.calls.iter().any(apart) {
                     cells[FIRST] = self.requests;
                 }
             }
@@ -1876,6 +1944,10 @@ impl Window {
                 .rows
                 .iter()
                 .map(|row| row.k.heap_bytes())
+                .sum::<usize>()
+            + self.calls.capacity() * size_of::<Apart>()
+            + (self.calls.iter())
+                .map(|entry| entry.k.heap_bytes())
                 .sum::<usize>()
             + self.tool_hashes.capacity() * size_of::<ToolHash>()
             + self.legacy_loads.as_ref().map_or(0, |(name, _)| name.len())
