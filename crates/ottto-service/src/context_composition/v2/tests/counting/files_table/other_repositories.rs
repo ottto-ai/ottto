@@ -31,6 +31,7 @@ fn repositories() -> PathBuf {
     let pointer = format!("gitdir: {}\n", linked.display());
     fs::write(root.join("side/.git"), pointer).unwrap();
     std::os::unix::fs::symlink(root.join("other/src"), root.join("other/linked")).unwrap();
+    std::os::unix::fs::symlink(root.join(".claude"), root.join("agent")).unwrap();
     root
 }
 
@@ -67,6 +68,8 @@ fn a_file_of_another_repository_has_that_repository_and_its_path_there() {
         ("other/src/gone.rs", None, None),
         ("outside/inner/src/a.rs", Some(Place::Outside), None),
         (".claude/tool/src/a.rs", Some(Place::Agent), None),
+        // The checkout really lies in the agent folder.
+        ("agent/tool/src/a.rs", Some(Place::Outside), None),
     ] {
         let (name, _) = asked(&root, file, Some(&own), true);
         assert!(name.0 == place, "{file}");

@@ -867,8 +867,9 @@ pub(crate) fn user() -> u32 {
 }
 
 /// Whether a checkout at this real path gives no name: the home folder of any
-/// account or a folder above it, a folder of another account, and the top
-/// folder of a disk or a cloud drive. Compared without case, as the disk does.
+/// account or a folder above it, a folder of another account, also on another
+/// disk, the agents' own folders, and the top folder of a disk or a cloud
+/// drive. Compared without case, as the disk does.
 fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     let folder = lower(folder);
@@ -880,8 +881,8 @@ fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
         return true;
     }
-    let of_account = |root: &str| {
-        let Ok(rest) = folder.strip_prefix(root.to_lowercase()) else {
+    let of_account = |place: &Path, root: &str| {
+        let Ok(rest) = place.strip_prefix(root.to_lowercase()) else {
             return false;
         };
         let mut parts = rest.components();
@@ -891,7 +892,18 @@ fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
         parts.next().is_none() || !(shared || home.as_ref().is_some_and(|h| folder.starts_with(h)))
     };
     use ottto_protocol::path_roots;
-    if of_account(path_roots::users()) || of_account(path_roots::home()) {
+    let account = |place: &Path| {
+        of_account(place, path_roots::users()) || of_account(place, path_roots::home())
+    };
+    let on_disk = folder.strip_prefix("/volumes").ok().map(|rest| {
+        let inside: PathBuf = rest.components().skip(1).collect();
+        Path::new("/").join(inside)
+    });
+    if account(&folder) || on_disk.as_deref().is_some_and(account) {
+        return true;
+    }
+    let mut agents = (home.iter()).flat_map(|home| [".claude", ".codex"].map(|own| home.join(own)));
+    if agents.any(|own| folder.starts_with(own)) {
         return true;
     }
     let drives = home.iter().flat_map(|home| {

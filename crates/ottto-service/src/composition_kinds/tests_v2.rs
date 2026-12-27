@@ -1972,11 +1972,20 @@ fn a_place_that_tells_whose_folder_it_is_gives_no_repository_name() {
         "~/Library/CloudStorage",
         "~/Library/CloudStorage/Drive",
         "~/Library/Mobile Documents/drive",
+        "~/.claude",
+        "~/.claude/tools/project",
+        "~/.codex/project",
+        "/Volumes/DiskUSERS/other",
+        "/Volumes/DiskUSERS/other/project",
     ] {
         assert!(hidden(folder), "{folder}");
     }
     let server = format!("{}other/project", path_roots::home());
     assert!(hidden(&server));
+    // An account whose home folder is on another disk.
+    let moved = PathBuf::from(format!("/Volumes/Disk{home}"));
+    assert!(names_an_owner(&moved, Some(&moved)));
+    assert!(!names_an_owner(&moved.join("project"), Some(&moved)));
     for folder in [
         "~/project",
         "~/Library/project",
@@ -1984,6 +1993,8 @@ fn a_place_that_tells_whose_folder_it_is_gives_no_repository_name() {
         "USERS/Shared/project",
         "/System/Volumes/DataUSERS/me/project",
         "/Volumes/Disk/project",
+        "/Volumes/DiskUSERS/Shared/project",
+        "~/project/.claude/worktrees/side",
         "~/Library/CloudStorage/Drive/project",
         "~/Library/Mobile Documents/drive/project",
         "/opt/project",
