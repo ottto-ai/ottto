@@ -42,6 +42,11 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
     hint.entrypoint_inherited_supported = flag("entrypoint_inherited_supported") == Some(true);
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
+    hint.task_epoch = value["task_epoch"].as_i64().filter(|&e| e >= 0);
+    hint.launchd_schedule = value["launchd_schedule_contract"] == "launchd_schedule.v1";
+    if hint.task_epoch.is_none() && (!value["task_epoch"].is_null() || hint.launchd_schedule) {
+        hint.scheduled_task_inventory_contract = None;
+    }
     hint.agent_memory_inventory_auto_compact =
         flag("agent_memory_inventory_auto_compact").unwrap_or(false);
     hint.agent_memory_inventory_folders = flag("agent_memory_inventory_folders").unwrap_or(false);

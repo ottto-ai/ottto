@@ -2,8 +2,8 @@
 //! arm of the context-footprint thread. At most every 6 hours it scans the
 //! memory folders of every registered Claude config folder and posts the
 //! filtered body when it differs from the last accepted one (or weekly). The
-//! same pass posts the Claude desktop scheduled task lists
-//! ([`scheduled_tasks`]); each post runs alone when only its contract is on.
+//! same pass posts legacy Claude desktop lists. Epoch-aware lists and
+//! matched launchd timers wake this thread separately ([`task_worker`]).
 //!
 //! It adds no thread, timer, uploader or state store: the thread, its cadence,
 //! the kill switches, the org opt-out, the Claude relay token and the names
@@ -18,6 +18,7 @@ mod load_rule;
 mod scan;
 pub(crate) use scan::{checked_home_label, open_regular, plain_text, volume_is_local};
 mod scheduled_tasks;
+pub(crate) mod task_worker;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -91,7 +92,8 @@ fn lifecycle(support_dir: &Path) -> (u64, bool) {
 
 /// Called in the source erasure turn, so a pass's check-then-write sees the
 /// old or the new generation, never a write after the change.
-fn advance_lifecycle(support_dir: &Path, uninstalling: bool) {
+fn advance_lifecycle(support_dir: &Path, uninstalling: bool, source: Option<SnapshotSource>) {
+    task_worker::stop(support_dir, source);
     let mut lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let entry = lifecycle.entry(support_dir.to_path_buf()).or_default();
     entry.0 = entry.0.wrapping_add(1);
@@ -100,13 +102,13 @@ fn advance_lifecycle(support_dir: &Path, uninstalling: bool) {
 
 /// Logout: a pass started before it sends and writes nothing.
 pub(crate) fn end_passes(support_dir: &Path) {
-    crate::snapshot_sync::with_source_erasure_turn(|| advance_lifecycle(support_dir, false));
+    crate::snapshot_sync::with_source_erasure_turn(|| advance_lifecycle(support_dir, false, None));
 }
 
 /// Uninstall: from now on no pass in this process sends or writes, so none
 /// recreates the support folder the uninstall removes.
 pub(crate) fn fence_for_uninstall(support_dir: &Path) {
-    crate::snapshot_sync::with_source_erasure_turn(|| advance_lifecycle(support_dir, true));
+    crate::snapshot_sync::with_source_erasure_turn(|| advance_lifecycle(support_dir, true, None));
 }
 
 /// Forgetting a Claude account: a pass started with the old roster sends and
@@ -118,7 +120,7 @@ pub(crate) fn fence_for_uninstall(support_dir: &Path) {
 /// uninstall began, nothing is written.
 pub(crate) fn forget_root(support_dir: &Path, root_id: &str) {
     crate::snapshot_sync::with_source_erasure_turn(|| {
-        advance_lifecycle(support_dir, false);
+        advance_lifecycle(support_dir, false, Some(SnapshotSource::ClaudeCode));
         let path = record_path(support_dir);
         let absent = matches!(
             std::fs::symlink_metadata(&path),
@@ -271,7 +273,8 @@ fn pass_steps(
     // part (the memory part keeps its own gate).
     let tasks_on = pass.hint.scheduled_task_inventory_contract.as_deref()
         == Some(scheduled_tasks::SCHEMA)
-        && pass.hint.mcp_inventory_harvest_enabled;
+        && pass.hint.mcp_inventory_harvest_enabled
+        && pass.hint.task_epoch.is_none();
     if !memory_on && !tasks_on {
         return Outcome::status("contract_off");
     }
@@ -1034,7 +1037,7 @@ fn rfc3339(time: SystemTime) -> String {
 /// Called in the source erasure turn: a pass started before the erasure
 /// never writes the record back, even after the source is turned on again.
 pub(crate) fn erase_record(support_dir: &Path) -> Result<()> {
-    advance_lifecycle(support_dir, false);
+    advance_lifecycle(support_dir, false, Some(SnapshotSource::ClaudeCode));
     match std::fs::remove_file(record_path(support_dir)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

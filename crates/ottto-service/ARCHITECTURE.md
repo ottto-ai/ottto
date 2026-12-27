@@ -1794,7 +1794,8 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
   which resolves auto-compact and runtime defaults together for each Claude
-  config folder when requested and also posts the Claude desktop scheduled task lists,
+  config folder when requested. Its worker also sends Claude desktop scheduled task lists
+  and matched launchd timers on a separate signal from snapshot sync,
   with inventory upload limits described in [privacy](../../docs/privacy.md)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.

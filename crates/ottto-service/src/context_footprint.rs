@@ -21,6 +21,7 @@ mod folder_trust;
 mod memory_inventory;
 mod pass_account;
 use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
+pub(crate) use memory_inventory::task_worker;
 pub(crate) use memory_inventory::{
     checked_home_label, end_passes as end_memory_inventory_passes,
     erase_record as erase_memory_inventory_record,
@@ -354,6 +355,8 @@ pub fn spawn_context_footprint_sync(daemon: &crate::LocalDaemon) -> Result<()> {
     let projection = Arc::clone(&daemon.footprint_cwds);
     let codex_preludes = Arc::clone(&daemon.codex_preludes);
     let inputs = daemon.footprint_cwds.inputs();
+    let task_daemon = daemon.clone();
+    let task_home = home.clone();
     let mut harvest = move |[claude, codex]: [bool; 2]| {
         let _stage = StageWindow::begin("unknown", "offpass_context_footprint");
         let claude = claude.then(|| harvest_all_once(&home, &support_dir, &projection));
@@ -373,7 +376,9 @@ pub fn spawn_context_footprint_sync(daemon: &crate::LocalDaemon) -> Result<()> {
         .spawn(move || {
             let mut schedule = ContextSchedule::default();
             loop {
-                context_cycle(&inputs, &mut schedule, &mut harvest);
+                if context_cycle(&inputs, &mut schedule, &mut harvest) {
+                    task_worker::drain(&task_daemon, &task_home, &default_support_dir());
+                }
             }
         })
         .map_err(|error| anyhow!("spawn context footprint sync: {error}"))?;
@@ -394,7 +399,7 @@ fn context_cycle(
     inputs: &FootprintInputs,
     schedule: &mut ContextSchedule,
     harvest: &mut impl FnMut([bool; 2]) -> Result<ContextHarvestOutcome>,
-) {
+) -> bool {
     let new = |arrived: &[bool; 2]| -> [bool; 2] {
         std::array::from_fn(|i| arrived[i] && !schedule.harvested[i])
     };
@@ -402,11 +407,17 @@ fn context_cycle(
         due.saturating_duration_since(Instant::now())
     });
     let arrived = inputs.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let first = new(&inputs
+    let (mut ready, _) = inputs
         .1
-        .wait_timeout_while(arrived, wait, |arrived| new(arrived) == [false; 2])
-        .unwrap_or_else(PoisonError::into_inner)
-        .0);
+        .wait_timeout_while(arrived, wait, |(arrived, tasks)| {
+            !*tasks && new(arrived) == [false; 2]
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    if std::mem::take(&mut ready.1) {
+        return true;
+    }
+    let first = new(&ready.0);
+    drop(ready);
     let first = (first != [false; 2]).then_some(first);
     let sources = first.unwrap_or(schedule.harvested);
     let refused = match harvest(sources) {
@@ -423,19 +434,20 @@ fn context_cycle(
     };
     schedule.due = Some(Instant::now() + next_context_cycle_delay(refused));
     schedule.harvested = std::array::from_fn(|i| schedule.harvested[i] || sources[i]);
+    false
 }
 
 /// Set per source (Claude, Codex) by its first snapshot-sync delivery a harvest
-/// can use, which alone wakes the thread; one per daemon, never reset, RAM only.
+/// can use. A separate task signal never starts a workspace harvest.
 #[derive(Debug, Default)]
-pub(crate) struct FootprintInputs(Mutex<[bool; 2]>, std::sync::Condvar);
+pub(crate) struct FootprintInputs(Mutex<([bool; 2], bool)>, std::sync::Condvar);
 
 impl FootprintInputs {
     pub(crate) const CLAUDE: usize = 0;
     pub(crate) const CODEX: usize = 1;
     pub(crate) fn deliver(&self, source: usize) {
         let mut arrived = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !std::mem::replace(&mut arrived[source], true) {
+        if !std::mem::replace(&mut arrived.0[source], true) {
             self.1.notify_all();
         }
     }

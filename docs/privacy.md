@@ -369,6 +369,12 @@ prompt argument without the option. This leaves the live candidate set unchanged
 For an attributed launchd run, the daemon uploads a keyed job identifier.
 With readable labels and attribution labels enabled and server support,
 it also uploads the job's label when it fits the 96-byte ASCII token limit.
+With **Usage check from your Mac** and those permissions on, a server that
+requests schedules can receive the matched job's interval in seconds and
+calendar settings. The daemon reads the current LaunchAgent files and sends
+only unambiguous matches, with the same keyed ID, the source, Mac ID, read
+time and task epoch. These settings travel separately from usage. No command,
+prompt, path or list of other jobs accompanies them.
 
 Session attribution can also read launch events written by an instrumented
 launcher into `~/.ottto/launch-events/pending/`. This is the only way Ottto can
@@ -762,12 +768,12 @@ the server accepts it. Turning off the organization's MCP inventory harvesting
 setting does not stop it: auto memory inventory can still be collected and
 accepted.
 
-Claude desktop scheduled task lists: in the same pass, with both **Usage check
-from your Mac** and **MCP inventory harvesting** on, when the server asks for
-them, the daemon reads every
+Claude desktop scheduled task lists: when **Usage check from your Mac** is on
+and the server requests a list for the current task epoch, the daemon reads every
 `claude-code-sessions/<account>/<organization>/scheduled-tasks.json` in the
-Claude desktop app's data folders and uploads one list per Mac. Turning off the
-organization's MCP inventory harvesting setting stops this once the Mac sees it.
+Claude desktop app's data folders and uploads one list per Mac with that epoch.
+This works with context and MCP inventory harvesting off. With an older server
+the list still requires MCP inventory harvesting and a Claude workspace harvest.
 Each task's
 schedule (a cron expression of digits and `* / , -`, a named form such as
 `@daily`, or a one-time fire time), whether it is on, model, permission mode,
@@ -783,11 +789,9 @@ id, name, description or folder name that looks like a path, a link, an email
 address or a credential is not sent, nor is a folder name over 200 characters.
 The task's prompt, file paths, folder paths and session ids stay on the Mac.
 Rows that would be sent byte for byte the same are sent once, even from
-different folders. The pass runs at most every six hours (sooner after the
-destination changes or Readable labels is turned off) and only after the
-daemon, since it started, has seen a recently changed Claude Code transcript
-that names a working folder (the session can be older than the daemon). It
-uploads a list that changed. An unchanged list becomes eligible to resend on
+different folders. The daemon reads on the first eligible response after
+startup, when the destination, permissions or epoch change, and at six-hour
+intervals while authorized. It uploads a list that changed. An unchanged list becomes eligible to resend on
 the next pass after a week has elapsed since the server last accepted it for
 that destination. If the app's data folders cannot all be listed or any list
 cannot be read whole, nothing is sent and the server keeps the previous list;

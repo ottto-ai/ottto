@@ -186,7 +186,7 @@ fn gzip_preserves_uploaded_json() {
 
     // Whitespace in the supplied slices must survive as well.
     let bytes = serde_json::to_vec_pretty(&value).unwrap();
-    let inventories: [(&str, Post<[u8]>); 2] = [
+    let inventories: [(&str, Post<[u8]>); 3] = [
         (
             "agent-memory/inventory",
             SnapshotApiClient::upload_agent_memory_inventory,
@@ -194,6 +194,10 @@ fn gzip_preserves_uploaded_json() {
         (
             "scheduled-tasks/inventory",
             SnapshotApiClient::upload_scheduled_task_inventory,
+        ),
+        (
+            "scheduled-tasks/launchd-observations",
+            SnapshotApiClient::upload_launchd,
         ),
     ];
     for (path, send) in inventories {
