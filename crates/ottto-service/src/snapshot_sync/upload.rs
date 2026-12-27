@@ -525,9 +525,9 @@ pub(super) fn attach_head_conflict_answers(
                         if observation.status != "retracted")
                 })
         }) {
-            // Over the patch bound the answer stays unmarked, as before.
+            // A list too long to go whole stays unmarked.
             patch.full_replacement = true;
-            patch.full_replacement = patch.validate();
+            patch.full_replacement = patch.goes_whole();
         }
         attached = attached.saturating_add(1);
     }

@@ -1,5 +1,5 @@
-//! Uploads past the server's per-patch and per-session cache bounds, and
-//! accepted-state budget regressions.
+//! Uploads of long cache lists, past the server's per-session cache bounds,
+//! and accepted-state budget regressions.
 //! No fixture content comes from a provider account.
 use crate::snapshots::cache_observations::{Operation, MAX_OPERATIONS, MAX_ROWS, MAX_STATE_BYTES};
 use crate::snapshots::*;
@@ -91,19 +91,22 @@ fn settle(requests: &[OwnedRequest], mut prior: Option<Value>) -> Value {
     }
 }
 
-/// [behaviour] The detector keeps every break. Each upload sends at most
-/// one patch (64 operations); the rest follow on later uploads up to the
-/// server's per-session state bound, past which the count stays exact.
+/// [behaviour] The detector keeps every break. One upload sends them all,
+/// up to the server's per-session state bound, past which the count is exact.
 #[test]
-fn long_session_uploads_every_break_across_patches_with_exact_omitted_count() {
-    // One patch, one past it, past the old row bound (128), and one past the
-    // per-session row bound.
-    for breaks in [64, 65, 200, MAX_ROWS + 1] {
+fn long_session_uploads_every_break_in_one_upload_with_exact_omitted_count() {
+    // A list sent whole, one past it, longer ones, the per-session row bound
+    // and one past it.
+    for breaks in [64, 65, 210, MAX_ROWS, MAX_ROWS + 1] {
         let requests = session("", breaks);
         let wire = cache_wire("s", &requests, true);
         assert_eq!(upserted(&wire), colds(0..breaks), "{breaks}");
         assert_eq!(wire.coverage, "complete", "{breaks}");
-        let state = settle(&requests, None);
+        let (sent, state) = upload(&requests, None);
+        assert_eq!(sent.operations.len(), breaks.min(MAX_ROWS), "{breaks}");
+        let left_out = (breaks > MAX_ROWS).then_some(1);
+        assert_eq!(sent.omitted_observation_count, left_out, "{breaks}");
+        assert_eq!(settle(&requests, None), state, "one upload settles");
         let rows = state["observations"].as_array().unwrap();
         let omitted = state["omitted_observation_count"].as_u64().unwrap_or(0);
         assert_eq!(
@@ -220,7 +223,6 @@ fn growing_session_uploads_match_full_uploads_without_retractions() {
         for length in [21, 127, 128, 129, 130, 131, 141, full.len()] {
             let (wire, state) = upload(&full[..length], prior.as_ref());
             assert_eq!(retracted(&wire), 0, "length {length}");
-            assert!(wire.operations.len() <= MAX_OPERATIONS);
             let row_64 = state["observations"]
                 .as_array()
                 .unwrap()
@@ -248,13 +250,86 @@ fn growing_session_uploads_match_full_uploads_without_retractions() {
     }
 }
 
+/// [behaviour] A session that sent the first rows of its list as a cut patch
+/// sends the rest in one upload, and none of the rows the server holds.
+#[test]
+fn a_list_first_sent_cut_completes_in_one_upload() {
+    let requests = session("", 210);
+    let mut first = partial(first_patch(&requests));
+    first.omitted_observation_count = Some(210 - MAX_OPERATIONS as u64);
+    let prior = cache_state_from_patch(None, &first).unwrap();
+    let (wire, state) = upload(&requests, Some(&prior));
+    // A complete patch goes in event-id order.
+    let (mut sent, mut rest) = (upserted(&wire), colds(MAX_OPERATIONS..210));
+    sent.sort();
+    rest.sort();
+    assert_eq!(sent, rest);
+    assert_eq!(retracted(&wire), 0);
+    assert_eq!(
+        (wire.coverage.as_str(), wire.omitted_observation_count),
+        ("complete", None)
+    );
+    assert_eq!(state, upload(&requests, None).1);
+    let (again, settled) = upload(&requests, Some(&state));
+    assert!(again.operations.is_empty());
+    assert_eq!(settled, state);
+}
+
+/// [behaviour] A full list still takes the last row's completion, and counts
+/// the events after it.
+#[test]
+fn a_full_list_takes_a_changed_row_and_counts_the_rest() {
+    let all = session("", MAX_ROWS + 5);
+    // The last kept break still awaits its next request.
+    let (_, prior) = upload(&all[..2 * MAX_ROWS], None);
+    assert_eq!(prior["observations"].as_array().unwrap().len(), MAX_ROWS);
+    let (wire, state) = upload(&all, Some(&prior));
+    assert_eq!(upserted(&wire), colds(MAX_ROWS - 1..MAX_ROWS));
+    assert_eq!(
+        (wire.coverage.as_str(), wire.omitted_observation_count),
+        ("partial", Some(5))
+    );
+    assert_eq!(state["observations"].as_array().unwrap().len(), MAX_ROWS);
+}
+
+/// [behaviour] A short list of wide rows sends only what the server lacks.
+#[test]
+fn a_short_wide_list_sends_only_the_rows_the_server_lacks() {
+    let mut wide = cache_wire("s", &session("", 40), true);
+    for op in &mut wide.operations {
+        if let Operation::Upsert { observation } = op {
+            **observation = large_row(observation.as_ref().clone(), 32);
+        }
+    }
+    assert!(wide.validate() && !wide.goes_whole());
+    let prepared = |prior: Option<&Value>| {
+        let mut item = crate::snapshots::tests::sample_session_artifact_item();
+        item.cache_observations = Some(wide.clone());
+        prepare_cache_observations(&mut item, prior);
+        (
+            item.cache_observations.unwrap(),
+            item.cache_observations_state.unwrap(),
+        )
+    };
+    let (first, state) = prepared(None);
+    assert_eq!(
+        (first.operations.len(), first.coverage.as_str()),
+        (40, "complete")
+    );
+    let (again, settled) = prepared(Some(&state));
+    assert!(again.operations.is_empty());
+    assert_eq!(settled, state);
+}
+
 #[test]
 fn partial_never_retracts_prior_and_extra_prior_ids_make_count_unknown() {
     let (_, prior) = upload(&session("old_", 10), None);
-    let (wire, state) = upload(&session("", 65), Some(&prior));
+    let (wire, state) = upload(&session("", MAX_ROWS + 1), Some(&prior));
+    assert_eq!(wire.coverage, "partial");
     assert_eq!(retracted(&wire), 0);
     assert_eq!(wire.omitted_observation_count, None);
-    assert_eq!(state["observations"].as_array().unwrap().len(), 74);
+    assert_eq!(upserted(&wire), colds(0..MAX_ROWS - 10));
+    assert_eq!(state["observations"].as_array().unwrap().len(), MAX_ROWS);
     for row in prior["observations"].as_array().unwrap() {
         assert!(state["observations"].as_array().unwrap().contains(row));
     }
@@ -279,7 +354,7 @@ fn rows(wire: &CacheObservations) -> Vec<cache_observations::Observation> {
         .collect()
 }
 
-/// The first patch's rows of a session past the operation bound.
+/// The rows a version that cut a patch at `MAX_OPERATIONS` sent first.
 fn first_patch(requests: &[OwnedRequest]) -> Vec<cache_observations::Observation> {
     let mut rows = rows(&cache_wire("s", requests, true));
     rows.truncate(MAX_OPERATIONS);
@@ -464,7 +539,8 @@ fn a_returned_list_that_is_full_settles_after_one_upload() {
 
 #[test]
 fn dropped_replacement_is_present_and_not_counted_as_omitted() {
-    let desired = first_patch(&session("", 65));
+    // Wide rows, more than the server's list keeps.
+    let desired = rows(&cache_wire("s", &session("", 100), true));
     let prior = cache_state_from_patch(None, &partial(desired[..10].to_vec())).unwrap();
     let mut selected = desired[10..].to_vec();
     selected.extend_from_slice(&desired[..10]);
@@ -481,8 +557,8 @@ fn dropped_replacement_is_present_and_not_counted_as_omitted() {
     let state = item.cache_observations_state.unwrap();
     assert!(wire.validate() && cache_state_within_limits(&state));
     let present = state["observations"].as_array().unwrap().len();
-    assert_eq!(wire.omitted_observation_count, Some(65 - present as u64));
-    assert!(wire.operations.len() < MAX_OPERATIONS);
+    assert_eq!(wire.omitted_observation_count, Some(101 - present as u64));
+    assert!(wire.operations.len() < 90, "rows are left out for the size");
 }
 
 #[test]
@@ -533,17 +609,15 @@ fn cumulative_row_cap_and_metadata_only_refusal_preserve_accepted_evidence() {
 }
 
 #[test]
-fn complete_patch_over_operation_budget_falls_back_without_partial_deletions() {
-    // Rows on requests outside this read are kept, so the patch's own rows
-    // exceed the operation budget.
+fn a_long_complete_patch_keeps_rows_of_requests_outside_this_read() {
     let (_, prior) = upload(&session("old_", 10), None);
     let (wire, state) = upload(&session("", MAX_OPERATIONS + 1), Some(&prior));
-    assert_eq!(wire.coverage, "partial");
+    assert_eq!(wire.coverage, "complete");
     assert_eq!(wire.omitted_observation_count, None);
     assert_eq!(retracted(&wire), 0);
     assert_eq!(
         state["observations"].as_array().unwrap().len(),
-        10 + MAX_OPERATIONS
+        10 + MAX_OPERATIONS + 1
     );
 }
 
@@ -596,8 +670,8 @@ fn malformed_accepted_rows_refuse_complete_and_partial_cache_updates() {
 }
 
 #[test]
-fn under_cap_byte_trim_keeps_the_session_prefix_even_with_backwards_clocks() {
-    let mut requests = session("", 64);
+fn byte_trim_keeps_the_session_prefix_even_with_backwards_clocks() {
+    let mut requests = session("", 100);
     let count = requests.len() as i64;
     for (index, request) in requests.iter_mut().enumerate() {
         request.slot.occurred_at = request_time(count - index as i64);
@@ -625,8 +699,8 @@ fn under_cap_byte_trim_keeps_the_session_prefix_even_with_backwards_clocks() {
         }
     }
     assert!(
-        !padded.validate(),
-        "force a byte-budget fallback below 64 rows"
+        !cache_state_within_limits(&cache_state_from_patch(None, &padded).unwrap()),
+        "force a byte-budget fallback below 100 rows"
     );
     item.cache_observations = Some(padded);
     prepare_cache_observations(&mut item, None);
@@ -634,11 +708,11 @@ fn under_cap_byte_trim_keeps_the_session_prefix_even_with_backwards_clocks() {
     assert_eq!(wire.coverage, "partial");
     assert!(wire.validate());
     assert!(!wire.operations.is_empty());
-    assert!(wire.operations.len() < MAX_OPERATIONS);
+    assert!(wire.operations.len() < 100);
     assert_eq!(upserted(&wire), colds(0..wire.operations.len()));
     assert_eq!(
         wire.omitted_observation_count,
-        Some((64 - wire.operations.len()) as u64)
+        Some((100 - wire.operations.len()) as u64)
     );
     assert_eq!(retracted(&wire), 0);
     let state = item.cache_observations_state.unwrap();

@@ -29,23 +29,25 @@ unknown. These explanations are hypotheses; they establish no billing or
 provider cache lifetime guarantee. Missing predecessors, uncertain order, and
 unknown counters cannot supply an unexpected-loss baseline.
 
-The optional `cache_observations` patch uses bounded upsert/retract operations.
+The optional `cache_observations` patch uses upsert/retract operations.
 Gate materializes the cumulative current set, so corrections and retractions
-produce self-contained downstream evidence. V1 permits 64 operations and
-128 KiB per patch; cumulative state permits 512 rows and 640 KiB. Overflow
-reports partial coverage and omitted counts while preserving accepted evidence;
-it does not silently evict rows or introduce another uploader.
+produce self-contained downstream evidence. A patch of at most 64 operations
+and 128 KiB goes whole on every upload of its session; a longer list sends, in
+one upload, the rows the server lacks. Cumulative state permits 512 rows and
+640 KiB. Overflow reports partial coverage and omitted counts while preserving
+accepted evidence; it does not silently evict rows or introduce another
+uploader.
 
-Codex sessions exceeding 64 observations send the earliest 64 in owned session
-order plus the exact number of later observations. Appends can complete the last
-row's next-request witness without rotating prefix membership. Claude's existing
-overflow gate is unchanged. Selection retains at most 64 rows; the existing
-request replay and duplicate checks still scale with the retained request book.
-This compatibility repair does not yet provide incremental detector execution.
+A session with more observations than the cumulative state permits sends the
+earliest ones in owned session order plus the exact number of later
+observations. Appends can complete the last row's next-request witness without
+rotating prefix membership. Claude's existing overflow gate is unchanged. The
+existing request replay and duplicate checks still scale with the retained
+request book. There is no incremental detector execution.
 
 Preparation validates both the patch and its actual completion against accepted
-state. If either exceeds a budget, it removes suffix upserts and checks the merge
-again. Codex trims in owned session order, including under-cap byte trimming;
+state. If the completion exceeds a budget, it removes suffix upserts and checks
+the merge again. Codex trims in owned session order, including under-cap byte trimming;
 fitting complete patches keep the existing event-ID wire order. Partial patches
 never retract accepted rows. An accepted row that cannot be parsed refuses the
 cache update rather than disappearing from the cumulative bound. A dropped
@@ -103,7 +105,7 @@ partial list. A
 marked patch already completes from empty, so the receiver replaces the
 session's cache state rather than merging onto a predecessor this collector
 never acknowledged. The marker is transport-only (outside the body witness and semantic revision),
-omitted when false, and dropped when it would exceed the patch bound. Only the
+omitted when false, and left off a list too long to go whole. Only the
 exact stored ACK of a marked answer records cache state, from empty. A session
 with accepted local cache state, an ordinary upload and Pi stay unmarked.
 

@@ -2423,7 +2423,7 @@ fn uploaded_cache_breaks(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A Codex session past one upload patch of cache breaks keeps tailing with
+/// A Codex session with more than 64 cache breaks keeps tailing with
 /// full-read parity, and every pass keeps every break in session order.
 #[test]
 fn sampled_native_codex_over_cap_cache_breaks_tail_with_full_parse_parity() {
