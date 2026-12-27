@@ -1547,6 +1547,7 @@ pub(super) fn finish_sync_source(
     let projected_pending_head_file_witnesses =
         upload_progress.pending_cache_head_file_witnesses(&index);
     let mut accepted = 0;
+    let mut refused_for_now = false;
     let bootstrap_offer_finished = bootstrap_capacity_error.is_some();
     let upload_result = if let Some(error) = bootstrap_capacity_error {
         Err(error)
@@ -1608,8 +1609,10 @@ pub(super) fn finish_sync_source(
             ack_retention::require_settlement(result, ack_admission_limited, &upload_progress)
         })
         .map(|result| {
+            let result = with_bootstrap_deferred(result, bootstrap_deferred);
+            refused_for_now = matches!(result, ResumableUploadResult::Deferred { .. });
             with_retained_refusal_conflicts(
-                with_bootstrap_deferred(result, bootstrap_deferred),
+                result,
                 &index,
                 &upload_progress,
                 reason_reoffer::now_unix_seconds(),
@@ -2046,9 +2049,9 @@ pub(super) fn finish_sync_source(
         walk_idle_pass,
         end,
     )?;
-    // A refusal for good is an answer, and a hold keeps its own reason; only a
-    // body the server refused for now is still to be sent.
-    let refused_for_now = deferred_entity_count.is_some() && !resolved_permanent_rejections;
+    // A refusal for good is an answer, and a hold keeps its own reason. A
+    // conflict retained under such a refusal can wait a day or more for its
+    // next offer, so only what this pass offered counts.
     super::note_all_sent(source, Some(!left_for_later && !refused_for_now));
     Ok(())
 }

@@ -143,16 +143,14 @@ impl SourceCadence {
         }
         self.last_activity_at = Some(now);
         self.state = LocalCollectorState::Hot;
+        if let Some(pulse) = self.collection.as_mut() {
+            pulse.all_sent = false;
+        }
     }
 
     pub fn record_account_switch(&mut self, now: Instant) {
         self.record_file_event(now);
         self.last_scan_at = None;
-    }
-
-    /// No file event and no newer server activity since the last scan.
-    pub(crate) fn unchanged_since_scan(&self) -> bool {
-        self.state != LocalCollectorState::Hot && self.last_activity_at <= self.last_scan_at
     }
 
     pub fn set_power_stretch(&mut self, multiplier: u32) {

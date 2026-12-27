@@ -966,6 +966,49 @@ fn conflicting_reoffer_keeps_refusal_cooldown_and_follow_up() {
     );
 }
 
+/// A conflict retained under a permanent refusal keeps every later pass
+/// unsettled, for as long as nothing offers the body again. It holds
+/// `all_sent_at` in the pass that offered it, not in those later ones.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests)]
+#[serial(client_report)]
+fn a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at() {
+    if !supported("a_conflict_retained_under_a_refusal_does_not_hold_all_sent_at") {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    let sent_at = || crate::snapshot_sync::all_sent_at(&[source]);
+    let t0 = current_unix_seconds();
+    let mut pipeline = ReofferPipeline::new("all-sent-refusal", Answer::Refuse(ORIGINAL_PAIR), t0);
+    crate::snapshot_sync::reset_collection_health(source);
+    crate::snapshot_sync::start_collection_health(source);
+    assert!(pipeline.cycle(t0).result.is_ok());
+    let refused = sent_at();
+    assert!(refused.is_some(), "a refusal for good is an answer");
+    let fingerprint = fingerprint_of(&pipeline.server.offered()[0]);
+
+    pipeline.server.answer(Answer::Conflict);
+    let t1 = t0 + DAY + 60;
+    let mut offered = pipeline.cycle(t1);
+    assert!(offered.result.is_ok(), "{:?}", offered.result);
+    assert_eq!(sent_at(), refused, "refused for now in this pass");
+
+    // A refusal without a daily offer never leaves the conflict's debt.
+    let refusal = offered.progress.permanent_rejections.get_mut(&fingerprint);
+    refusal.unwrap().reoffer = None;
+    offered.progress.save(&offered.progress_path).unwrap();
+    assert!(pipeline.cycle(t1 + 600).result.is_ok());
+    assert_eq!(pipeline.server.offered().len(), 2, "nothing was offered");
+    assert_eq!(
+        pipeline.server.last_terminal()["last_error_code"],
+        "server_error",
+        "the pass is still unsettled"
+    );
+    assert_ne!(sent_at(), refused, "and the time moves");
+    crate::snapshot_sync::reset_collection_health(source);
+}
+
 /// Once the session's head moved past the refused body, the old
 /// body is never re-offered and no re-admission raises the session's usage.
 #[test]

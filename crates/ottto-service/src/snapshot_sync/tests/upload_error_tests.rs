@@ -186,15 +186,26 @@ fn all_sent_at_is_the_oldest_source_and_stands_until_a_file_changes() {
         assert_eq!(all_sent_at(&[two, one]), first);
 
         note_all_sent(one, None);
-        let waited = all_sent_at(&[one]);
-        assert_ne!(waited, first, "nothing changed since the scan");
+        assert_ne!(all_sent_at(&[one]), first, "nothing changed since");
+        // The server's count of recent records is no change on this machine.
         with_source_cadence_state(one, |cadence| {
-            cadence.record_file_event(crate::scan_clock::now() + Duration::from_secs(1))
+            cadence.record_backend_hint(crate::scan_clock::now(), 5, true, true)
+        });
+        let before_hint = all_sent_at(&[one]);
+        note_all_sent(one, None);
+        let waited = all_sent_at(&[one]);
+        assert_ne!(waited, before_hint, "a repeated server count");
+        with_source_cadence_state(one, |cadence| {
+            cadence.record_file_event(crate::scan_clock::now())
         });
         note_all_sent(one, None);
         assert_eq!(all_sent_at(&[one]), waited, "a file changed");
+        note_all_sent(one, Some(true));
+        let sent = all_sent_at(&[one]);
+        assert_ne!(sent, waited, "the next pass sent it");
         note_all_sent(one, Some(false));
-        assert_eq!(all_sent_at(&[one]), waited, "a pass left something");
+        note_all_sent(one, None);
+        assert_eq!(all_sent_at(&[one]), sent, "a pass left something");
         reset_collection_health(one);
         assert_eq!(all_sent_at(&[one]), None, "paused");
     });

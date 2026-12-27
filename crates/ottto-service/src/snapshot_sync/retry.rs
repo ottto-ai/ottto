@@ -164,12 +164,11 @@ pub(crate) fn reset_collection_health(source: SnapshotSource) {
 }
 
 /// Records whether a pass left nothing to send. `None` is a round without a
-/// pass: the last answer stands unless something changed since the last scan.
+/// pass: the last answer stands, unless a file event withdrew it.
 pub(crate) fn note_all_sent(source: SnapshotSource, all_sent: Option<bool>) {
     with_source_cadence_state(source, |cadence| {
-        let unchanged = cadence.unchanged_since_scan();
         if let Some(pulse) = cadence.collection.as_mut() {
-            pulse.all_sent = all_sent.unwrap_or(pulse.all_sent && unchanged);
+            pulse.all_sent = all_sent.unwrap_or(pulse.all_sent);
             if pulse.all_sent {
                 pulse.all_sent_at = Some(OffsetDateTime::now_utc());
             }

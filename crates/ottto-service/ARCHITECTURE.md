@@ -755,8 +755,10 @@ pass included; a round that skips the pass because the cadence is not due renews
 changed. A failed, shed or offline round, an entity refused for now, a page or file cut at its
 budget and a first import that can go on leave it where it was. A permanent refusal or a local
 hold does not: the entity waits on something other than the next round. An entity refused for now
-counts only in the round that offered it; its own retry clock may run through clean rounds.
-Absent means unknown: after a start until each source that is on ended such a round.
+counts only in the round that offered it; its own retry clock may run through clean rounds. So
+does a changed body retained under a permanent refusal, whose next offer can be a day away.
+Nor does what a later round picks up by itself on an established source: the rest of a routine
+walk, a paused group, a member found late, context catch-up bodies. Absent means unknown: after a start until each source that is on ended such a round.
 
 Existing resource records carry fixed command classes, child starts and per-PID
 child CPU totals; arguments, paths and command output are never included.

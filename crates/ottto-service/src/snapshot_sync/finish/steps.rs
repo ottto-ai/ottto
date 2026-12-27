@@ -386,11 +386,7 @@ pub(super) fn settle_pass_and_markers(
     let mut left_for_later = scan_result.continuation_ticket().is_some()
         || (scan_result.page_byte_budget_hit && scan_result.census_status.pending_work)
         || continuation::resident_scan_requested(scan_result, first_read_bootstrap)
-        || (first_read_bootstrap
-            && (runnable
-                || backfill_state
-                    .first_read_tier(upload_destination_namespace, source)
-                    .is_some()));
+        || (first_read_bootstrap && runnable);
     if let Some(first_import) = continuation::resident_scan_request_after_settlement(
         scan_result,
         first_read_bootstrap,
