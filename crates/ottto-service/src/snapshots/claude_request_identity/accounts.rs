@@ -19,9 +19,9 @@ use std::sync::Arc;
 /// telemetry row) takes the account the latest earlier request's own
 /// telemetry named, marked `carried_forward`; gaps before the first such
 /// request take it, marked `carried_backward`, unless the Desktop record names
-/// another login (`desktop_start`). Only own telemetry seeds, never
-/// a fill (marker, start, bound, retained, root) or a copied request. A row
-/// naming no valid account blocks the carry on both sides.
+/// another login. Only own telemetry seeds, never a fill (marker, start, bound,
+/// retained, root) or a copied request. A row naming no valid account blocks
+/// the carry on both sides.
 struct Carry<'o> {
     /// The normal read holds every request of this transcript.
     complete: bool,
@@ -36,9 +36,9 @@ struct Carry<'o> {
     /// 8 bytes per request, at most 512 KiB (native 65,536 cap).
     pending: Vec<&'o mut crate::snapshots::ClaudeTranscriptUsageOccurrence>,
     closed: usize,
-    /// A request before the first own one was no plain gap, so the session's
-    /// first requests are not all without telemetry.
-    late: bool,
+    /// The session does not begin with a plain gap, or has contradictory
+    /// telemetry: its first requests are no case for the Desktop record.
+    no_start: bool,
     counts: CarryCounts,
 }
 
@@ -52,7 +52,7 @@ impl Carry<'_> {
             first: None,
             pending: Vec::new(),
             closed: 0,
-            late: false,
+            no_start: false,
             counts: CarryCounts::default(),
         }
     }
@@ -441,42 +441,6 @@ impl RequestAccounts {
     }
 }
 
-/// The login the session's Desktop record names, when it is not `first`, the
-/// login of the first request with telemetry: the session's first requests
-/// used that account. It has the standing of a saved start (`starting`), so it
-/// is not marked. None when a request of the session has contradictory
-/// telemetry.
-fn desktop_start(
-    item: &SnapshotItem,
-    evidence: &ScanEvidence<'_>,
-    first: &AuthorityKey,
-) -> Option<AuthorityKey> {
-    let login = evidence
-        .desktop_starts
-        .get(&item.source_session_id)?
-        .as_ref()
-        .filter(|login| first.login.as_ref() != Some(*login))?;
-    let root = crate::snapshots::claude_snapshot_family_root_ref(item);
-    let clean = item.claude_usage_request_ids.iter().all(|request| {
-        match evidence.requests.get(&(root, request.as_str())) {
-            None => true,
-            Some(None) => false,
-            Some(Some(row)) => row.request_identity.as_ref().map_or(true, |identity| {
-                !matches!(
-                    identity.disposition,
-                    ClaudeIdentityDisposition::Conflict | ClaudeIdentityDisposition::Invalid
-                )
-            }),
-        }
-    });
-    clean.then(|| AuthorityKey {
-        login: Some(login.clone()),
-        org: None,
-        basis: TELEMETRY_LOGIN,
-        account_source: None,
-    })
-}
-
 /// Own exact telemetry uses the existing request classifier, with the same
 /// standing as an own credential_org. Only missing evidence is filled: by a
 /// marker or the `Carry` rule, else (before own evidence) the start/binding;
@@ -726,7 +690,8 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
                 backward = !blocked && carry.placed(gap, &account, occurrence.usage.request_count);
                 account
             };
-            carry.late |= !carry.seen_own && !copy && (!gap || unreadable_owner);
+            carry.no_start |=
+                contradicted || (!carry.seen_own && !copy && (!gap || unreadable_owner));
             // Own evidence for the lent account itself ends the loan.
             if let std::collections::btree_map::Entry::Occupied(mut lent) =
                 accounts.copied_marker_lent.entry(sequence)
@@ -752,13 +717,22 @@ pub(crate) fn reconcile_request_accounts(items: &mut [SnapshotItem], evidence: &
         // The Desktop record decides the first requests: those still waiting
         // take its login, and a later login does not make it contradictory
         // when they already had it.
+        // It has the standing of a saved start, so it is not marked.
         let start = carry
             .first
             .as_ref()
-            .filter(|_| !carry.late)
-            .and_then(|first| desktop_start(item, evidence, first))
-            .filter(|start| {
-                carry.waiting() || filled.as_ref().is_some_and(|key| key.login == start.login)
+            .zip(evidence.desktop_starts.get(&item.source_session_id))
+            .filter(|(first, login)| !carry.no_start && first.login != **login)
+            .and_then(|(_, login)| login.clone())
+            .filter(|login| {
+                let filled = filled.as_ref().and_then(|key| key.login.as_ref());
+                carry.waiting() || filled == Some(login)
+            })
+            .map(|login| AuthorityKey {
+                login: Some(login),
+                org: None,
+                basis: TELEMETRY_LOGIN,
+                account_source: None,
             });
         let starts_at_record = start.is_some();
         accounts.carried = carry.finish(&mut keys, start, |occurrence, account| {
