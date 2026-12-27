@@ -280,9 +280,9 @@ fn a_day_with_replies_and_sized_marks_reports_the_replies() {
 /// the module itself: imports, re-exports and fully written paths. `order`
 /// is the module's own file.
 fn outside_paths(source: &str) -> Vec<String> {
-    const ROOTS: [&str; 13] = [
+    const ROOTS: [&str; 14] = [
         "std", "serde", "u8", "u16", "u32", "u64", "u128", "usize", "i32", "i64", "str", "bool",
-        "order",
+        "order", "files",
     ];
     let mut found = Vec::new();
     for line in source.lines().map(str::trim_start) {
@@ -293,7 +293,7 @@ fn outside_paths(source: &str) -> Vec<String> {
             .trim_start_matches("pub(crate) ")
             .trim_start_matches("pub ");
         if let Some(path) = words.strip_prefix("use ") {
-            let own = path.starts_with("order::");
+            let own = path.starts_with("order::") || path.starts_with("files::");
             if !path.starts_with("std::") && !path.starts_with("serde::") && !own {
                 found.push(line.to_string());
             }
@@ -327,6 +327,13 @@ fn only_std_and_serde() {
         .next()
         .unwrap();
     assert_eq!(outside_paths(order), Vec::<String>::new());
+    let files = include_str!("files.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    let paths = outside_paths(files);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|line| line.starts_with("use super::{")));
     for outside in [
         "use crate::upload_policy;",
         "pub(crate) use serde_json::Value;",
@@ -723,7 +730,7 @@ fn zero_weights_keep_presence_and_zero_length_can_have_weight() {
 
     w.tool_result_weighted(
         None,
-        [(a.clone(), 0, 3, 3), (b.clone(), 4, 1, 1)],
+        [(a.clone(), 0, 3, 3, None), (b.clone(), 4, 1, 1, None)],
         CallStatus::Ok,
         None,
         true,

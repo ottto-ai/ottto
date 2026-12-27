@@ -602,6 +602,17 @@ pub(crate) fn codex_cell(
     items: &[InnerItem],
     output_tokens: u64,
 ) -> Vec<CellShare> {
+    cell_parts(call, items, output_tokens, |_, _, _, _| {})
+}
+
+/// Report each contribution in item order before equal cells are joined.
+/// A repeated file still counts as a single read in the output.
+pub(crate) fn cell_parts(
+    call: &CallClass,
+    items: &[InnerItem],
+    output_tokens: u64,
+    mut part: impl FnMut(usize, &CallShare, u64, bool),
+) -> Vec<CellShare> {
     if call.part == Part::Unsplit {
         return vec![CellShare {
             kind: call.kind,
@@ -612,13 +623,22 @@ pub(crate) fn codex_cell(
         }];
     }
     let mut cells: Vec<CellShare> = Vec::new();
-    let mut add = |shares: Vec<CallShare>, tokens: u64| {
+    let mut add = |index, shares: Vec<CallShare>, tokens: u64| {
         let weights: Vec<u64> = shares.iter().map(|share| u64::from(share.weight)).collect();
         for (share, tokens) in shares.into_iter().zip(split_tokens(tokens, &weights)) {
-            match cells.iter_mut().find(|cell| {
+            let existing = cells.iter_mut().find(|cell| {
                 (cell.kind, cell.part, &cell.file, &cell.tool)
                     == (share.kind, share.part, &share.file, &share.tool)
-            }) {
+            });
+            if tokens != 0 {
+                part(
+                    index,
+                    &share,
+                    tokens,
+                    existing.as_ref().is_none_or(|cell| cell.tokens == 0),
+                );
+            }
+            match existing {
                 Some(cell) => cell.tokens += tokens,
                 None => cells.push(CellShare {
                     kind: share.kind,
@@ -631,10 +651,14 @@ pub(crate) fn codex_cell(
         }
     };
     if items.is_empty() {
-        add(call.share_list(), output_tokens);
+        add(0, call.share_list(), output_tokens);
     } else {
-        for (item, tokens) in items.iter().zip(codex_item_tokens(items, output_tokens)) {
-            add(v2::item_shares(item), tokens);
+        for (i, (item, tokens)) in items
+            .iter()
+            .zip(codex_item_tokens(items, output_tokens))
+            .enumerate()
+        {
+            add(i, v2::item_shares(item), tokens);
         }
     }
     if cells.iter().any(|cell| cell.tokens > 0) {
@@ -730,6 +754,8 @@ pub(crate) struct GitRootCache {
     /// Files already checked, by the path as logged: the hash of
     /// the repository and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
+    /// Whether something is at a full path outside the repository.
+    present: std::collections::HashMap<String, bool>,
 }
 
 /// Largest `.git` or `commondir` file read.
@@ -796,6 +822,7 @@ impl GitRootCache {
             checked: 0,
             repository_hash,
             plain_paths: Default::default(),
+            present: Default::default(),
         }
     }
 
@@ -860,6 +887,21 @@ impl GitRootCache {
         }
         let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
         (repository == hash).then(|| relative.clone())
+    }
+
+    /// Whether something is at this full path. The disk is asked once a scan,
+    /// however often the file is read.
+    pub(crate) fn is_present(&mut self, full: &str) -> bool {
+        if let Some(present) = self.present.get(full) {
+            return *present;
+        }
+        if self.present.len() >= MAX_CACHED_FOLDERS {
+            self.present.clear();
+        }
+        self.checked += 1;
+        let present = Path::new(full).symlink_metadata().is_ok();
+        self.present.insert(full.to_string(), present);
+        present
     }
 }
 

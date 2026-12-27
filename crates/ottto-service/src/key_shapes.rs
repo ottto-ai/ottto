@@ -81,5 +81,17 @@ pub(crate) fn holds_key(text: &str) -> bool {
     KEY.is_match(text)
 }
 
+/// Whether a lower-case text holds what can be the start of an ingest key.
+/// That key goes on in hex, so a name such as `otel_exporter` holds none: at
+/// most 7 hex signs, then a letter from g to z. Never do this for the other
+/// Ottto keys: they are not hex, so any letter can be theirs.
+pub(crate) fn holds_ingest_key_start(lowered: &str) -> bool {
+    lowered.match_indices("otel_").any(|(at, start)| {
+        let rest = &lowered.as_bytes()[at + start.len()..];
+        let hex = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        hex > 7 || !matches!(rest.get(hex), Some(b'g'..=b'z'))
+    })
+}
+
 #[cfg(test)]
 mod tests;

@@ -1938,7 +1938,7 @@ pub(crate) fn saved_text(raw: &str, max_len: usize) -> Option<String> {
     if normalized.is_empty() {
         return None;
     }
-    let lowered = normalized.to_ascii_lowercase();
+    let lowered = normalized.to_lowercase();
     if ottto_protocol::path_roots::contains_home_root(&lowered)
         || lowered.contains("\\users\\")
         || lowered.contains("\\home\\")
@@ -1950,7 +1950,7 @@ pub(crate) fn saved_text(raw: &str, max_len: usize) -> Option<String> {
         || lowered.contains("otdev_")
         || lowered.contains("otsi_")
         || lowered.contains("otsr_")
-        || lowered.contains("otel_")
+        || crate::key_shapes::holds_ingest_key_start(&lowered)
         || lowered.contains("otrelay_")
     {
         return None;

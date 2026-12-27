@@ -853,18 +853,39 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         (None, status)
                     };
                     if let Some(w) = out.counter(state, copied) {
+                        let allowed = labels
+                            && origin_labels
+                            && !rejected
+                            && block.is_error.bool() != Some(true);
+                        let files: Vec<_> = cells
+                            .iter()
+                            .filter(|c| c.tokens > 0)
+                            .filter_map(|c| {
+                                let name = out.file_share(c.part, c.file.as_deref(), allowed)?;
+                                Some((name, c.tokens, 1))
+                            })
+                            .collect();
+                        let result = crate::context_counter::files::ResultFiles {
+                            weight: weight.0,
+                            // An image is none of a file's text.
+                            overhead: split_weight(0, None, images.tokens, false),
+                            files,
+                        };
                         w.tool_result_weighted(
                             named,
-                            [(key.clone(), length, weight.0, weight.tokens())],
+                            [(
+                                key.clone(),
+                                length,
+                                weight.0,
+                                weight.tokens(),
+                                (!result.files.is_empty()).then_some(result),
+                            )],
                             status,
                             hidden,
                             false,
                             images.count,
                         );
                         weight.hold(w, &key);
-                        // A refused or failed call may have read none of its files.
-                        let ok = !rejected && block.is_error.bool() != Some(true);
-                        out.files_read(w, &cells, labels && origin_labels && ok);
                     }
                 }
                 out.result(
