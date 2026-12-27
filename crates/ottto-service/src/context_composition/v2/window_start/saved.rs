@@ -2,7 +2,7 @@
 use super::super::{decode::Raw, window_upload::model_id_ok};
 use super::claude::{At, Reply, Starts};
 use super::codex::{usage_digest, Input, Pending};
-use super::{Key, NameRules, Parts, Places};
+use super::{NameRules, Parts, Places};
 use crate::context_counter::{Day, DaySums, Model, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,24 +93,6 @@ impl Saved {
         }
     }
 
-    /// For a session that starts on `day`: its second of the day, how many
-    /// descriptions its skill list cuts short, and the names that may go.
-    pub(in super::super) fn skills_cut(
-        &self,
-        day: Day,
-        names: NameRules,
-    ) -> Option<(i64, usize, Vec<Box<str>>)> {
-        let mut of_day = self.windows.iter().filter(|(_, s)| s.day == Some(day));
-        let (ms, mut cut) = of_day.find_map(|(ms, s)| Some((ms, s.skills_cut.clone()?)))?;
-        cut.hide_names(names);
-        let count = cut.0.len();
-        let names = cut.0.into_iter().filter_map(|(key, _)| match key {
-            Key::Start(_, _, name) => name,
-            Key::Item(_) => None,
-        });
-        Some((ms.rem_euclid(86_400_000) / 1000, count, names.collect()))
-    }
-
     /// Whether a later line can still change the start that waits.
     pub(in super::super) fn waiting(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.1.open())
@@ -163,15 +145,23 @@ impl Saved {
             return;
         };
         let (origin, pending) = *pending;
-        self.divided(window, origin, pending.finish(input));
+        let places = pending.finish(input).map(|places| (places, None));
+        self.divided(window, origin, places);
     }
 
-    fn divided(&mut self, window: &Window, origin: Origin, places: Option<Places>) {
+    fn divided(
+        &mut self,
+        window: &Window,
+        origin: Origin,
+        places: Option<(Places, Option<Parts>)>,
+    ) {
         // Two windows of one time cannot be told apart later: neither divides.
         if self.windows.remove(&window.start_ms()).is_some() {
             return;
         }
-        let Some(places) = places else { return };
+        let Some((places, skills_cut)) = places else {
+            return;
+        };
         let model = window.model().filter(|id| model_id_ok(id)).map(Into::into);
         self.windows.insert(
             window.start_ms(),
@@ -180,7 +170,7 @@ impl Saved {
                 places,
                 day: None,
                 model,
-                skills_cut: None,
+                skills_cut,
             },
         );
     }
@@ -233,12 +223,8 @@ impl Saved {
             return;
         };
         reply.measured_input = input;
-        let skills_cut = starts.take_skills_cut();
         let places = starts.reply(&reply, read, path);
         self.divided(window, origin, places);
-        if let Some(start) = self.windows.get_mut(&window.start_ms()) {
-            start.skills_cut = skills_cut;
-        }
     }
 
     // The first drain fixes the day after the floor. Never move it when a

@@ -69,7 +69,7 @@ fn project(record: &Record, sums: &DaySums, labels: bool) -> (DaySums, Vec<Value
         paths: true,
     };
     let (projected, _) = Receipt::default().project(sums);
-    let (items, parts) = record.starts.divide_openings(projected, names);
+    let (items, parts, _) = record.starts.divide_openings(projected, names);
     (items, parts.into_iter().map(|r| json!(r)).collect())
 }
 
@@ -761,7 +761,8 @@ fn cut_list_sequence() -> Vec<String> {
                 "names":["pack:one","two","three"],"content":content}})
         .to_string()
     };
-    let cut = "- pack:one: Reads a…\n- two: Short.\n- three: Wri…\n\nSome end in … here.";
+    let cut = "- pack:one: Reads a…\n- two: Short.\n- three: Wri…\n\n\
+        Short: a description that ends in … is cut there.";
     let mut lines = claude_sequence();
     lines.insert(
         7,
@@ -812,6 +813,19 @@ fn the_cut_skill_list_goes_out_with_the_start() {
         record.agent = true;
         assert_eq!(cut(&first_piece(&record, |_| {})), None);
     }
+    // Its names need what the names of the start's parts need.
+    let mut early = lines.clone();
+    early[4] = early[4].replace("1970-01-11T23:59:03Z", "1969-12-31T23:59:03Z");
+    assert_ne!(early, lines);
+    let record = page_record(Source::Claude, &early, 0, |_, _, _| {});
+    let sent = cut(&first_piece(&record, |_| {})).unwrap();
+    assert_eq!((&sent[1], &sent[2]), (&json!(2), &json!([])));
+    // A start whose charges don't add up stays whole, beside a divided one.
+    let mut whole = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    whole.units.get_mut(&10).unwrap().1.starts[0].2[1] -= 1;
+    let piece = first_piece(&whole, |_| {});
+    assert!(piece["start_parts"][0].as_u64().unwrap() > 0);
+    assert_eq!(cut(&piece), None);
     // No list, or no divided start: not known, so nothing is said.
     let record = page_record(Source::Claude, &claude_sequence(), 0, |_, _, _| {});
     assert_eq!(cut(&first_piece(&record, |_| {})), None);
@@ -819,6 +833,27 @@ fn the_cut_skill_list_goes_out_with_the_start() {
     undivided.retain(|line| !line.contains("\"api-request-shape\""));
     let record = page_record(Source::Claude, &undivided, 0, |_, _, _| {});
     assert_eq!(cut(&first_piece(&record, |_| {})), None);
+}
+
+/// [behaviour] Only a server that says it takes the field gets it.
+#[test]
+fn the_cut_skill_list_waits_for_the_server() {
+    let read = page_record(Source::Claude, &cut_list_sequence(), 0, |_, _, _| {});
+    for live in [false, true] {
+        let mut e = Example::new(|record| {
+            record.units = read.units.clone();
+            record.starts = read.starts.clone();
+        });
+        e.relay.live = Some(Hint {
+            token_types: true,
+            skill_list_cut: live,
+            ..hint("a", 12)
+        });
+        e.run(false);
+        let unit = &columns::tests::decode(&e.relay.bodies[0])["units"][0];
+        assert!(unit["start_parts"][0].as_u64().unwrap() > 0);
+        assert_eq!(unit.get("skill_list_cut").is_some(), live);
+    }
 }
 
 /// [compatibility] A record saved without the list's field loads and says

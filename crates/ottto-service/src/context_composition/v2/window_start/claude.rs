@@ -67,6 +67,8 @@ const SECTIONS: [(&str, Section); 7] = [
 const HOOK_LINE: &str = "hook additional context";
 const INSTRUCTIONS_PREFIX: &str = "<system-reminder>\nCodebase and user instructions";
 const CONTINUED_PREFIX: &str = "This session is being continued";
+/// In the last line of a skill list that shortens a description.
+const CUT_NOTE: &str = "a description that ends in … is cut there";
 
 /// Attachments whose fields cut their text, in `Waiting::latest` order.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -361,10 +363,6 @@ impl Starts {
         self.waiting.take().is_some()
     }
 
-    pub(super) fn take_skills_cut(&mut self) -> Option<Parts> {
-        self.waiting.as_mut()?.skills_cut.take()
-    }
-
     pub(super) fn hide_names(&mut self) {
         if let Some(cut) = self.waiting.as_mut().and_then(|w| w.skills_cut.as_mut()) {
             cut.hide_names(NameRules::default());
@@ -463,13 +461,14 @@ impl Starts {
     /// path inside the repository. `None` leaves the start
     /// undivided: a request that continues one it may not follow, a request,
     /// shape or body not in the file, a block with no measured weight, or parts
-    /// that miss the measured start by 10% or more.
+    /// that miss the measured start by 10% or more. With the parts go the
+    /// skills its list cuts short, named only where the parts may be.
     pub(in super::super) fn reply(
         &mut self,
         reply: &Reply,
         read: impl FnMut(At) -> Option<String>,
         path: impl FnMut(&str) -> Option<Box<str>>,
-    ) -> Option<Places> {
+    ) -> Option<(Places, Option<Parts>)> {
         let waiting = self.waiting.take()?;
         let mut walk = Walk {
             waiting: &waiting,
@@ -483,7 +482,13 @@ impl Starts {
         };
         walk.request(&self.shapes)?;
         walk.name_parts();
-        walk.parts.fit(reply.measured_input, true)
+        let labels = walk.labels;
+        let places = walk.parts.fit(reply.measured_input, true)?;
+        let mut cut = waiting.skills_cut;
+        if let Some(cut) = cut.as_mut().filter(|_| !labels) {
+            cut.hide_names(NameRules::default());
+        }
+        Some((places, cut))
     }
 }
 
@@ -1364,24 +1369,27 @@ fn skill_key(raw: &str, labels: bool) -> Key {
     Key::Start(YourSetup, Kind::Skill, name.map(Into::into))
 }
 
-/// The skills whose description a list cuts short: the client ends such a row
-/// in `…`, and the list's last line then says so. `None` when that is not
-/// known: no row carries a logged name, or a cut row carries no sure one.
+/// The skills whose description a list cuts short: the client ends such a
+/// description in `…`, and the list's last line then says so. `None` when
+/// that is not known: no row carries a logged name, a cut one carries no sure
+/// name, or only one of the two signs is there.
 fn skills_cut(list: &Value, labels: bool) -> Option<Parts> {
     let text = list["content"].as_str()?.trim_end();
     let logged: BTreeSet<&str> = strs(list, "names").into_iter().collect();
-    let rows = || text.lines().filter(|line| line.starts_with("- "));
-    rows().find_map(|row| carried(&logged, row))?;
-    let mut cut = Parts::default();
-    let last = text.lines().next_back()?;
-    if last.starts_with("- ") || !last.contains('…') {
-        return Some(cut);
+    let (rows, noted) = match text.rsplit_once('\n') {
+        Some((rows, note)) if note.contains(CUT_NOTE) => (rows, true),
+        _ => (text, false),
+    };
+    let (mut cut, mut known) = (Parts::default(), false);
+    for row in rows.split("\n- ") {
+        let name = carried(&logged, row.lines().next().unwrap_or_default());
+        known |= name.is_some();
+        if row.trim_end().ends_with('…') {
+            let (name, _) = name.filter(|(_, only)| *only)?;
+            cut.push(skill_key(name, labels), 1);
+        }
     }
-    for row in rows().filter(|row| row.trim_end().ends_with('…')) {
-        let (name, _) = carried(&logged, row).filter(|(_, only)| *only)?;
-        cut.push(skill_key(name, labels), 1);
-    }
-    (!cut.0.is_empty()).then_some(cut)
+    (known && noted != cut.0.is_empty()).then_some(cut)
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {

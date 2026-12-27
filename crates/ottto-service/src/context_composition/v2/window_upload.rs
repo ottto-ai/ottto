@@ -1851,12 +1851,9 @@ impl Receipt {
                 labels: !self.hides_names(),
                 paths: self.instruction_paths,
             };
-            let cut = (self.skill_list_cut && !r.agent)
-                .then(|| r.starts.skills_cut(s.day, names))
-                .flatten();
-            let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
+            let (divided, parts, cut) = r.starts.divide_openings(std::mem::take(&mut s), names);
             s = divided;
-            (parts, cut)
+            (parts, cut.filter(|_| self.skill_list_cut && !r.agent))
         });
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();

@@ -75,7 +75,7 @@ impl File {
             String::from_utf8(line.to_vec()).ok()
         };
         let path = |raw: &str| raw.strip_prefix(root).map(Into::into);
-        self.starts.reply(&reply, read, path)
+        Some(self.starts.reply(&reply, read, path)?.0)
     }
 }
 
@@ -1521,7 +1521,7 @@ fn a_look_at_the_front_of_a_line_agrees_with_the_whole_line() {
 /// says so. What a list does not prove is not known, never zero.
 #[test]
 fn a_first_list_tells_which_descriptions_it_cuts_short() {
-    let note = "\n\nDescriptions that end in … are shortened.";
+    let note = "\n\nShort: a description that ends in … is cut there.";
     let rows = "- one: Reads a…\n- two: Short.\n- pack:three: Writes\nover two lines.\n- four: B…";
     let names = json!(["one", "two", "pack:three", "four"]);
     let list = |rows: &str, names: &Value| json!({"type":"skill_listing","isInitial":true,"names":names,"content":rows});
@@ -1534,15 +1534,31 @@ fn a_first_list_tells_which_descriptions_it_cuts_short() {
         Some(cut.0.iter().map(name).collect::<Vec<_>>())
     };
     let some = |names: &[&str]| Some(names.iter().map(|n| Some(n.to_string())).collect());
-    let noted = &*format!("{rows}{note}");
+    let noted = format!("{rows}{note}");
+    let noted = noted.as_str();
     for (text, names, expected) in [
         (noted, &names, some(&["one", "four"])),
-        // Without the note a description ends in the sign by itself.
-        (rows, &names, some(&[])),
-        // A note without a cut row, and a cut row without one sure name.
-        ("- two: Short.\nMore…", &names, None),
+        // A cut description can run over lines. Its first one has the name.
+        (
+            format!("- two: A\n…{note}").as_str(),
+            &names,
+            some(&["two"]),
+        ),
+        (
+            format!("- one: A…\n- odd: B\nc…{note}").as_str(),
+            &names,
+            None,
+        ),
+        ("- one: Reads … a file.\n- two: Short.", &names, some(&[])),
+        // One of the two signs alone, and a cut row without one sure name.
+        (rows, &names, None),
+        (format!("- two: Short.{note}").as_str(), &names, None),
         (noted, &json!(["one", "two"]), None),
-        ("- one: x: A…\nMore…", &json!(["one", "one: x"]), None),
+        (
+            format!("- one: x: A…{note}").as_str(),
+            &json!(["one", "one: x"]),
+            None,
+        ),
         (noted, &json!([]), None),
         ("", &names, None),
     ] {
@@ -1562,13 +1578,25 @@ fn a_first_list_tells_which_descriptions_it_cuts_short() {
     assert!(!feed(&mut file, update));
     assert!(feed(&mut file, list(noted, &names)));
 
-    // A start that waits is saved with it, and loads without it.
-    let saved = json!(file.starts).to_string();
-    let read = |text: &str| json!(serde_json::from_str::<Starts>(text).unwrap()).to_string();
+    // A start that waits is saved with it, loads without it, and loses the
+    // names when labels are withdrawn.
+    let mut kept = super::super::Saved::default();
+    *kept.claude() = file.starts.clone();
+    let saved = json!(kept).to_string();
+    let read = |text: &str| {
+        let read: super::super::Saved = serde_json::from_str(text).unwrap();
+        json!(read).to_string()
+    };
     assert_eq!(read(&saved), saved);
     let older = read(&saved.replace("\"skills_cut\"", "\"a_later_field\""));
-    file.starts.take_skills_cut().unwrap();
-    assert_eq!(older, json!(file.starts).to_string());
+    file.starts.waiting.as_mut().unwrap().skills_cut = None;
+    let mut without = super::super::Saved::default();
+    *without.claude() = file.starts.clone();
+    assert_eq!(older, json!(without).to_string());
+    assert!(saved.contains("\"four\""));
+    kept.hide_names();
+    let hidden = json!(kept).to_string();
+    assert!(hidden.contains("\"skills_cut\"") && !hidden.contains("\"four\""));
 
     // The list written again after a compaction is not the session's first.
     file.starts.open(true);
