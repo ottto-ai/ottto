@@ -8,6 +8,7 @@ use super::aggregate::{day_of, Day};
 use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
 };
+use super::connectors::Connectors;
 use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
@@ -1075,6 +1076,9 @@ pub(super) struct Record {
         skip_serializing_if = "Saved::is_empty"
     )]
     pub(super) starts: Saved,
+    // Learned only on lines that may give a name here.
+    #[serde(default, skip_serializing_if = "Connectors::is_empty")]
+    pub(super) connectors: Connectors,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1096,6 +1100,7 @@ pub(super) fn heap(records: &[Record]) -> usize {
         }
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.starts.heap_bytes();
+        bytes += r.connectors.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -1220,6 +1225,7 @@ impl Record {
                 *sums = projected_sums(sums, gate.claude, true, true);
             }
             self.starts.hide_names();
+            self.connectors.clear();
             self.withheld = true;
         }
         self.labels_on_since = stamp;
@@ -1365,6 +1371,7 @@ impl Index {
                 turn_model_missing: false,
                 window: from_zero.then(|| Box::new(Window::file_start())),
                 starts: Saved::default(),
+                connectors: Connectors::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,

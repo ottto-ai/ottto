@@ -1686,8 +1686,15 @@ impl Window {
     }
 
     /// Keep each raw definition until compaction. A checkpoint without hashes
-    /// can identify an existing definition only by its displayed name.
-    pub(crate) fn listed(&mut self, hash: u64, name: Box<str>, size: u64) {
+    /// can identify an existing definition only by its displayed name. A new
+    /// one goes by its connector's name when it has one.
+    pub(crate) fn listed(
+        &mut self,
+        hash: u64,
+        name: Box<str>,
+        connector: Option<Box<str>>,
+        size: u64,
+    ) {
         self.tool_hashes.resize(self.tools.len(), ToolHash(0));
         let hash = hash.max(1);
         let index = self
@@ -1700,7 +1707,7 @@ impl Window {
             self.tools_changed |= self.tools[i].1 != size;
             self.tools[i].1 = size;
         } else {
-            self.tools.push((name, size, false));
+            self.tools.push((connector.unwrap_or(name), size, false));
             self.tool_hashes.push(ToolHash(hash));
             self.tools_changed = true;
         }

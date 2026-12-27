@@ -14,6 +14,7 @@ use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{CopiedMode, ItemCall, ParseState, SavedItem};
+use super::connectors::Connectors;
 use super::decode::{
     codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
     line_timestamp_ms, tokens_for_chars, BlockView, CodexLine, CodexPayload, ItemView, Joined, Raw,
@@ -334,9 +335,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         w.note_time(ts_ms);
         if compacted {
             let history = payload.replacement_history.elements().unwrap_or_default();
-            tool_list(w, history, labels, Source::Codex);
+            tool_list(w, history, labels, Source::Codex, &Connectors::default());
         } else if payload_type == "additional_tools" {
-            tool_list(w, [view.payload], labels, Source::Codex);
+            tool_list(
+                w,
+                [view.payload],
+                labels,
+                Source::Codex,
+                &Connectors::default(),
+            );
         }
     }
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());

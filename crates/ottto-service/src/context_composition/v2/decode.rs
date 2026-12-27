@@ -501,6 +501,8 @@ impl Joined {
 #[derive(Deserialize)]
 pub(super) struct Rendering<'a> {
     #[serde(default, borrow)]
+    pub(super) version: Raw<'a>,
+    #[serde(default, borrow)]
     pub(super) rendered: Raw<'a>,
 }
 

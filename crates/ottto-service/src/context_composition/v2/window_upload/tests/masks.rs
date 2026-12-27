@@ -149,6 +149,7 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
     state.counts[0].window.as_mut().unwrap().listed(
         aggregate::stable_hash(b"first_private"),
         "other".into(),
+        None,
         25,
     );
     request(&mut state, 10);

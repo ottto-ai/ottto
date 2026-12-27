@@ -13,6 +13,7 @@ use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, image_tokens, python_json_dumps, serialize_attachment};
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
+use super::connectors;
 use super::decode::{
     claude_never_counted, claude_never_counted_type, claude_request_copy, content_text_and_images,
     count_parts, decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
@@ -407,7 +408,10 @@ fn start_reply(
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
     let since = (state.counts.last()).and_then(|r| Some(r.names_since?.max(r.names_first)));
     let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
+    let Some(record) = out.counting_record(&mut state.counts, false) else {
+        return;
+    };
+    let (starts, Some(window)) = (&mut record.starts, record.window.as_deref_mut()) else {
         return;
     };
     if !starts.awaits_reply() {
@@ -415,6 +419,7 @@ fn start_reply(
     }
     let request = answered(line);
     let reply = Reply {
+        connectors: &record.connectors,
         request: request.as_deref().unwrap_or(""),
         measured_input: 0,
         ctx,
@@ -523,10 +528,14 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
     let labels = out.counter_labels(state, ts);
     let window = !synthetic && out.counter(state, copied).is_some();
-    if window && let Some(w) = out.counter(state, copied) {
+    if window
+        && let Some(record) = out.counting_record(&mut state.counts, copied)
+        && let Some(w) = record.window.as_deref_mut()
+    {
         w.note_time(ts_ms);
         if line_type == "api-request-shape" {
-            super::file::tool_list(w, [view.shape], labels, Source::Claude);
+            let known = &record.connectors;
+            super::file::tool_list(w, [view.shape], labels, Source::Claude, known);
         }
     }
     if let Some(cwd) = view.cwd.str() {
@@ -730,6 +739,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         let (class, command) = if window && name == "Bash" {
             kinds::claude_bash_named(&ctx, &input)
         } else {
+            let known = out.counting_record(&mut state.counts, copied);
+            let named = known
+                .filter(|_| labels)
+                .and_then(|record| connectors::tool(&[&record.connectors], name));
+            let name = named.as_deref().unwrap_or(name);
             (kinds::claude_tool(&ctx, name, &input), None)
         };
         if reply && let Some(w) = out.counter(state, copied) {
@@ -772,7 +786,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     if line_type == "attachment" {
-        let fields = (view.attachment, text, indexed);
+        let fields = (view.attachment, text, indexed, labels);
         attachment(out, state, &ctx, fields, day, ts_secs, copied);
         return;
     }
@@ -1046,7 +1060,7 @@ fn attachment(
     out: &mut LineSink,
     state: &mut ParseState,
     ctx: &LineCtx,
-    (raw, line, indexed): (Raw, &str, Option<Value>),
+    (raw, line, indexed, labels): (Raw, &str, Option<Value>, bool),
     day: Day,
     ts: Option<i64>,
     copied: bool,
@@ -1082,6 +1096,13 @@ fn attachment(
     };
     // A measured opening can establish the file format even when it owns the weight.
     let outer = serde_json::from_str::<Rendering>(line).ok();
+    if labels
+        && att_type == "mcp_instructions_delta"
+        && connectors::written_by(outer.as_ref().and_then(|v| v.version.str()).as_deref())
+        && let Some(record) = out.counting_record(&mut state.counts, copied)
+    {
+        record.connectors.learn(&att);
+    }
     let counting = weighs_text(out.counter(state, copied));
     let rendered = outer
         .as_ref()

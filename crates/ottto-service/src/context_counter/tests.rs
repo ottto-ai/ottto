@@ -39,7 +39,12 @@ impl Window {
             bump(&mut named.tool(&name).1, size);
         }
         for (name, size, _) in named.tools {
-            self.listed(crate::start_token_meter::fnv1a(name.as_bytes()), name, size);
+            self.listed(
+                crate::start_token_meter::fnv1a(name.as_bytes()),
+                name,
+                None,
+                size,
+            );
         }
     }
 }
