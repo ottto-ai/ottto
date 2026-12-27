@@ -780,7 +780,7 @@ impl Gate {
         self.labels_confirmed_at = None;
     }
 
-    fn observe_at(&mut self, h: Hint, now: i64) {
+    fn observe_at(&mut self, h: Hint, now: i64, bound: i64) {
         if h.destination != self.current.destination
             || h.labels_on_since != self.current.labels_on_since
         {
@@ -789,7 +789,7 @@ impl Gate {
         }
         if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
-            self.since_nanos = now;
+            self.since_nanos = bound;
         }
         if !h.destination.is_empty() {
             let latest = self.latest.entry(h.destination.clone()).or_default();
@@ -903,8 +903,8 @@ impl Gate {
         let remade = found.is_none();
         let mut saved = match found {
             Some(saved) => saved,
-            // The record was lost and its index was not. Counting starts again
-            // from now. Only a first epoch may import history, so skip it.
+            // The record was lost and its index was not. Counting starts again.
+            // Only a first epoch may import history, so skip it.
             None if counting && pass.is_none() => {
                 let mut saved = new_install().ok()?;
                 saved.gate.epoch = 1;
@@ -949,7 +949,13 @@ impl Gate {
     fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
         self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
-        let fresh = fetched.settings.is_some();
+        // Only a fresh hint caps the saved mark. An unknown or unreadable mark
+        // counts as the cap.
+        let limit = (fetched.settings.as_ref()).map_or(i64::MAX, |h| clock_limit(h.at));
+        let bound = now.max(match sample {
+            ClockSample::Known(mark) => mark.min(limit),
+            ClockSample::Unknown | ClockSample::Unreadable => limit,
+        });
         if let Some(hint) = fetched.settings {
             let persisted = |gate: &Self, destination: &str| {
                 (
@@ -964,22 +970,15 @@ impl Gate {
                 )
             };
             let before = persisted(self, &hint.destination);
-            self.observe_at(hint, now);
+            self.observe_at(hint, now, bound);
             dirty |= before != persisted(self, &self.current.destination);
         }
         if self.active()
             && self.current.labels_on_since.is_some()
             && self.labels_confirmed_at.is_none()
-            && let ClockSample::Known(mark) = sample
+            && matches!(sample, ClockSample::Known(_))
         {
-            // Only the confirming hint can cap the mark. A legacy gate
-            // loaded without a fresh hint keeps the full known bound.
-            let bound = if fresh {
-                mark.min(clock_limit(self.current.at))
-            } else {
-                mark
-            };
-            self.labels_confirmed_at = Some(now.max(bound));
+            self.labels_confirmed_at = Some(bound);
             dirty = true;
         }
         dirty
@@ -1267,15 +1266,14 @@ pub(super) fn first_read(metadata: &std::fs::Metadata, imported: bool) -> Option
     if imported {
         return Some(FirstRead::Imported);
     }
-    metadata
-        .created()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos()
-        .try_into()
-        .ok()
-        .map(FirstRead::Born)
+    born(metadata.created().ok()?, std::time::SystemTime::now())
+}
+
+/// `None` for a birth time after `now`: the file goes on from its end.
+fn born(created: std::time::SystemTime, now: std::time::SystemTime) -> Option<FirstRead> {
+    let since = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let nanos = since.as_nanos().try_into().ok()?;
+    (created <= now).then_some(FirstRead::Born(nanos))
 }
 
 impl Index {
