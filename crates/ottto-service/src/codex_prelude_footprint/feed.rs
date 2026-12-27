@@ -22,6 +22,8 @@ const OBSERVER_BYTES: usize =
 pub(crate) enum StartStatus {
     Ready,
     SharedRoot,
+    /// A text is over its cap, or Codex names a skill list the start doesn't
+    /// show. Its sizes aren't known, so nothing of the start is sent.
     Capped,
 }
 
@@ -106,6 +108,7 @@ struct Observation {
     next: u64,
     terminal: bool,
     status: StartStatus,
+    names_skills: bool,
     skill_tokens: SkillTokenCounts,
 }
 impl Entry {
@@ -436,6 +439,7 @@ impl LineObserver for Observer {
                 next: file.start,
                 terminal: false,
                 status,
+                names_skills: false,
                 skill_tokens: SkillTokenCounts::default(),
             },
             (DeliveryMode::Tail, Some(State::Pending(o))) if file.start == o.next => *o,
@@ -471,14 +475,18 @@ impl LineObserver for Observer {
         }
         o.next = line.end;
         o.rows += 1;
-        let (step, capped) = o
-            .parser
-            .observe_bounded(line.value.unwrap_or(&Value::Null), SKILLS_BYTES);
+        let value = line.value.unwrap_or(&Value::Null);
+        o.names_skills |= !o.parser.prelude().input_closed
+            && value
+                .pointer("/payload/state/host_skills")
+                .is_some_and(Value::is_object);
+        let (step, capped) = o.parser.observe_bounded(value, SKILLS_BYTES);
         let prelude = o.parser.prelude();
-        if capped || prelude.agents_md_capped {
+        o.terminal = step == PreludeStep::Done || o.rows == MAX_PRELUDE_LINES;
+        let unshown = o.terminal && o.names_skills && prelude.skills_body.is_none();
+        if capped || prelude.agents_md_capped || unshown {
             o.status = StartStatus::Capped;
         }
-        o.terminal = step == PreludeStep::Done || o.rows == MAX_PRELUDE_LINES;
         // Only line delivery is guaranteed to run inside the scan's lend.
         if o.terminal
             && o.status != StartStatus::Capped
