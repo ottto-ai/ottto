@@ -153,7 +153,7 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
         Some("src/a.rs"),
     ),
     (
-        "cd ~/repo/src\n(ls; cat a.rs)",
+        "cd ~/repo/src\n(touch b; cat a.rs)",
         Some("src/a.rs"),
         Some("src/a.rs"),
     ),
@@ -171,10 +171,10 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
     // Which folder it is read in is not sure.
     ("cd ~/repo/src | cat a.rs", None, None),
     ("cd ~/repo/src & cat a.rs", None, None),
-    ("cd ~/repo/src && ls & cat a.rs", None, None),
+    ("cd ~/repo/src && touch b & cat a.rs", None, None),
     ("cd ~/repo/src || cat a.rs", None, None),
-    ("ls && cd ~/repo/src && cat a.rs", None, None),
-    ("(cd ~/repo/src && ls); cat a.rs", None, None),
+    ("touch b && cd ~/repo/src && cat a.rs", None, None),
+    ("(cd ~/repo/src && touch b); cat a.rs", None, None),
     ("cd '~/repo/src' && cat a.rs", None, None),
     ("cd ~other/repo/src; cat a.rs", None, None),
     ("cd ~/repo && cat ../repo/src/a.rs", None, None),
@@ -185,7 +185,7 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
     ("cd ~/repo/src; cd -; cat a.rs", None, None),
     ("cd ~/repo/src; popd; cat a.rs", None, None),
     ("cd ~/repo/src; cd lib; cat a.rs", None, None),
-    ("cd ~/repo/src; (cd lib && ls); cat a.rs", None, None),
+    ("cd ~/repo/src; (cd lib && touch b); cat a.rs", None, None),
     ("cd ~/repo/src; cd ~/outside; cat a.rs", None, None),
 ];
 
