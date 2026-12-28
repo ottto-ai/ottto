@@ -10,12 +10,10 @@ use super::super::file::{
 };
 use super::super::reader::LineReader;
 use super::super::scope::{
-    checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
-    scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
+    highest_generation, load_scope, save_scope, scope_file_stem, scope_files, scope_path,
+    set_aside, shard_id, verify_commit, Handed, Scope, ScopeInfo,
 };
-use super::super::upload::{
-    upload_checked, DailyNames, UploadOutcome, UploadResult, UploadTarget, DAILY_WAITED,
-};
+use super::super::upload::{ack_path, UploadAck, UploadTarget};
 use super::super::window_upload::{self, Gate};
 use super::super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, PARSER_VERSION, STATE_SCHEMA,
@@ -24,12 +22,11 @@ use super::super::{
 use super::tests;
 use super::{
     cancel_grant, find_scope, finish, grant, index_path, larger_copy, opening_verdict_pending,
-    retire_install_backlog, scope_retired, thread_cpu_micros, tidy_index, walk, Found, Mode, Run,
-    Scoping, SourceStats, ARCHIVE_DAYS,
+    retire_install_backlog, thread_cpu_micros, tidy_index, walk, Found, Mode, Run, Scoping,
+    SourceStats, ARCHIVE_DAYS,
 };
 use crate::composition_kinds::GitRootCache;
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -85,11 +82,7 @@ fn reconcile_pins(
     for scope_id in scopes {
         let path = scope_path(state_dir, source, &scope_id);
         let marker = path.with_extension("committed");
-        #[derive(Deserialize)]
-        struct Generation {
-            generation: u64,
-        }
-        let saved = read_json::<Generation>(&path);
+        let saved = load_scope(&path, source, &scope_id);
         if matches!(&saved, Ok(None))
             && !index.scope_generations.contains_key(&scope_id)
             && !marker.exists()
@@ -98,36 +91,32 @@ fn reconcile_pins(
             // installation pins still authorize their unfinished first read.
             continue;
         }
-        if let Ok(Some(saved)) = saved {
-            let indexed = index.scope_generations.get(&scope_id) == Some(&saved.generation);
-            if marker.is_file() {
-                index.initializing_windows.remove(&scope_id);
-                if indexed {
-                    continue;
-                }
-            } else if indexed && index.initializing_windows.contains(&scope_id) {
-                // The pins already match. Retry just the history check and marker.
-                initialize_marker(run, source, index, &scope_id, saved.generation, stats);
-                continue;
-            } else if indexed && index.owed_windows.contains(&scope_id) {
-                // Unexplained marker loss. Only restoration can authorize a retry.
+        let Ok(Some(mut scope)) = saved else {
+            // A pending reset deliberately has no active manifest. A crash can
+            // leave its date in the saved marker only.
+            if index.quarantined_scopes.contains_key(&scope_id)
+                || scope_quarantine_marker(state_dir, source, &scope_id).exists()
+            {
                 continue;
             }
-        } else {
-            // A pending reset deliberately has no active manifest.
-            if index.quarantined_scopes.contains_key(&scope_id) {
-                continue;
-            }
-            stats.bad_state += 1;
-            quarantine_scope(run, source, &scope_id, &path, index, today, stats);
-            continue;
-        }
-        let loaded = load_scope(&path, source, &scope_id).ok().flatten();
-        let Some(mut scope) = loaded else {
             stats.bad_state += 1;
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
         };
+        let indexed = index.scope_generations.get(&scope_id) == Some(&scope.generation);
+        if marker.is_file() {
+            index.initializing_windows.remove(&scope_id);
+            if indexed {
+                continue;
+            }
+        } else if indexed && index.initializing_windows.contains(&scope_id) {
+            // The pins already match. Retry just the history check and marker.
+            initialize_marker(run, source, index, &scope_id, scope.generation, stats);
+            continue;
+        } else if indexed && index.owed_windows.contains(&scope_id) {
+            // Unexplained marker loss. Only restoration can authorize a retry.
+            continue;
+        }
         if scope.load_all_shards(&path).is_err() {
             stats.bad_state += 1;
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
@@ -225,10 +214,10 @@ fn initialize_marker(
     generation: u64,
     stats: &mut SourceStats,
 ) {
-    let ack = super::upload::ack_path(&run.state_dir, source, id);
+    let ack = ack_path(&run.state_dir, source, id);
     let path = scope_path(&run.state_dir, source, id);
-    match read_json::<super::upload::UploadAck>(&ack) {
-        Err(()) => {
+    match UploadAck::load(&ack) {
+        Err(_) => {
             stats.count("marker_ack_failed", 1);
             index.initializing_windows.insert(id.to_owned());
             index.owed_windows.insert(id.to_owned());
@@ -299,10 +288,6 @@ pub(super) fn run_source_inner(
     if run.start_verdicts.unreadable() {
         stats.count("verdicts_unreadable", 1);
     }
-    let daily_waits = |target: &UploadTarget| target.uploader.daily_names() == DailyNames::Wait;
-    if target.as_ref().is_some_and(daily_waits) {
-        stats.count(DAILY_WAITED, 1);
-    }
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
@@ -358,11 +343,9 @@ pub(super) fn run_source_inner(
     let mut unsaved = BTreeSet::new();
     if valid {
         let pending = index.initializing_windows.clone();
-        if incomplete {
-            // Probe known manifests directly even if their directory entry was lost.
-            scopes_on_disk.extend(index.scope_generations.keys().cloned());
-            scopes_on_disk.extend(index.initializing_windows.iter().cloned());
-        }
+        // Probe known manifests directly even if their directory entry was lost.
+        scopes_on_disk.extend(index.scope_generations.keys().cloned());
+        scopes_on_disk.extend(index.initializing_windows.iter().cloned());
         stats.pins_rebuilt = reconcile_pins(
             run,
             source,
@@ -826,11 +809,7 @@ pub(super) fn run_source_inner(
     let mut resetting = Vec::new();
     for (scope_id, day) in pending {
         let path = scope_path(&run.state_dir, source, &scope_id);
-        #[derive(Deserialize)]
-        struct ResetDate {
-            history_reset_at: Option<Day>,
-        }
-        let applied = read_json::<ResetDate>(&path)
+        let applied = load_scope(&path, source, &scope_id)
             .ok()
             .flatten()
             .is_some_and(|s| s.history_reset_at == Some(day));
@@ -968,7 +947,6 @@ pub(super) fn run_source_inner(
     // One folder cache for the whole scan: file names resolve when their
     // line is read.
     let mut names = GitRootCache::v2();
-    let mut uploaded = BTreeSet::new();
     let mut handed = Handed::default();
     // Discovery includes unsuccessful and deferred reads as well as committed ones.
     let busy = |key: &str| present.contains_key(key);
@@ -980,7 +958,7 @@ pub(super) fn run_source_inner(
             continue;
         }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
-        let Some(scope) = process_scope(
+        process_scope(
             run,
             source,
             &scope_id,
@@ -991,25 +969,7 @@ pub(super) fn run_source_inner(
             &mut names,
             &mut handed,
             &mut stats,
-        ) else {
-            continue;
-        };
-        if let Some(target) = target.as_mut() {
-            crate::start_token_meter::assert_no_meter("composition upload");
-            let result = upload_checked(
-                &run.state_dir,
-                source,
-                &scope,
-                target,
-                run.now,
-                window,
-                run.roster.as_ref(),
-                Some((&*run, &index.gate)),
-                Some(&mut handed),
-            );
-            count_upload(source, result, &mut stats);
-            uploaded.insert(scope_id);
-        }
+        );
         #[cfg(test)]
         if tests::crash_now(stats.scopes_committed) {
             finish(&mut stats, started, cpu_started);
@@ -1035,9 +995,6 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        upload_other_scopes(
-            run, source, &mut index, &uploaded, target, window, &mut stats,
-        );
         let upload_clock = || {
             #[cfg(test)]
             if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
@@ -1089,7 +1046,7 @@ fn process_scope(
     names: &mut GitRootCache,
     handed: &mut Handed,
     stats: &mut SourceStats,
-) -> Option<Scope> {
+) -> Option<()> {
     let today = window.today;
     let path = scope_path(&run.state_dir, source, scope_id);
     let info = index
@@ -1147,8 +1104,6 @@ fn process_scope(
         quarantine_scope(run, source, scope_id, &path, index, today, stats);
         return None;
     }
-    let mut removed = Vec::new();
-    let mut added = Vec::new();
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changes = BTreeSet::new();
@@ -1233,10 +1188,6 @@ fn process_scope(
                 stats, index,
             ) {
                 Ok(Some(Outcome::Read(checkpoint))) => {
-                    if let Some(old) = scope.files.get(&item.key) {
-                        removed.extend(checkpoint_members(old));
-                    }
-                    added.extend(checkpoint_members(&checkpoint));
                     read_files.push((item.key, *checkpoint));
                 }
                 Ok(Some(Outcome::Waiting)) => {
@@ -1376,8 +1327,6 @@ fn process_scope(
         }
         scope.files.clear();
     }
-    update_members(&mut scope.file_sessions, removed, added, window.floor);
-    scope.agg.prune(window);
     // Every checkpoint commit advances generation, even when all new lines
     // were intentionally skipped. Generation names must never be overwritten.
     scope.generation = generation;
@@ -1438,7 +1387,7 @@ fn process_scope(
     if let Some((receipts, Some(stamp))) = ack {
         handed.keep_ack(scope_id, stamp, receipts);
     }
-    Some(scope)
+    Some(())
 }
 
 fn clear_scope_tracking(index: &mut Index, scope_id: &str) {
@@ -1579,9 +1528,8 @@ fn read_file(
         .filter(|checkpoint| !checkpoint.ids_known())
     {
         // Ids this build does not know (from another build): only this
-        // checkpoint restarts at its end. What it counted stays in the totals
-        // and, like a cold file's share, can never be replaced, so a later
-        // rewrite never adds it twice.
+        // checkpoint restarts at its end. Like a cold file's, what it counted
+        // cannot be replaced, so a later rewrite never adds it twice.
         if mode != Mode::RestartAtEnd {
             stats.checkpoint_restarts += 1;
         }
@@ -1613,8 +1561,8 @@ fn read_file(
             }
         }
     }
-    // A cold file's share of the totals is gone, so a full read could not
-    // replace it: it restarts at its end instead.
+    // What a cold file counted is gone, so a full read could not replace it:
+    // it restarts at its end instead.
     if mode == Mode::Full
         && existing
             .as_ref()
@@ -1633,7 +1581,6 @@ fn read_file(
         || created_at(item.found.born, first_seen),
         |checkpoint| checkpoint.created,
     );
-    let mut old_share = None;
     let restart_state = (mode == Mode::RestartAtEnd)
         .then(|| existing.as_ref().map(|old| old.parse.restart_state()))
         .flatten();
@@ -1665,12 +1612,7 @@ fn read_file(
             let mut contribution = StoredContribution::default();
             if let Some(old) = existing {
                 if matches!(mode, Mode::Full) {
-                    // Replaced once the read succeeds (the days still in the
-                    // window; older days stay in all-history totals).
                     history = Some(old.parse);
-                    let mut share = old.contribution;
-                    share.prune(window.floor);
-                    old_share = share.into_share();
                 } else {
                     contribution = old.contribution;
                 }
@@ -1788,10 +1730,10 @@ fn read_file(
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),
         sink: super::aggregate::Sink {
-            base: &scope.agg,
+            base: &Aggregate::default(),
             agg: &mut delta,
             contribution: &mut contribution,
-            // A first read keeps daily totals inside the import window.
+            // A first read counts only days inside the import window.
             window: history_end.map_or(window, |_| {
                 let days = if compressed {
                     ARCHIVE_DAYS as i32
@@ -1894,15 +1836,10 @@ fn read_file(
         stats.bytes_failed += end.bytes;
         return Err(ReadFailed);
     };
-    // `held`: the scope's checkpoints and totals as loaded.
+    // `held`: the scope's checkpoints as loaded.
     stats.peak_accounted_bytes = stats
         .peak_accounted_bytes
         .max(held + end.buffer_bytes + state.accounted_bytes() + delta.accounted_bytes());
-    // The read succeeded: only now does it change the scope's totals.
-    if let Some(old) = old_share {
-        scope.agg.subtract(&old, generation);
-    }
-    scope.agg.merge(delta);
     match mode {
         Mode::Full => {
             stats.files_read += 1;
@@ -1938,108 +1875,8 @@ fn read_file(
     Ok(Some(Outcome::Read(Box::new(checkpoint))))
 }
 
-/// A new or fallen-back scope: drop the upload acknowledgment so every day
-/// it holds is sent.
+/// A new or fallen-back scope: drop the receipts so every day it holds is
+/// sent.
 fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
-    let _ = fs::remove_file(super::upload::ack_path(state_dir, source, scope_id));
-}
-
-fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
-    stats.record_ack(result.ack);
-    match result.outcome {
-        UploadOutcome::Uploaded => {
-            stats.uploaded += 1;
-            let receipt = result.receipt.unwrap_or_default();
-            stats.upload_payload_bytes += receipt.payload_bytes;
-            stats.upload_rows_written += receipt.rows_written.unwrap_or(0);
-            // One line per upload: request size and the rows the server
-            // wrote for it (absent when the response did not say).
-            eprintln!(
-                "context_composition_v2_upload source={} payload_bytes={} daily_rollup_rows_written={}",
-                source.label(),
-                receipt.payload_bytes,
-                receipt
-                    .rows_written
-                    .map_or_else(|| "unknown".to_string(), |rows| rows.to_string()),
-            );
-        }
-        UploadOutcome::Unchanged => stats.upload_unchanged += 1,
-        UploadOutcome::Failed => stats.upload_failed += 1,
-    }
-    if result.receipt_unread {
-        stats.count("receipt_unread", 1);
-    }
-    // Only a start whose first day has come leaves a folder out this way: before
-    // that day no folder is looked at.
-    stats.upload_left_no_day += u64::from(result.left_no_day);
-    stats.upload_dropped_non_v2 += result.dropped_non_v2;
-    stats.upload_dropped_unsafe += result.dropped_unsafe;
-}
-
-/// Scopes not read in this run: retry an unacknowledged change, or refresh
-/// a week-old upload. A scope no pin named for `KEEP_DAYS` is left alone.
-/// None is looked at before the start's first day, or in a pass that waits.
-fn upload_other_scopes(
-    run: &Run,
-    source: Source,
-    index: &mut Index,
-    done: &BTreeSet<String>,
-    target: &mut UploadTarget,
-    window: Window,
-    stats: &mut SourceStats,
-) {
-    if target.uploader.daily_names() == DailyNames::Wait
-        || target.start.is_some_and(|first| first > window.today)
-    {
-        return;
-    }
-    for (scope_id, generation) in index.scope_generations.clone() {
-        let scope_id = &scope_id;
-        if done.contains(scope_id)
-            || scope_retired(index, scope_id, window.today)
-            || index.quarantined_scopes.contains_key(scope_id)
-        {
-            continue;
-        }
-        let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let Ok(saved) = super::upload::UploadAck::load(&ack_path) else {
-            count_upload(source, UploadResult::unread(), stats);
-            continue;
-        };
-        let ack = saved.filter(|ack| ack.destination == target.receipt_key());
-        let due = ack.as_ref().map_or(true, |ack| {
-            ack.generation < generation
-                || ack.upload_shape_changed(target)
-                || run.now.unix_timestamp() - ack.posted_at >= super::UPLOAD_STALENESS_SECS
-        });
-        if !due {
-            continue;
-        }
-        let path = scope_path(&run.state_dir, source, scope_id);
-        // An upload is built from the totals, whose hash `load_scope`
-        // checks; shards are checked when a read first loads them.
-        let loaded = load_scope(&path, source, scope_id);
-        let mut scope = match loaded {
-            Ok(Some(scope)) => scope,
-            _ => {
-                stats.bad_state += 1;
-                quarantine_scope(run, source, scope_id, &path, index, window.today, stats);
-                continue;
-            }
-        };
-        scope.agg.prune(window);
-        crate::start_token_meter::assert_no_meter("composition upload");
-        let result = upload_checked(
-            &run.state_dir,
-            source,
-            &scope,
-            target,
-            run.now,
-            window,
-            run.roster.as_ref(),
-            Some((run, &index.gate)),
-            None,
-        );
-        count_upload(source, result, stats);
-    }
+    let _ = fs::remove_file(ack_path(state_dir, source, scope_id));
 }

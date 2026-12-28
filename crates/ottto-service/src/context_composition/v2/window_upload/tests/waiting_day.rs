@@ -60,7 +60,7 @@ fn pass_on(e: &mut Example, today: i64) -> Pass {
     live.destination = destination().unwrap().unwrap();
     live.at = today * DAY * 1_000_000;
     e.relay.bodies.clear();
-    e.pass(true);
+    e.pass();
     let units = |body: &Value| body["units"].as_array().unwrap().len();
     let sent = e.relay.bodies.iter().map(units).sum();
     (sent, e.index.owed_windows.contains(SCOPE))

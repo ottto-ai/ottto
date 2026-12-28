@@ -479,7 +479,7 @@ pub(super) struct Checkpoint {
     pub(super) parser_version: String,
     pub(super) status: Status,
     pub(super) parse: StoredParse,
-    /// This file's share of the scope totals.
+    /// What this file counted.
     #[serde(default)]
     pub(super) contribution: StoredContribution,
     pub(super) last_seen: Day,
@@ -557,7 +557,7 @@ impl Checkpoint {
     }
 
     /// Keep an idle file's checkpoint small: its offset, fingerprints and
-    /// parse state stay; its share of the totals is dropped (only the
+    /// parse state stay; what it counted is dropped (only the
     /// session is kept), the open tokens are kept per day and kind (on the
     /// largest part of each), and the file rows become the last day each
     /// file was read. A cold file is never read again in full, since its

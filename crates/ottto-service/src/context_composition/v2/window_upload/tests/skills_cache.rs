@@ -1199,7 +1199,7 @@ fn stale_hint_keeps_late_diagnostic_owed_until_fresh_retry() {
 
     // Reload the saved settings without a fresh hint, then finish the same reply.
     e.relay.live = None;
-    e.pass(true);
+    e.pass();
     assert!(!e.index.gate.fresh_hint && e.index.gate.current.skills_cache);
     e.index
         .begin_counts(&mut s, Mode::Forward, 30, 60, None, 2, 101)
@@ -1369,7 +1369,7 @@ fn sender_persists_erase_even_without_a_label_change() {
     assert_eq!(s.cache_numberless.len(), 1);
     rewrite_scope(&mut e, SCOPE, &s);
     discarding_logout(&e.dir);
-    let (stats, _) = e.execute(false, Some(true));
+    let (stats, _) = e.execute(false, true);
     assert!(stats.session_writes.session_shards > 0);
     assert!(e.relay.bodies.is_empty());
     let path = scope_path(&e.dir, SOURCE, SCOPE);

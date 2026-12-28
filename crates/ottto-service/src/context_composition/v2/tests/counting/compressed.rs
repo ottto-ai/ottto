@@ -411,7 +411,7 @@ fn an_archive_with_a_saved_position_but_no_checkpoint_never_restarts() {
     env.run(CODEX, at, None);
     accept(&env, &path, at);
     assert_eq!(history(&env, at).files_read, 1);
-    let mut saved = env.scope(CODEX);
+    let mut saved = env.scope(CODEX).scope;
     let manifest = scope_path(&env.state, CODEX, &saved.scope_id);
     saved.shards.clear();
     scope::save_scope(&manifest, CODEX, &saved, &mut 0).unwrap();
@@ -424,7 +424,6 @@ fn an_archive_with_a_saved_position_but_no_checkpoint_never_restarts() {
         (held.files_read, checkpoint::TRANSCRIPT_BYTES.get()),
         (0, 0)
     );
-    assert_eq!(v2_rows(&env.scope(CODEX).agg), v2_rows(&saved.agg));
     env.cleanup();
 }
 
@@ -546,13 +545,10 @@ fn compressed_history_sends_only_days_since_the_account_start() {
     env.run(CODEX, at, Some(&mut uploader));
     accept(&env, &path, at);
     assert_eq!(env.run(CODEX, at, Some(&mut uploader)).files_read, 1);
-    let daily = &uploader.payloads[0]["daily_aggregates"];
     let post: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
-    for (rows, field) in [(daily, "date"), (&post["units"], "day")] {
-        let rows = rows.as_array().unwrap();
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|row| row[field] == first.to_string()));
-    }
+    let units = post["units"].as_array().unwrap();
+    assert!(!units.is_empty());
+    assert!(units.iter().all(|unit| unit["day"] == first.to_string()));
     env.cleanup();
 }
 

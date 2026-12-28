@@ -1,4 +1,4 @@
-//! One synthetic Claude file through the session-day and folder senders.
+//! One synthetic Claude file through the reader and the session-day sender.
 use super::*;
 use crate::context_composition::v2::connectors::Connectors;
 use crate::start_token_meter::{count_claude, with_test_lend};
@@ -18,7 +18,6 @@ struct Receiver {
     first: Option<Day>,
     labels: bool,
     posts: Vec<Value>,
-    daily: Vec<Value>,
 }
 
 impl Uploader for Receiver {
@@ -29,19 +28,6 @@ impl Uploader for Receiver {
             "names_first_day":self.first.unwrap_or(upload::ALL_DAYS), "folders":false
         });
         Ok(typed_settings(serde_json::from_value(hint)?))
-    }
-
-    fn daily_names(&self) -> upload::DailyNames {
-        if self.labels {
-            upload::DailyNames::From(self.first.unwrap_or(upload::ALL_DAYS))
-        } else {
-            upload::DailyNames::Off
-        }
-    }
-
-    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-        self.daily.push(request.clone());
-        Ok(UploadReceipt::default())
     }
 
     fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<window_upload::Reply> {
@@ -69,7 +55,6 @@ impl Session {
                 first: None,
                 labels: true,
                 posts: vec![],
-                daily: vec![],
             },
         };
         s.confirm();
@@ -100,9 +85,8 @@ impl Session {
             write_records(&self.path, &lines);
         }
         self.receiver.posts.clear();
-        self.receiver.daily.clear();
         self.env.run(SOURCE, base_now(), Some(&mut self.receiver));
-        let all = json!([self.receiver.posts, self.receiver.daily]).to_string();
+        let all = json!(self.receiver.posts).to_string();
         for forbidden in [ID, SECOND, "This connector is named"] {
             assert!(!all.contains(forbidden));
         }
@@ -119,14 +103,13 @@ impl Session {
         self.env.scope(SOURCE).files["session.jsonl"].parse.clone()
     }
 
+    /// Counted calls of `tool`. One without a name keeps its id on this Mac.
     fn calls(&self, tool: &str) -> u64 {
-        self.receiver.daily.last().unwrap()["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["window"] == "30d" && r["label"] == tool)
-            .map(|r| r["calls"].as_u64().unwrap())
-            .sum()
+        let logged = [ID, SECOND].map(|id| format!("{id}/send"));
+        let same = |name: &str| name == tool || tool == OTHER && logged.iter().any(|l| l == name);
+        let tools = self.env.scope(SOURCE).agg.all_tools;
+        let calls = tools.iter().filter(|(name, _)| same(name));
+        calls.map(|(_, totals)| totals.calls).sum()
     }
 }
 
@@ -195,9 +178,9 @@ fn opening(own: bool) -> Vec<Value> {
 }
 
 /// [behaviour] A connector known by two ids is one connector: its calls, their
-/// results and its definitions go by the one name in the session day and in
-/// the folder totals, and so do the servers and tools of the session's start.
-/// Labels off take the name out of both uploads and out of the open count.
+/// results and its definitions go by the one name in the session day, and so do
+/// the servers and tools of the session's start. Labels off take the name out
+/// of the upload and out of the open count.
 #[test]
 fn two_ids_with_one_name_are_one_connector() {
     let mut s = Session::new();
@@ -228,14 +211,11 @@ fn two_ids_with_one_name_are_one_connector() {
     // One definition for each id: the second id's is not taken for the first's.
     assert_eq!(tools.iter().map(|r| r[2].as_u64().unwrap()).sum::<u64>(), 2);
     assert_eq!((s.calls(TOOL), s.calls(OTHER)), (3, 0));
-    assert!(s.receiver.daily.last().unwrap()["parts"]
-        .to_string()
-        .contains(SERVER));
 
     s.append(vec![reply(6, &[(ID, "send")])]);
     s.receiver.labels = false;
     s.append(vec![result(6, 1), reply(7, &[])]);
-    assert!(!s.receiver.posts.is_empty() && !s.receiver.daily.is_empty());
+    assert!(!s.receiver.posts.is_empty());
     assert!(!json!(s.saved().counts).to_string().contains(NAME));
     s.receiver.labels = true;
     s.append(vec![
@@ -280,13 +260,7 @@ fn ids_count_like_a_terminal_session() {
             reply(4, &[]),
         ]);
         let unit = s.unit();
-        let daily = s.receiver.daily.last().unwrap();
-        let seen = [
-            &unit["rows"],
-            &unit["tools"],
-            &daily["tools"],
-            &daily["parts"],
-        ];
+        let seen = [&unit["rows"], &unit["tools"]];
         let seen = seen.map(Value::clone);
         assert!(seen.iter().all(|list| !list.as_array().unwrap().is_empty()));
         s.env.cleanup();
@@ -295,7 +269,7 @@ fn ids_count_like_a_terminal_session() {
     let named = day([ID, SECOND], [SERVER, &last]);
     assert_eq!(named, day([SERVER, &last], [SERVER, &last]));
     // The notes are text themselves, so a short name makes their row smaller.
-    let but_notes = |lists: [Value; 4]| {
+    let but_notes = |lists: [Value; 2]| {
         let rows = lists.iter().flat_map(|list| list.as_array().unwrap());
         let rows = rows.map(Value::to_string);
         let rows: Vec<_> = rows.filter(|r| !r.contains("start_not_measured")).collect();

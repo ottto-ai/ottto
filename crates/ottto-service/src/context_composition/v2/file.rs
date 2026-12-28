@@ -221,23 +221,14 @@ impl Names<'_> {
 
 /// The path below the home folder of a file in no repository, when it may go
 /// out. `Library` holds the data of apps, and cloud folders there are named by
-/// an account. The name of the home folder and of the account may stand nowhere
-/// in it, also not inside a longer word. No path goes out while one of the two
-/// is not known.
+/// an account. No name of the owner may stand in it, also not inside a longer
+/// word.
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
-    let home = crate::snapshot_sync::home_dir().ok()?;
-    let account = crate::upload_policy::owner_names::account()?;
-    let own = shows_owner(path, [home.file_name()?.to_str()?, account]);
+    let own = crate::upload_policy::owner_names::inside_path(path);
     let library = path.split('/').next()?.eq_ignore_ascii_case("library");
     (!own && !library)
         .then(|| checked_file_path(path))
         .flatten()
-}
-
-/// Whether one of the names stands anywhere in the path.
-pub(super) fn shows_owner(path: &str, names: [&str; 2]) -> bool {
-    let lower = path.to_lowercase();
-    (names.iter()).any(|name| lower.contains(&name.to_lowercase()))
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.
@@ -311,7 +302,7 @@ fn unprintable(ch: char) -> bool {
     )
 }
 
-/// What line handlers write to: the scope's totals and the counters.
+/// What line handlers write to: the read's totals and the counters.
 pub(super) struct LineSink<'a> {
     pub(super) sink: Sink<'a>,
     /// Claude records dated before this (unix seconds) are copied history.

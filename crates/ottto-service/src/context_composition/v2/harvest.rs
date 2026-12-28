@@ -55,16 +55,16 @@ use super::checkpoint::{
 use super::file::{new_parse_state_before, LineStats, Source};
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, ScopeResolver};
-use super::upload::{self, DailyNames, UploadTarget, Uploader, DAILY_WAITED};
+use super::upload::{UploadTarget, Uploader};
 use super::window_upload::{self, Gate};
 use super::{
     KEEP_DAYS, MIN_UPTIME, PERIOD_DAYS, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP,
-    STATE_DIR, STATE_SCHEMA, UPLOAD_STALENESS_SECS, WAKE_INTERVAL,
+    STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
 };
 use crate::local_resource_diagnostics::{CodexZstCause, StageWindow};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
-use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
+use crate::upload_policy::{harvest_allowed, saved_harvest_setting};
 use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -383,7 +383,7 @@ pub(super) fn take_run_health(dir: &Path, today: Day) -> Option<super::health::H
     super::health::take_pending(dir, today)
 }
 
-/// Posts with the composition upload's credentials: a relay token per agent.
+/// Posts with a relay token per agent.
 struct ClientHealthPoster {
     client: SnapshotApiClient,
     device: ottto_core::LocalDeviceBinding,
@@ -894,31 +894,22 @@ pub(super) fn run_for_device(
             let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
                 Gate::disable(&run, source, &hint.server_time, &mut stats);
-            } else if saved_harvest_setting(&marker, &destination).is_none() {
-                stats.count(DAILY_WAITED, 1);
             }
             clock.finish_source(&mut stats);
             eprintln!("{}", stats.session_days(source));
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
-        let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
         // Without an answer nothing goes in this pass.
         let start = backfill
             .start(fetched.as_ref().and_then(|hint| hint.history_start_at))
             .map(crate::backfill::first_whole_day);
-        let details_enabled = fetched.as_ref().is_some_and(|hint| {
-            super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
-        });
-        let daily_names = DailyNames::answered(fetched.as_ref());
-        let no_target = relay_token.is_none();
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
             support_dir,
             source: snapshot_source,
             first: Some(fetched),
-            daily_names,
             device: Some(&device),
             client: &client,
             relay_token: token,
@@ -926,10 +917,6 @@ pub(super) fn run_for_device(
         let target = uploader.as_mut().map(|uploader| UploadTarget {
             uploader: uploader as &mut dyn Uploader,
             machine_id: &machine_id,
-            destination: &destination,
-            policy: rules.policy,
-            details_enabled,
-            names_withheld: rules.names_withheld,
             start,
         });
         let agent = agent_source_label(snapshot_source);
@@ -947,9 +934,6 @@ pub(super) fn run_for_device(
         }
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
-        if no_target {
-            stats.count(DAILY_WAITED, 1);
-        }
         // A pass that could not upload at all still says which start it had.
         stats.upload_start = start;
         clock.finish_source(&mut stats);
@@ -1187,19 +1171,6 @@ impl SourceStats {
         let day = super::upload::ymd(self.upload_start?);
         (!day.is_empty()).then_some(day)
     }
-
-    /// What the daily upload did under the account's start date, for the pass
-    /// line: counts and the start day, nothing else.
-    pub(super) fn send_fields(&self) -> String {
-        let mut fields = format!(
-            "upload_sent={} upload_left_no_day={}",
-            self.uploaded, self.upload_left_no_day
-        );
-        if let Some(day) = self.start_day() {
-            fields.push_str(&format!(" upload_start_day={day}"));
-        }
-        fields
-    }
 }
 
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
@@ -1208,7 +1179,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     crate::local_resource_diagnostics::start_tokens::report_composition_meter(&at, source.label());
     eprintln!("{}", stats.session_days(source));
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_paths_checked={} name_lookups_skipped={} names_refused={} server_names_ambiguous={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={} {}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_paths_checked={} name_lookups_skipped={} names_refused={} server_names_ambiguous={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}{}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -1254,13 +1225,6 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.unscoped,
         stats.scopes_committed,
         stats.scopes_failed,
-        stats.uploaded,
-        stats.upload_unchanged,
-        stats.upload_failed,
-        stats.upload_dropped_non_v2,
-        stats.upload_dropped_unsafe,
-        stats.upload_payload_bytes,
-        stats.upload_rows_written,
         stats.files_checked,
         stats.full_read_waiting_files,
         stats.full_read_backlog_bytes,
@@ -1270,7 +1234,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.wall_micros / 1000,
         stats.peak_accounted_bytes,
         stats.state_bytes,
-        stats.send_fields(),
+        (stats.start_day()).map_or_else(String::new, |day| format!(" upload_start_day={day}")),
     );
     // The alarm: any run, so any day, above zero. Claude Code history written
     // into its transcript again counts its requests twice (`replay`). Full
@@ -1542,23 +1506,11 @@ pub(super) struct SourceStats {
     pub(super) pins_rebuilt: u64,
     pub(super) scopes_committed: u64,
     pub(super) scopes_failed: u64,
-    pub(super) uploaded: u64,
-    pub(super) upload_unchanged: u64,
-    pub(super) upload_failed: u64,
-    /// Folders the daily upload looked at and left out: no day since the
-    /// account's start. Stays 0 until the start's first day has come.
-    pub(super) upload_left_no_day: u64,
-    /// The first day the daily upload takes, when the account has a start.
+    /// The first day that may go, when the account has a start.
     pub(super) upload_start: Option<Day>,
     /// Age in UTC days of the oldest session day this pass's send left without
     /// an answer, `None` when that is not known.
     pub(super) oldest_unsent_day_age: Option<u32>,
-    pub(super) upload_dropped_non_v2: u64,
-    pub(super) upload_dropped_unsafe: u64,
-    /// Request bytes of the uploads sent, and the daily rows the server
-    /// reported written for them.
-    pub(super) upload_payload_bytes: u64,
-    pub(super) upload_rows_written: u64,
     /// File paths looked up on disk: for their repository, and outside it for
     /// being there (a path met again is not, while the cache holds it).
     pub(super) name_paths_checked: u64,

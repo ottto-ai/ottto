@@ -260,10 +260,10 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     });
     e.relay.live = Some(before);
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     e.relay.live = Some(after);
     e.relay.status = 200;
-    e.pass(true);
+    e.pass();
     assert_eq!(e.index.gate.epoch, 1);
     assert_eq!(e.relay.bodies.len(), 2);
     marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
@@ -355,7 +355,7 @@ fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
     )
     .unwrap();
     e.relay.live = Some(live);
-    e.pass(true);
+    e.pass();
     let unit = &e.relay.bodies[0]["units"][0];
     assert_eq!(unit["start_offset"], 0);
     assert_eq!(unit["requests"], 4);
@@ -597,7 +597,7 @@ fn lost_mark_recovers_after_other_product_confirmed_even_after_logout() {
     let on = hint("b", 12);
     for logged_out in [false, true] {
         let mut e = Example::new(|_| {});
-        assert!(e.pass(true));
+        assert!(e.pass());
         let saved = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
             .unwrap()
             .unwrap();
@@ -672,7 +672,7 @@ fn a_lost_record_is_made_again_and_counts_from_now() {
 #[test]
 fn missing_install_and_index_recover_when_peer_checkpoints_survive() {
     let mut e = Example::new(|_| {});
-    assert!(e.pass(true));
+    assert!(e.pass());
     assert!(!index_path(&e.dir, SOURCE).exists());
     fs::remove_file(install_path(&e.dir, SOURCE.label())).unwrap();
     fs::remove_file(e.dir.join(CLOCK_FILE)).unwrap();
@@ -894,7 +894,7 @@ fn unreadable_clock_masks_a_frozen_readable_retry() {
             .push(("private_tool".into(), 7, 1));
     });
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     let first = &e.relay.bodies[0]["units"][0];
     assert_eq!(first["tools"], json!([["private_tool", 7, 1]]));
     let revision = first["revision"].as_u64().unwrap();
@@ -903,7 +903,7 @@ fn unreadable_clock_masks_a_frozen_readable_retry() {
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
     e.relay.status = 200;
-    let stats = e.execute(false, Some(true)).0;
+    let stats = e.execute(false, true).0;
     assert_eq!(stats.windows["clock_unreadable"], 2);
     assert!(!stats.windows.contains_key("clock_recovered"));
     assert_eq!(fs::read_link(&path).unwrap(), Path::new(CLOCK_FILE));
@@ -1086,7 +1086,7 @@ fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_only_the_marke
     let mut e = Example::new(|_| {});
     hold_clock_above_passes(&e.dir);
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     let mark = saved_mark(&e.dir);
     for _ in 0..3 {
         marker::assert_marker_only(&mut e);
@@ -1182,7 +1182,7 @@ fn cold_compact_keeps_owed_sums() {
     assert_eq!(record.units[&11].1.head[0], 2);
     let mut e = Example::new(|_| {});
     rewrite_scope(&mut e, SCOPE, &resumed);
-    e.pass(false);
+    e.pass();
     let unit = &e.relay.bodies[0]["units"][0];
     assert_eq!(unit["start_offset"], 0);
     assert_eq!(unit["requests"], 2);
@@ -1398,7 +1398,7 @@ fn withheld_tools_merge_after_masking() {
 
 use super::super::harvest::SourceStats;
 use super::super::scope::{save_scope, shard_id, GitScopeResolver, Handed, Scope};
-use super::super::upload::{upload_scope, UploadReceipt, Uploader};
+use super::super::upload::Uploader;
 use crate::test_scratch::ScratchDir;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1479,7 +1479,6 @@ struct Relay {
     replies: VecDeque<Value>,
     bodies: Vec<Value>,
     last_body: Vec<u8>,
-    compositions: Vec<Value>,
     status: u16,
     /// Statuses for the next posts, before `status` applies.
     statuses: VecDeque<u16>,
@@ -1507,11 +1506,6 @@ impl Uploader for Relay {
 
     fn window_hint(&mut self) -> Result<FetchedHint> {
         Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
-    }
-
-    fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
-        self.compositions.push(body.clone());
-        Ok(UploadReceipt::default())
     }
 
     fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
@@ -1618,7 +1612,6 @@ impl Example {
             replies: Default::default(),
             bodies: Vec::new(),
             last_body: Vec::new(),
-            compositions: Vec::new(),
             status: 200,
             statuses: Default::default(),
             fail_after: None,
@@ -1645,14 +1638,15 @@ impl Example {
 
     // Exercise the sender directly when a test needs to pause a pass.
     fn run(&mut self, cut: bool) -> SourceStats {
-        self.execute(cut, None).0
+        self.execute(cut, false).0
     }
 
-    fn pass(&mut self, advertised: bool) -> bool {
-        self.execute(false, Some(advertised)).1
+    /// A whole pass. False once a day of this connection was accepted.
+    fn pass(&mut self) -> bool {
+        self.execute(false, true).1
     }
 
-    fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
+    fn execute(&mut self, cut: bool, begin: bool) -> (SourceStats, bool) {
         let run = Run {
             roster: None,
             clock: &Default::default(),
@@ -1669,29 +1663,19 @@ impl Example {
         let mut target = UploadTarget {
             uploader: &mut self.relay,
             machine_id: "test-machine",
-            destination: "test-device",
-            policy: Default::default(),
-            details_enabled: false,
-            names_withheld: false,
             start: self.start,
         };
         let mut stats = SourceStats {
             cut,
             ..Default::default()
         };
-        if let Some(advertised) = advertised {
-            target.details_enabled = advertised;
+        if begin {
             self.index.gate =
                 Gate::begin_pass(&run, SOURCE, Some(&mut target), &mut self.index, &mut stats)
                     .unwrap();
-            let path = scope_path(&self.dir, SOURCE, SCOPE);
-            let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
-                .unwrap()
-                .unwrap();
-            let window = aggregate::Window::ending(aggregate::day_of(run.now.date()));
-            let result = upload_scope(&self.dir, SOURCE, &scope, &mut target, run.now, window);
-            stats.record_ack(result.ack);
         }
+        let gate = &self.index.gate;
+        let unconfirmed = !(gate.active() && gate.recent() && gate.confirmed);
         let (index, handed) = (&mut self.index, &mut self.handed);
         send(
             &run,
@@ -1702,7 +1686,7 @@ impl Example {
             handed,
             &mut stats,
         );
-        (stats, target.details_enabled)
+        (stats, unconfirmed)
     }
 
     fn ack(&self) -> UploadAck {
@@ -1957,7 +1941,7 @@ fn changed_stamp_masks_before_freezing() {
     });
     masked.index.gate.current.labels_on_since = None;
     masked.relay.live = Some(masked.index.gate.current.clone());
-    masked.pass(false);
+    masked.pass();
     let body = &masked.relay.bodies[0];
     assert!(!body.to_string().contains("masked_name"));
     assert_eq!(body["units"][0]["tools"][0][0], "other");
@@ -2068,7 +2052,7 @@ fn split_pieces_share_revision_and_resend_whole() {
         json!({"accepted":true,"results":["stored"]}),
         json!({"accepted":true,"results":["unknown"]}),
     ]);
-    assert!(e.pass(true));
+    assert!(e.pass());
     let first = std::mem::take(&mut e.relay.bodies);
     assert!(first.len() >= 2);
     let units = first
@@ -2083,12 +2067,12 @@ fn split_pieces_share_revision_and_resend_whole() {
         assert_eq!(u.get("pieces").is_some(), i == 0);
     }
     assert!(e.ack().windows.is_empty());
-    assert!(e.pass(true));
+    assert!(e.pass());
     assert_eq!(e.relay.bodies.len(), first.len());
     for (original, retry) in first.iter().zip(&e.relay.bodies) {
         marker::assert_retry(original, retry);
     }
-    assert!(!e.pass(true));
+    assert!(!e.pass());
     assert_eq!(e.relay.bodies.len(), first.len());
 }
 
@@ -2141,64 +2125,51 @@ fn stale_and_expired_are_final() {
 }
 
 #[test]
-fn detail_lists_stop_after_first_confirmed_v2() {
+fn an_accepted_day_confirms_the_connection() {
     for word in ["stored", "replaced", "duplicate"] {
         let mut example = Example::new(|_| {});
         example
             .relay
             .replies
             .push_back(json!({"accepted":true, "results":[word]}));
-        assert!(example.pass(true));
-        assert!(!example.pass(true));
-        assert!(!example.pass(true));
-        let uploads = &example.relay.compositions;
-        assert_eq!(uploads.len(), 2);
-        assert!(uploads[0].get("sessions_7d").is_some());
-        assert!(uploads[1].get("sessions_7d").is_none());
+        assert!(example.pass());
+        assert!(!example.pass());
+        assert!(!example.pass());
         assert_eq!(example.relay.bodies.len(), 1);
     }
 }
 
 #[test]
-fn detail_lists_resume_when_sending_off() {
+fn sending_off_ends_the_confirmation() {
     for erase in [false, true] {
         let mut example = Example::new(|_| {});
-        assert!(example.pass(true));
-        assert!(!example.pass(true));
+        assert!(example.pass());
+        assert!(!example.pass());
         if erase {
             discarding_logout(&example.dir);
         } else {
             example.relay.live = Some(Hint::default());
         }
         hold_clock_above_passes(&example.dir);
-        let (stats, details) = example.execute(false, Some(true));
-        assert!(details);
+        let (stats, unconfirmed) = example.execute(false, true);
+        assert!(unconfirmed);
         if !erase {
-            // Opting out updates the install gate and ordinary composition
-            // saves the old receipts again when its detail lists resume.
             let install = fs::metadata(install_path(&example.dir, SOURCE.label()))
                 .unwrap()
                 .len();
-            let ack = example.ack();
-            assert!(!ack.windows.is_empty());
-            assert!(ack.windows.values().all(|r| r.frozen.is_empty()));
-            let receipts = serde_json::to_vec(&ack.windows).unwrap().len() as u64;
-            let total = install + receipts;
+            assert!(!example.ack().windows.is_empty());
             assert!(stats.session_days(SOURCE).starts_with(&format!(
-                "session_days source=Claude feature_bytes={total} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed={receipts} install={install} clock=0 "
+                "session_days source=Claude feature_bytes={install} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install={install} clock=0 "
             )));
         }
-        let uploads = &example.relay.compositions;
-        assert_eq!(uploads.len(), 3);
-        assert!(uploads[2].get("sessions_7d").is_some());
         example.relay.live = Some(hint("a", 12));
-        assert!(example.pass(true));
+        assert!(example.pass());
         assert_eq!(example.relay.bodies.len(), 1);
     }
 }
 
 #[test]
-fn detail_lists_stay_on_until_confirmed() {
+fn only_an_accepted_day_confirms() {
     for response in [
         json!({"accepted":false, "reason":"receiver_disabled"}),
         json!({"accepted":true, "results":["invalid"]}),
@@ -2209,35 +2180,34 @@ fn detail_lists_stay_on_until_confirmed() {
     ] {
         let mut example = Example::new(|_| {});
         example.relay.replies.push_back(response);
-        assert!(example.pass(true));
-        assert!(example.pass(true));
+        assert!(example.pass());
+        assert!(example.pass());
     }
     let mut example = Example::new(|_| {});
     example.relay.status = 500;
-    assert!(example.pass(true));
-    assert!(example.pass(true));
-    assert!(!example.pass(false));
+    assert!(example.pass());
+    assert!(example.pass());
 }
 
 #[test]
-fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
+fn only_a_whole_refusal_ends_the_confirmation() {
     for status in [400, 403, 413, 500, 200] {
         let mut example = Example::new(days);
-        assert!(example.pass(true));
+        assert!(example.pass());
         example.relay.status = status;
         example.relay.live = Some(hint("a", 13));
         example
             .relay
             .replies
             .push_back(json!({"accepted":true, "results":["invalid"]}));
-        assert!(!example.pass(true));
+        assert!(!example.pass());
         assert_eq!(example.relay.bodies.len(), 2);
-        assert_eq!(example.pass(true), matches!(status, 400 | 403));
+        assert_eq!(example.pass(), matches!(status, 400 | 403));
     }
 }
 
 #[test]
-fn detail_lists_resume_on_changed_settings_or_older_day() {
+fn changed_settings_or_an_older_day_end_the_confirmation() {
     for next in [
         hint("b", 12),
         Hint {
@@ -2251,12 +2221,12 @@ fn detail_lists_resume_on_changed_settings_or_older_day() {
         hint("a", 11),
     ] {
         let mut example = Example::new(|_| {});
-        assert!(example.pass(true));
-        assert!(!example.pass(true));
+        assert!(example.pass());
+        assert!(!example.pass());
         example.relay.live = Some(next);
-        assert!(example.pass(true));
+        assert!(example.pass());
         example.relay.live = Some(hint("a", 12));
-        assert!(example.pass(true));
+        assert!(example.pass());
     }
 }
 
@@ -2349,7 +2319,7 @@ fn a_recorded_discard_covers_unreadable_manifest_and_reset_preserves_gate() {
     assert_eq!(record.gate.epoch, 2);
     assert_eq!(record.gate.day("a"), 12);
     assert_eq!(record.gate.erased_through["a"], 1);
-    e.pass(true);
+    e.pass();
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.is_empty());
 
@@ -2359,7 +2329,7 @@ fn a_recorded_discard_covers_unreadable_manifest_and_reset_preserves_gate() {
     let (_, mut state) = counted();
     state.counts[0].epoch = e.index.gate.epoch;
     rewrite_scope(&mut e, SCOPE, &state);
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.relay.bodies[0]["units"][0]["requests"], 1);
 }
@@ -2370,7 +2340,7 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
     let path = install_path(&e.dir, SOURCE.label());
     std::fs::write(&path, b"{").unwrap();
     logout(&e.dir);
-    e.pass(true);
+    e.pass();
     assert!(e.relay.bodies.is_empty());
     let first = e.index.gate.clone();
     let (_, mut state) = counted();
@@ -2378,7 +2348,7 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
     state.counts[0].epoch = first.epoch;
     rewrite_scope(&mut e, SCOPE, &state);
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(e.index.owed_windows.contains(SCOPE));
     e.now -= time::Duration::days(10);
@@ -2386,7 +2356,7 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
     logout(&e.dir);
     e.relay.status = 200;
     e.relay.bodies.clear();
-    e.pass(true);
+    e.pass();
     assert_ne!(e.index.gate.era, first.era);
     assert_eq!(e.index.gate.epoch, first.epoch);
     assert!(!e.index.gate.same_pass(&first));
@@ -2398,11 +2368,11 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
 fn a_recorded_discard_preserves_second_destination_debt() {
     let mut e = Example::new(|r| r.destination = "b".into());
     discarding_logout(&e.dir);
-    e.pass(true);
+    e.pass();
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
     e.relay.live = Some(hint("b", 12));
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(e.index.owed_windows.is_empty());
 }
@@ -2411,7 +2381,7 @@ fn a_recorded_discard_preserves_second_destination_debt() {
 fn failed_hint_preserves_counting_and_stale_hint_blocks_retry() {
     let mut e = Example::new(|_| {});
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     let epoch = e.index.gate.epoch;
     e.relay.live = None;
     e.relay.status = 200;
@@ -2420,7 +2390,7 @@ fn failed_hint_preserves_counting_and_stale_hint_blocks_retry() {
     let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
     saved.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp() - MAX_HINT_AGE_SECS - 1;
     write_json(&path, &saved).unwrap();
-    assert!(e.pass(true));
+    assert!(e.pass());
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.index.gate.epoch, epoch);
     let (_, mut state) = counted();
@@ -2431,7 +2401,7 @@ fn failed_hint_preserves_counting_and_stale_hint_blocks_retry() {
     let state = save(&mut state, 2, 60);
     assert_eq!(state.counts[0].units[&10].1.head[0], 2);
     e.relay.live = Some(Hint::default());
-    e.pass(true);
+    e.pass();
     assert!(!e.index.gate.counting());
     assert_eq!(e.index.gate.epoch, epoch + 1);
 }
@@ -2508,7 +2478,7 @@ fn empty_repair_regrows_additively_and_preserves_prior_day() {
     let state = save(&mut state, 4, 45);
     let mut e = Example::new(|_| {});
     rewrite_scope(&mut e, SCOPE, &state);
-    e.pass(true);
+    e.pass();
     let units = e.relay.bodies[0]["units"].as_array().unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(units[0]["day"], "1970-01-11");
@@ -2522,17 +2492,17 @@ fn empty_repair_regrows_additively_and_preserves_prior_day() {
 fn older_hint_holds_future_days_through_real_upload() {
     let mut e = Example::new(days);
     e.relay.live = Some(hint("a", 9));
-    e.pass(true);
+    e.pass();
     assert_eq!(e.index.gate.epoch, 1);
     assert!(e.relay.bodies.is_empty());
     e.relay.live = Some(hint("a", 12));
-    e.pass(true);
+    e.pass();
     let units = e.relay.bodies[0]["units"].as_array().unwrap();
     assert_eq!(units.len(), 3);
     assert_eq!(units[2]["day"], "1970-01-13");
     assert!(e.index.owed_windows.contains(SCOPE));
     e.relay.live = Some(hint("a", 13));
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-14");
 }
 
@@ -2603,12 +2573,12 @@ fn a_paused_post_is_not_tried_again() {
 }
 
 #[test]
-fn split_timeout_keeps_details_until_complete() {
+fn a_split_day_confirms_once_complete() {
     let mut e = Example::new(|r| {
         r.units.insert(10, (7, rows(11000, 56)));
     });
     e.relay.fail_after = Some(1);
-    assert!(e.pass(true));
+    assert!(e.pass());
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(e.ack().windows.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
@@ -2616,7 +2586,7 @@ fn split_timeout_keeps_details_until_complete() {
     // The next pass starts a fresh revision, even for the first POST
     // whose pieces reached the server before the timeout.
     e.relay.fail_after = None;
-    assert!(e.pass(true));
+    assert!(e.pass());
     marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     let pieces: Vec<_> = e.relay.bodies[1..]
         .iter()
@@ -2631,13 +2601,9 @@ fn split_timeout_keeps_details_until_complete() {
     let ack = e.ack();
     let receipt = ack.windows.values().next().unwrap();
     assert!(receipt.answered && receipt.revision == 7);
-    let uploads = &e.relay.compositions;
-    assert!(uploads.last().unwrap().get("sessions_7d").is_some());
 
     let posts = e.relay.bodies.len();
-    assert!(!e.pass(true));
-    let uploads = &e.relay.compositions;
-    assert!(uploads.last().unwrap().get("sessions_7d").is_none());
+    assert!(!e.pass());
     assert_eq!(e.relay.bodies.len(), posts);
 }
 
@@ -2656,18 +2622,18 @@ fn lost_ack_or_changed_mask_uses_higher_revision_without_source() {
         });
         assert!(!e.dir.join(KEY).exists());
         e.relay.fail_after = Some(1);
-        e.pass(true);
+        e.pass();
         let first = e.relay.bodies.pop().unwrap();
         let revision = first["units"][0]["revision"].as_u64().unwrap();
         let ack = ack_path(&e.dir, SOURCE, SCOPE);
         match loss {
-            "missing" => std::fs::remove_file(ack).unwrap(),
+            "missing" => assert!(!ack.exists()),
             "damaged" => std::fs::write(ack, b"{").unwrap(),
-            _ => {}
+            _ => drop(UploadAck::default().save(&ack).unwrap()),
         }
         e.relay.fail_after = None;
         e.relay.live.as_mut().unwrap().labels_on_since = None;
-        e.pass(true);
+        e.pass();
         let units: Vec<_> = e
             .relay
             .bodies
@@ -2691,13 +2657,12 @@ fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
     for existing in [false, true] {
         let mut e = Example::new(|_| {});
         e.relay.status = 500;
-        if existing {
-            e.pass(true);
-        } else {
-            e.run(false);
-        }
+        e.run(false);
         let path = scope_path(&e.dir, SOURCE, SCOPE);
         let ack = ack_path(&e.dir, SOURCE, SCOPE);
+        if existing {
+            UploadAck::default().save(&ack).unwrap();
+        }
         let read_receipt = || match fs::read(&ack) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -2820,7 +2785,7 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
             continue;
         }
         let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
-        let stats = e.execute(false, Some(true)).0;
+        let stats = e.execute(false, true).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
         assert!(stats.state_bytes > 0);
@@ -2836,7 +2801,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     use super::super::harvest::{index_path, run_source};
     let mut e = Example::new(|_| {});
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     assert!(e.index.owed_windows.contains(SCOPE));
     let path = index_path(&e.dir, SOURCE);
     write_json(&path, &e.index).unwrap();
@@ -2857,10 +2822,6 @@ fn fresh_worker_retries_owed_scope_without_source() {
     let target = UploadTarget {
         uploader: &mut e.relay,
         machine_id: "test-machine",
-        destination: "test-device",
-        policy: Default::default(),
-        details_enabled: true,
-        names_withheld: false,
         start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
@@ -2981,7 +2942,7 @@ fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
     });
     assert_eq!(attempts, 2);
     assert!(CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed) > before);
-    e.pass(false);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.relay.bodies[0]["units"][0]["requests"], 1);
 }
