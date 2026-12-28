@@ -65,8 +65,13 @@ fn a_saved_scope_of_the_home_folder_goes_by_one_name() {
     let home = crate::snapshot_sync::home_dir().unwrap();
     scope.info.workspace_path = home.to_str().unwrap().into();
     let mut expected = other;
-    expected["workspace_label"] = json!(crate::owner_names::HOME_LABEL);
+    expected["workspace_label"] = json!(crate::upload_policy::owner_names::HOME_LABEL);
     assert_eq!(super::details::payload(&scope, true, true), expected);
+    // A repository of another folder keeps its name.
+    scope.info.identity.repository_label = Some("tools".into());
+    scope.info.identity.repository_hash = Some("a".repeat(64));
+    let sent = super::details::payload(&scope, true, true);
+    assert_eq!(sent["repository_label"], "tools");
 }
 
 /// [safety] A saved file whose path has a name of the owner stays off the list.
@@ -74,7 +79,7 @@ fn a_saved_scope_of_the_home_folder_goes_by_one_name() {
 fn a_file_with_a_name_of_the_owner_is_not_listed() {
     let mut scope = scope_with_file();
     let alone = super::details::payload(&scope, true, true);
-    let account = crate::owner_names::account().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     let day = day_of(base_now().date());
     for path in [
         format!("docs/{account}/a.md"),
@@ -93,6 +98,10 @@ fn a_file_with_a_name_of_the_owner_is_not_listed() {
     }
     let sent = super::details::payload(&scope, true, true);
     assert_eq!(sent, alone);
+    // Sent without names, the totals count these files too.
+    let off = withheld_payload(&scope, true, false);
+    assert_eq!(off["top_files_withheld"]["files"], 4);
+    assert!(!off.to_string().contains(account));
 }
 
 #[test]

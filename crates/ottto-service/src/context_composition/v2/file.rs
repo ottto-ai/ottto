@@ -226,7 +226,7 @@ impl Names<'_> {
 /// is not known.
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
     let home = crate::snapshot_sync::home_dir().ok()?;
-    let account = crate::owner_names::account()?;
+    let account = crate::upload_policy::owner_names::account()?;
     let own = shows_owner(path, [home.file_name()?.to_str()?, account]);
     let library = path.split('/').next()?.eq_ignore_ascii_case("library");
     (!own && !library)
@@ -254,7 +254,7 @@ fn temporary(path: &Path) -> bool {
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
-    if crate::key_shapes::holds_key(path) || crate::owner_names::in_path(path) {
+    if crate::upload_policy::owner_names::stays_local(path) {
         return None;
     }
     plain_name(path)

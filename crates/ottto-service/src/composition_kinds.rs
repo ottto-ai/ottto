@@ -901,7 +901,7 @@ pub(crate) fn user() -> u32 {
 /// drive. Compared without case, as the disk does.
 fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let (folder, on_disk) = crate::owner_names::places(folder);
+    let (folder, on_disk) = crate::upload_policy::owner_names::places(folder);
     let home = home.map(lower);
     if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
         return true;

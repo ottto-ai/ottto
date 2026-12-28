@@ -210,7 +210,7 @@ fn a_name_with_a_key_shape_is_cleared() {
     // Made here, so that the repository holds no such text.
     let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
     let shaped = format!("{front}{}", "kV7q".repeat(3));
-    let account = crate::owner_names::account().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     // The last one holds it only as the tool was written, `<server>__<tool>`.
     for (name, kept) in [
         ("docs/list".to_string(), true),

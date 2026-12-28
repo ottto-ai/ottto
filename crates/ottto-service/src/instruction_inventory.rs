@@ -415,7 +415,7 @@ fn sendable_relative_path(relative: &str) -> bool {
         || relative.starts_with(['/', '~'])
         || relative.contains(":/")
         || relative.split('/').any(|part| part == "..")
-        || crate::owner_names::in_path(relative)
+        || crate::upload_policy::owner_names::in_path(relative)
     {
         return false;
     }
@@ -649,7 +649,7 @@ mod tests {
             .any(|entry| entry.relative_path.contains("home/")));
 
         // So is one with a name of the owner.
-        let owner = crate::owner_names::account().unwrap();
+        let owner = crate::upload_policy::owner_names::account().unwrap();
         fs::remove_file(repo.join("a/home/x/AGENTS.md")).unwrap();
         write_sized(&repo.join(format!("team/{owner}/AGENTS.md")), 5);
         git(&repo, &["add", "."]);

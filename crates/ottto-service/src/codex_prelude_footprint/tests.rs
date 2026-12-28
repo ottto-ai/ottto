@@ -277,7 +277,7 @@ fn items(
 /// goes without its path.
 #[test]
 fn an_instruction_path_with_a_name_of_the_owner_is_left_out() {
-    let owner = crate::owner_names::account().unwrap();
+    let owner = crate::upload_policy::owner_names::account().unwrap();
     let files = chain(&[
         ("AGENTS.md", "AGENTS.md", 4),
         (&format!("team/{owner}/AGENTS.md"), "AGENTS.md", 6),

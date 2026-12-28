@@ -260,7 +260,7 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
     let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
     let home = crate::snapshot_sync::home_dir().unwrap();
     let user = home.file_name().unwrap().to_str().unwrap();
-    let account = crate::owner_names::account().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     let home = home.to_str().unwrap();
     let refused = [
         format!("keys/{key}.rs"),
@@ -520,7 +520,7 @@ fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
         assert_eq!(cut(false), table(row("outside", Value::Null)));
     }
     // A saved path with the account's name in it has no name in either case.
-    let account = crate::owner_names::account().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     let mut costs = Costs::default();
     let path = Some(format!(":notes/my{account}list/plan.md").into());
     let name = Name(Some(Place::Outside), path, Some("md".into()));
