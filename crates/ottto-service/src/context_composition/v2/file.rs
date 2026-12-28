@@ -158,7 +158,11 @@ impl Names<'_> {
             _ => None,
         };
         let folder = home.and_then(|h| path.strip_prefix(h).ok());
-        let agent = |p: &Path| p.starts_with(".claude") || p.starts_with(".codex");
+        // As the disk does, a folder's name is compared without regard to case.
+        let agent = |path: &Path| {
+            let first = path.iter().next().unwrap_or_default();
+            first.eq_ignore_ascii_case(".claude") || first.eq_ignore_ascii_case(".codex")
+        };
         name.0 = if !path.is_absolute() {
             None
         } else if folder.is_some_and(agent) {
@@ -222,15 +226,17 @@ impl Names<'_> {
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
     let home = crate::snapshot_sync::home_dir().ok()?;
     let account = std::env::var("USER").unwrap_or_default();
+    let own = shows_owner(path, [home.file_name()?.to_str()?, &account]);
+    let library = path.split('/').next()?.eq_ignore_ascii_case("library");
+    (!own && !library)
+        .then(|| checked_file_path(path))
+        .flatten()
+}
+
+/// Whether one of the names stands anywhere in the path.
+pub(super) fn shows_owner(path: &str, names: [&str; 2]) -> bool {
     let lower = path.to_lowercase();
-    let holds = |user: &str| !user.is_empty() && lower.contains(&user.to_lowercase());
-    if lower.split('/').next()? == "library"
-        || holds(home.file_name()?.to_str()?)
-        || holds(&account)
-    {
-        return None;
-    }
-    checked_file_path(path)
+    (names.iter()).any(|name| !name.is_empty() && lower.contains(&name.to_lowercase()))
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.

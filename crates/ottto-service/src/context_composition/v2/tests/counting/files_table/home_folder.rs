@@ -1,5 +1,6 @@
 //! A file of the home folder that is in no repository: its name, and the paths
 //! the disk is asked about for it.
+use super::super::super::super::file::shows_owner;
 use super::other_repositories::{asked, repositories};
 use super::*;
 use crate::context_counter::files::Place;
@@ -85,4 +86,32 @@ fn a_home_path_asks_the_disk_about_no_further_path() {
     write(&root, "Library/a.md");
     let (_, all) = asked(&root, "Library/a.md", None, true);
     assert_eq!(all, BTreeSet::from([root.join("Library/a.md")]));
+}
+
+/// [safety] The name of the account can differ from that of its home folder.
+#[test]
+fn a_path_with_either_name_of_its_owner_is_held_back() {
+    let names = ["work", "alex"];
+    for path in [
+        "notes/alex.md",
+        "myAlexList/a.md",
+        "WORK/a.md",
+        "homework.md",
+    ] {
+        assert!(shows_owner(path, names), "{path}");
+    }
+    assert!(!shows_owner("notes/plan.md", names));
+    // A name that is not known holds back nothing.
+    assert!(!shows_owner("notes/plan.md", ["work", ""]));
+}
+
+/// [behaviour] The disk finds an agent's folder by a name in another case.
+#[test]
+fn an_agent_folder_in_another_case_is_the_agents() {
+    let root = repositories();
+    for file in [".claude/notes.md", ".Claude/notes.md", ".CODEX/notes.md"] {
+        write(&root, file);
+        let (name, _) = asked(&root, file, None, true);
+        assert!(name.0 == Some(Place::Agent) && name.1.is_none(), "{file}");
+    }
 }
