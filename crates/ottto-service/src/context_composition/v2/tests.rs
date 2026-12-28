@@ -1655,13 +1655,22 @@ fn damage_scope_state(manifest: &Path, damage: &str) {
 
 #[test]
 fn a_bad_folder_file_is_set_aside_without_new_lines() {
-    for damage in ["bad_manifest", "missing_manifest", "inline_manifest"] {
+    for damage in [
+        "bad_manifest",
+        "missing_manifest",
+        "inline_manifest",
+        "every_file",
+    ] {
         let env = Env::new(&format!("composition-idle-{damage}"));
         let now = base_now();
         let path = env.root.join("p/a.jsonl");
         write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
         env.run(Source::Claude, now, None);
-        damage_scope_state(&manifest_of(&env, &env.cwd()), damage);
+        if damage == "every_file" {
+            fs::remove_dir_all(env.state.join("scopes")).unwrap();
+        } else {
+            damage_scope_state(&manifest_of(&env, &env.cwd()), damage);
+        }
         let stats = env.run(Source::Claude, now, None);
         assert_eq!(
             (

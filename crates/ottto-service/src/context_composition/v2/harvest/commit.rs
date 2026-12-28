@@ -341,11 +341,9 @@ pub(super) fn run_source_inner(
     let mut unsaved = BTreeSet::new();
     if valid {
         let pending = index.initializing_windows.clone();
-        if incomplete {
-            // Probe known manifests directly even if their directory entry was lost.
-            scopes_on_disk.extend(index.scope_generations.keys().cloned());
-            scopes_on_disk.extend(index.initializing_windows.iter().cloned());
-        }
+        // Probe known manifests directly even if their directory entry was lost.
+        scopes_on_disk.extend(index.scope_generations.keys().cloned());
+        scopes_on_disk.extend(index.initializing_windows.iter().cloned());
         stats.pins_rebuilt = reconcile_pins(
             run,
             source,
