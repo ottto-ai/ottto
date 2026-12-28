@@ -101,12 +101,14 @@ impl CacheObservations {
 
     /// Valid, and small enough to go whole on every upload of its session.
     pub(crate) fn goes_whole(&self) -> bool {
-        self.operations.len() <= MAX_OPERATIONS
-            && self.validate()
-            && serde_json::to_value(self).is_ok_and(|value| {
-                crate::canonical_json::canonicalize(&value)
-                    .is_ok_and(|bytes| bytes.len() <= MAX_PATCH_BYTES)
-            })
+        self.operations.len() <= MAX_OPERATIONS && self.validate() && self.within_patch_bytes()
+    }
+
+    pub(in crate::snapshots) fn within_patch_bytes(&self) -> bool {
+        serde_json::to_value(self).is_ok_and(|value| {
+            crate::canonical_json::canonicalize(&value)
+                .is_ok_and(|bytes| bytes.len() <= MAX_PATCH_BYTES)
+        })
     }
 }
 

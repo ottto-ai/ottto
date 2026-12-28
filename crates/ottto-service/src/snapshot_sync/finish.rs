@@ -1155,6 +1155,33 @@ pub(super) fn finish_sync_source(
         upload_policy,
         &mut scan_result.snapshots,
     );
+    if let Some(roots) = claude_scan_roots
+        .as_deref()
+        .filter(|_| cache_observations_enabled)
+    {
+        scan_result.prepare_claude_cache_rows(
+            &index,
+            roots,
+            &upload_progress.accepted_cache_states,
+            |item| {
+                if !claude_authority_disposition
+                    .quarantined_fingerprints(std::slice::from_ref(item))
+                    .is_empty()
+                {
+                    return 0;
+                }
+                prepare_snapshot_cache_for_upload(item, &upload_progress, true);
+                // Include the framing of any answer that can become due before upload.
+                attach_head_conflict_answers(
+                    std::slice::from_mut(item),
+                    &upload_progress,
+                    u64::MAX,
+                    |_| cache_full_replacement,
+                );
+                identity_item_cap
+            },
+        );
+    }
     finalize_scan_after_policy_with_body_witness(
         source,
         &mut scan_result,

@@ -67,7 +67,7 @@ still be sent.
 
 Lets Ottto's servers use AI on workspace data. For example, they send the names and
 descriptions of MCP tools to Anthropic or OpenAI to count their tokens. The privacy
-policy lists each use.
+policy lists the data and the companies.
 
 **When off,** Ottto runs no AI model on the workspace's data.
 
