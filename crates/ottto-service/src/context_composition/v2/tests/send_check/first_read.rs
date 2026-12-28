@@ -1,9 +1,9 @@
-//! A transcript first read by the account that signed in after its first lines.
+//! A transcript with lines from before the account that reads it signed in.
 use super::*;
 
 /// One measured request that calls the tool `word`, with its window closed.
 /// The call has no time unless it is `timed`.
-fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Value> {
+pub(super) fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Value> {
     let mut lines = work(source, cwd, n, word);
     if !timed {
         lines[1].as_object_mut().unwrap().remove("timestamp");
@@ -43,14 +43,14 @@ fn only_its_own_days(source: Source, noted: bool) {
     let start = noted.then_some(1);
     let handover = Handover::new("first-read", source, start);
     let (env, cwd) = (&handover.env, handover.env.cwd());
-    let (account, device) = if noted {
-        ("b", "device-b")
+    let account = if noted {
+        "b"
     } else {
         save_start(env, "c", Some(1));
         handover.signed_in.set("c");
-        ("c", "device-c")
+        "c"
     };
-    assert!(handover.pass(1, account, device).is_empty());
+    assert!(handover.pass(1, account).session_days.is_empty());
     // File systems may date a file by a coarser clock than the one read here.
     std::thread::sleep(Duration::from_millis(50));
     let mut lines = request(source, &cwd, 0, BEFORE, true);
@@ -61,14 +61,7 @@ fn only_its_own_days(source: Source, noted: bool) {
 
     let mut pass = pass_for(account, &handover.signed_in);
     for _ in 0..2 {
-        run_pass(env, source, 3, device, &mut pass);
-    }
-    let last = &pass.sent.last().unwrap().body;
-    assert_eq!(has(last, 3, AFTER), (true, true), "{last}");
-    for sent in &pass.sent {
-        for n in [0, 1] {
-            assert_eq!(has(&sent.body, n, BEFORE), (false, false), "{}", sent.body);
-        }
+        run_pass(env, source, 3, &mut pass);
     }
     // Lines from before counting began here give session days no name at all.
     for body in &pass.session_days {
@@ -110,7 +103,7 @@ fn names_of_an_imported_file(source: Source) {
         let run = |n: i64| {
             let mut pass = pass_for("a", &signed_in);
             pass.named = start;
-            run_pass(&env, source, n, "device-a", &mut pass);
+            run_pass(&env, source, n, &mut pass);
             pass.session_days
         };
         let path = transcript(&env, source, "session");
@@ -145,4 +138,50 @@ fn claude_names_the_days_of_an_imported_file() {
 #[test]
 fn codex_names_the_days_of_an_imported_file() {
     names_of_an_imported_file(Source::Codex);
+}
+
+/// [privacy] One transcript that two accounts use in turn: each gets days of
+/// its own only, also the first one when it comes back. Counting starts at the
+/// first compaction after a sign-in.
+fn each_account_gets_its_own_days(source: Source) {
+    let env = Env::new(&format!("send-check-own-days-{}", source.label()));
+    let signed_in = Rc::new(Cell::new("a"));
+    let path = transcript(&env, source, "session");
+    for (account, start, days) in [
+        ("a", None, [0, 1, 2]),
+        ("b", Some(2), [3, 4, 5]),
+        ("a", Some(5), [6, 7, 8]),
+    ] {
+        if start.is_some() {
+            window_upload::tests::change_account(&env.state);
+            signed_in.set(account);
+        }
+        save_start(&env, account, start);
+        let mut sent = BTreeSet::new();
+        for n in days {
+            let lines = request(source, &env.cwd(), n, AFTER, true);
+            if path.exists() {
+                append_records(&path, &lines);
+            } else {
+                write_records(&path, &lines);
+            }
+            let mut pass = pass_for(account, &signed_in);
+            run_pass(&env, source, n, &mut pass);
+            sent.extend(pass.days_sent);
+        }
+        let own = days.map(|n| day(n).date().to_string());
+        assert!(!sent.is_empty(), "{account} {days:?}");
+        assert!(sent.iter().all(|day| own.contains(day)), "{own:?} {sent:?}");
+    }
+    env.cleanup();
+}
+
+#[test]
+fn claude_gives_each_account_its_own_days() {
+    each_account_gets_its_own_days(Source::Claude);
+}
+
+#[test]
+fn codex_gives_each_account_its_own_days() {
+    each_account_gets_its_own_days(Source::Codex);
 }

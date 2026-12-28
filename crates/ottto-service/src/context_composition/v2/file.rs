@@ -302,7 +302,7 @@ fn unprintable(ch: char) -> bool {
     )
 }
 
-/// What line handlers write to: the scope's totals and the counters.
+/// What line handlers write to: the read's totals and the counters.
 pub(super) struct LineSink<'a> {
     pub(super) sink: Sink<'a>,
     /// Claude records dated before this (unix seconds) are copied history.

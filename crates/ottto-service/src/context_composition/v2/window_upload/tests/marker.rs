@@ -29,7 +29,7 @@ pub(super) fn assert_marker_only(e: &mut Example) {
     let previous = read_json::<u64>(&marker).unwrap().unwrap();
     SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
     let before = IO_BYTES.with(|io| io.get().1);
-    let stats = e.execute(false, Some(true)).0;
+    let stats = e.execute(false, true).0;
     let bytes = fs::metadata(&marker).unwrap().len();
     assert_eq!(stats.state_bytes, bytes);
     assert_eq!(IO_BYTES.with(|io| io.get().1) - before, bytes);
@@ -260,7 +260,7 @@ fn failed_post_strips_legacy_pieces_once() {
     let mut e = Example::new(|_| {});
     hold_clock_above_passes(&e.dir);
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     let file = ack_path(&e.dir, SOURCE, SCOPE);
     let mut legacy = json!(e.ack());
     let key = format!("a/{}/10", e.relay.bodies[0]["units"][0]["generation"]);
@@ -269,7 +269,7 @@ fn failed_post_strips_legacy_pieces_once() {
         "invalid_build":null, "folder":null, "frozen":[{"old":true}]
     }});
     write_json(&file, &legacy).unwrap();
-    let stats = e.execute(false, Some(true)).0;
+    let stats = e.execute(false, true).0;
     assert!(stats.session_writes.ack_packed > 0);
     assert!(!read_json::<Value>(&file)
         .unwrap()

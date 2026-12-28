@@ -55,40 +55,6 @@ fn composition_ids_match_snapshot_wire_for_roots_task_workflow_and_codex() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn session_rows_send_plain_ids_and_exact_top_kind_tokens() {
-    let env = Env::new("composition-session-top-kind-tokens");
-    let now = base_now();
-    let (claude, _) = every_family(&env.cwd(), now.date());
-    write_records(&env.root.join("p/s.jsonl"), &claude);
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    let scope = env.scope(Source::Claude);
-    assert!(!capture.payloads[0]["sessions"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    for row in capture.payloads[0]["sessions"].as_array().unwrap() {
-        let id = row["source_session_id"].as_str().unwrap();
-        assert_eq!(
-            row["session_id_hash"],
-            format!("sha256:{}", sha256_hex(&[id]))
-        );
-        let tokens = row["top_kind_tokens_entered_est"].as_u64().unwrap();
-        assert!(tokens <= row["total_tokens_entered_est"].as_u64().unwrap());
-        let kind = kind_from_str(row["top_kind"].as_str().unwrap()).unwrap();
-        let expected: u64 = scope.agg.sessions[id]
-            .days
-            .iter()
-            .flat_map(|(_, kinds)| kinds)
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, tokens)| tokens)
-            .sum();
-        assert_eq!(tokens, expected);
-    }
-    env.cleanup();
-}
-
 fn verdict_request(source: Source, path: &Path, measured: bool) -> SnapshotBatchRequest {
     let (parse, snapshot_source) = match source {
         Source::Claude => (
@@ -307,10 +273,8 @@ fn workflow_journals_are_excluded_before_resolving_composition_ids() {
         .root
         .join("p/s/subagents/workflows/wf-test/journal.jsonl");
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
-    let mut capture = Capture::default();
-    let stats = env.run(Source::Claude, now, Some(&mut capture));
-    assert_eq!(stats.files_read, 0);
-    assert!(capture.payloads.is_empty());
+    let stats = env.run(Source::Claude, now, Some(&mut Capture));
+    assert_eq!((stats.files_read, stats.scopes_committed), (0, 0));
     env.cleanup();
 }
 

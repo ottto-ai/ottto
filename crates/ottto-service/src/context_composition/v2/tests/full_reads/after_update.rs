@@ -99,6 +99,7 @@ impl Updated {
         let path = scope_path(&self.env.state, source, &scope_id);
         let mut scope = load_scope(&path, source, &scope_id).unwrap().unwrap();
         scope.load_all_shards(&path).unwrap();
+        let scope = Counted::of(scope);
         assert_eq!(scope.files.len(), 1);
         let checkpoint = scope.files.values().next().unwrap();
         assert_eq!(checkpoint.parse.counts.len(), 1);

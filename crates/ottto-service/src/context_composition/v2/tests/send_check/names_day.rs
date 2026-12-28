@@ -65,18 +65,24 @@ fn dated(mut lines: Vec<Value>, n: Option<i64>) -> Vec<Value> {
     lines
 }
 
-/// The tokens of day `n`, by category.
-fn tokens(body: &Value, n: i64) -> Vec<Value> {
-    let date = json!(crate::context_composition::measure::date_ymd(day(n).date()));
-    let rows = body["daily_aggregates"].as_array().unwrap().iter();
-    rows.filter(|row| row["date"] == date && row["tokens_entered_est"] != 0)
-        .map(|row| json!([row["category"], row["tokens_entered_est"]]))
-        .collect()
+/// What the folder's files counted, and its tokens of day `n` by kind.
+fn counted(env: &Env, source: Source, n: i64) -> (String, Vec<(Kind, u64)>) {
+    let scope = env.scope(source);
+    let shares: Vec<_> = scope
+        .files
+        .values()
+        .map(|file| &file.contribution)
+        .collect();
+    let days = scope.agg.days.iter();
+    let tokens = days
+        .filter(|((on, _), sums)| *on == day_of(day(n).date()) && sums.tokens != 0)
+        .map(|((_, kind), sums)| (*kind, sums.tokens))
+        .collect();
+    (serde_json::to_string(&shares).unwrap(), tokens)
 }
 
 fn a_later_result(source: Source) {
-    let first = day_of(day(3).date());
-    for names in [ALL_DAYS, first] {
+    {
         let mut same_day = None;
         // The day of the calls and of their results; None is a line without a
         // time, read on day 3. The calls are saved and loaded in between.
@@ -91,23 +97,22 @@ fn a_later_result(source: Source) {
             let env = Env::new(&format!("names-day-{}", source.label()));
             let path = transcript(&env, source, "first");
             let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
-            pass.names = DailyNames::From(names);
             let (call, result) = calls(source, &env);
             write_records(&path, &dated(call, called));
-            run_pass(&env, source, called.unwrap_or(3), "device-a", &mut pass);
+            run_pass(&env, source, called.unwrap_or(3), &mut pass);
             append_records(&path, &dated(result, answered));
-            run_pass(&env, source, 3, "device-a", &mut pass);
-            let body = &pass.sent.last().unwrap().body;
-            let tokens = tokens(body, 3);
+            run_pass(&env, source, 3, &mut pass);
+            let (names, tokens) = counted(&env, source, 3);
             assert!(!tokens.is_empty());
             let named = called.is_some() && called == answered;
-            for list in ["tools", "parts", "top_files_7d"] {
-                let has = body[list].to_string().contains(BEFORE);
-                // A file list goes by name once every day in it may.
-                let named = named && (list != "top_files_7d" || names == ALL_DAYS);
-                assert_eq!(has, named, "{called:?} {answered:?} {list}: {body}");
+            let tool = format!("{BEFORE}/lookup");
+            for word in [BEFORE.to_string(), tool, format!("{BEFORE}.md")] {
+                assert_eq!(
+                    names.contains(&word),
+                    named,
+                    "{called:?} {answered:?} {names}"
+                );
             }
-            assert_eq!(body.to_string().contains(BEFORE), named, "{body}");
             assert_eq!(&tokens, same_day.get_or_insert(tokens.clone()));
             env.cleanup();
         }
@@ -142,14 +147,10 @@ fn an_item_from_another_day_leaves_its_call_without_names() {
         lines.extend(dated(vec![item], inside));
         lines.extend(dated(vec![result], Some(3)));
         write_records(&transcript(&env, Source::Codex, "first"), &lines);
-        run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
-        let body = &pass.sent.last().unwrap().body;
-        assert!(!tokens(body, 3).is_empty());
-        assert_eq!(
-            body.to_string().contains(BEFORE),
-            inside == Some(3),
-            "{body}"
-        );
+        run_pass(&env, Source::Codex, 3, &mut pass);
+        let (names, tokens) = counted(&env, Source::Codex, 3);
+        assert!(!tokens.is_empty());
+        assert_eq!(names.contains(BEFORE), inside == Some(3), "{names}");
         env.cleanup();
     }
 }
@@ -185,19 +186,18 @@ fn an_earlier_folder(source: Source) {
         ];
         write_records(&path, &dated(folders, named));
         if saved {
-            run_pass(&env, source, named.unwrap_or(3), "device-a", &mut pass);
+            run_pass(&env, source, named.unwrap_or(3), &mut pass);
         }
         append_records(&path, &dated(calls_without_folder(source), Some(3)));
-        run_pass(&env, source, 3, "device-a", &mut pass);
-        let body = &pass.sent.last().unwrap().body;
-        let tokens = tokens(body, 3);
+        run_pass(&env, source, 3, &mut pass);
+        let (names, tokens) = counted(&env, source, 3);
         assert!(!tokens.is_empty());
         assert_eq!(&tokens, same_day.get_or_insert(tokens.clone()));
         for word in [AFTER, "notes.md"] {
-            let has = body.to_string().contains(word);
-            assert_eq!(has, named == Some(3), "{named:?} {saved} {word}: {body}");
+            let has = names.contains(word);
+            assert_eq!(has, named == Some(3), "{named:?} {saved} {word}: {names}");
         }
-        assert!(!body.to_string().contains(BEFORE), "{body}");
+        assert!(!names.contains(BEFORE), "{names}");
         env.cleanup();
     }
 }
@@ -273,24 +273,24 @@ fn a_codex_session_read_from_the_middle_waits_for_a_folder_line() {
     let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
     let meta = |kind: &str| json!({"type":kind,"payload":{"id":"c1","cwd":env.cwd()}});
     write_records(&path, &dated(vec![meta("session_meta")], Some(-30)));
-    let stats = run_pass(&env, Source::Codex, -30, "device-a", &mut pass);
+    let stats = run_pass(&env, Source::Codex, -30, &mut pass);
     assert_eq!(stats.install_forward_only, 1);
     let calls = dated(calls_without_folder(Source::Codex), Some(3));
     append_records(&path, &calls);
-    let stats = run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+    let stats = run_pass(&env, Source::Codex, 3, &mut pass);
     assert_eq!(stats.bytes_new, body(&calls).len() as u64);
-    let body = &pass.sent.last().unwrap().body;
-    assert!(!tokens(body, 3).is_empty());
+    let (names, tokens) = counted(&env, Source::Codex, 3);
+    assert!(!tokens.is_empty());
     for word in [AFTER, "notes.md"] {
-        assert!(!body.to_string().contains(word), "{word}: {body}");
+        assert!(!names.contains(word), "{word}: {names}");
     }
     // The next turn names the folder again.
     append_records(&path, &dated(vec![meta("turn_context")], Some(3)));
     append_records(&path, &calls);
-    run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
-    let body = &pass.sent.last().unwrap().body;
+    run_pass(&env, Source::Codex, 3, &mut pass);
+    let (names, _) = counted(&env, Source::Codex, 3);
     for word in [AFTER, "notes.md"] {
-        assert!(body.to_string().contains(word), "{word}: {body}");
+        assert!(names.contains(word), "{word}: {names}");
     }
     env.cleanup();
 }
@@ -344,65 +344,4 @@ fn a_saved_call_without_its_day_counts_as_another_day() {
     let row = saved["open_calls"][0].as_object_mut().unwrap();
     assert_eq!(row.remove("day"), Some(json!(7)));
     assert_eq!((call(&saved).day, call(&saved).labels), (None, true));
-}
-
-/// Without an answer the daily totals wait and the pass line counts it once.
-/// The session days have their own check and go on.
-#[test]
-fn the_daily_totals_wait_without_a_settings_answer() {
-    let (env, source) = (Env::uninstalled("names-day-wait"), Source::Claude);
-    let path = transcript(&env, source, "first");
-    let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
-    let waited = |stats: &SourceStats| stats.windows.get(upload::DAILY_WAITED).copied();
-    pass.names = DailyNames::Wait;
-    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
-    run_pass(&env, source, 0, "device-a", &mut pass);
-    append_records(&path, &work(source, &env.cwd(), 1, BEFORE));
-    record_opening_verdict(&env, source, &path, day(1), false);
-    for _ in 0..2 {
-        let stats = run_pass(&env, source, 1, "device-a", &mut pass);
-        assert_eq!(waited(&stats), Some(1));
-        let line = stats.session_days(source);
-        assert!(line.contains(r#""daily_waited_no_answer": 1"#), "{line}");
-    }
-    assert_eq!(pass.attempts, 0);
-    assert!(!pass.days_sent.is_empty(), "session days go on");
-    pass.names = DailyNames::From(ALL_DAYS);
-    let stats = run_pass(&env, source, 1, "device-a", &mut pass);
-    assert_eq!((waited(&stats), pass.sent.len()), (None, 1));
-    assert_eq!(has(&pass.sent[0].body, 1, BEFORE), (true, true));
-    env.cleanup();
-}
-
-/// Totals of every day go to each destination, names only from the day it
-/// gives, also when the first destination comes back with a later one.
-#[test]
-fn a_second_destination_and_a_return_name_only_from_their_day() {
-    for source in [Source::Claude, Source::Codex] {
-        let env = Env::new(&format!("names-day-return-{}", source.label()));
-        let path = transcript(&env, source, "first");
-        let signed_in = Rc::new(Cell::new("a"));
-        let send = |n: i64, word: &str, device: &str, first: Day| {
-            append_records(&path, &work(source, &env.cwd(), n, word));
-            let mut pass = pass_for("a", &signed_in);
-            pass.names = DailyNames::From(first);
-            run_pass(&env, source, n, device, &mut pass);
-            pass.sent.pop().unwrap().body
-        };
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "").unwrap();
-        let from = |n: i64| day_of(day(n).date());
-        assert_eq!(
-            has(&send(0, BEFORE, "one", ALL_DAYS), 0, BEFORE),
-            (true, true)
-        );
-        let body = send(2, AFTER, "two", from(2));
-        assert_eq!(has(&body, 0, BEFORE), (true, false));
-        assert_eq!(has(&body, 2, AFTER), (true, true));
-        let body = send(4, AGAIN, "one", from(4));
-        assert_eq!(has(&body, 2, AFTER), (true, false));
-        assert!(!has(&body, 0, BEFORE).1);
-        assert_eq!(has(&body, 4, AGAIN), (true, true));
-        env.cleanup();
-    }
 }

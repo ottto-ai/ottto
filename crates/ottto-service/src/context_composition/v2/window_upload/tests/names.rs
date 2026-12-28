@@ -363,7 +363,7 @@ fn an_answer_without_a_first_day_hides_only_what_goes_out() {
     let mut e = Example::new(with_tool);
     e.relay.live.as_mut().unwrap().names_first_day = None;
     e.relay.status = 500;
-    e.pass(true);
+    e.pass();
     let mut state = open(&mut e.index, FirstRead::Imported);
     read(Source::Claude, &mut state, &[("new_tool", Some(NOON))]);
     assert!(!counts(&save(&mut state, 1, 30)).contains("new_tool"));
@@ -371,7 +371,7 @@ fn an_answer_without_a_first_day_hides_only_what_goes_out() {
     assert!(!record.withheld && json!(record).to_string().contains("private_tool"));
     e.relay.live = Some(hint("a", 12));
     e.relay.status = 200;
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 2);
     for (body, name, hidden) in [(0, "other", true), (1, "private_tool", false)] {
         let unit = &e.relay.bodies[body]["units"][0];
@@ -401,12 +401,12 @@ fn a_first_day_hides_a_saved_name_from_before_counting_began() {
 fn names_go_only_with_labels_on_in_the_answer_of_the_same_pass() {
     let mut e = Example::new(with_tool);
     e.relay.live = None;
-    e.pass(false);
+    e.pass();
     let stats = e.run(false);
     assert!(e.relay.bodies.is_empty());
     assert_eq!(stats.windows["session_waited_no_answer"], 1);
     e.relay.live = Some(off());
-    e.pass(false);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     let unit = &e.relay.bodies[0]["units"][0];
     assert_eq!(unit["names_withheld"], true);
@@ -419,13 +419,13 @@ fn a_later_first_day_sends_no_accepted_day_again() {
         with_tool(record);
         released(record);
     });
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     let sent = e.relay.bodies[0].to_string();
     assert!(sent.contains("private_tool") && !sent.contains("names_first"));
     e.relay.live = Some(from(day(11)));
-    e.pass(true);
-    e.pass(true);
+    e.pass();
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
     // The day moved all the same: the saved session is hidden.
     assert!(marker::saved_record(&e).withheld);
@@ -442,11 +442,11 @@ fn the_first_day_with_names_is_the_later_of_the_two() {
     ] {
         e.start = start;
         e.relay.live = Some(from(server));
-        e.pass(true);
+        e.pass();
         assert_eq!(e.index.gate.current.names_first_day, first);
         // A pass without an answer goes on with it.
         e.relay.live = None;
-        e.pass(false);
+        e.pass();
         assert_eq!(e.index.gate.current.names_first_day, first);
     }
 }

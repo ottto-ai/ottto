@@ -736,7 +736,7 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
                 .unwrap()
                 .iter()
                 .all(|row| row.as_array().unwrap().len() == 16));
-            // Without a window model, daily composition uses the per-image fallback.
+            // Without a window model, the per-image fallback applies.
             for (mut state, expected) in [
                 (enabled().1, length),
                 (ParseState::default(), length - 128 + 2 * 520),

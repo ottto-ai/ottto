@@ -46,9 +46,6 @@ impl Uploader for Receiver {
         }
         enabled().window_hint()
     }
-    fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
-        Ok(UploadReceipt::default())
-    }
     fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<Reply> {
         let body: Value = serde_json::from_slice(bytes)?;
         let body = window_upload::tests::decode_columns(&body);
@@ -116,16 +113,21 @@ fn marker(env: &Env) -> PathBuf {
 }
 
 #[test]
-fn reset_interrupted_before_moves_initializes_replacement_before_first_post() {
-    for crash in [false, true] {
+fn interrupted_reset_initializes_replacement_before_first_post() {
+    for (moved, crash) in [(false, false), (false, true), (true, false)] {
         let (env, mut receiver, now, path) = setup("unapplied-reset");
         env.run(SOURCE, now, Some(&mut receiver));
-        let id = env.scope(SOURCE).scope_id;
+        let id = env.scope(SOURCE).scope_id.clone();
         let reset = env
             .state
             .join("quarantined-scopes")
             .join(format!("{}-{id}.json", SOURCE.label()));
         checkpoint::write_json(&reset, &day_of(now.date())).unwrap();
+        if moved {
+            for file in scope::scope_files(&scope_path(&env.state, SOURCE, &id)) {
+                fs::remove_file(file).unwrap();
+            }
+        }
         grow(&env, &path, now, 2);
         let next = now + time::Duration::days(1);
         if crash {
@@ -156,12 +158,17 @@ fn reset_interrupted_before_moves_initializes_replacement_before_first_post() {
         assert_eq!(receiver.unit(1)["start_offset"], 0);
         env.run(SOURCE, next, Some(&mut receiver));
         assert_eq!(receiver.posts.len(), 2);
+        // The finished reset does not hide damage that comes later.
+        let files = env.scope(SOURCE).files.len();
+        damage_scope_state(&manifest_of(&env, &env.cwd()), "inline_manifest");
+        env.run(SOURCE, next, Some(&mut receiver));
+        assert_eq!(env.scope(SOURCE).files.len(), files);
         env.cleanup();
     }
 }
 
 #[test]
-fn failed_recovery_marker_restores_pins_and_ordinary_upload_before_idle_catchup() {
+fn failed_recovery_marker_restores_pins_before_idle_catchup() {
     let (env, mut receiver, now, path) = setup_scope("first-marker", false);
     harvest::tests::set_crash_after(Some(1));
     env.run(SOURCE, now, Some(&mut receiver));
@@ -170,7 +177,7 @@ fn failed_recovery_marker_restores_pins_and_ordinary_upload_before_idle_catchup(
     let id = &scope.scope_id;
     let generation = record(&env, KEY)["generation"].as_u64().unwrap();
     fs::remove_file(marker(&env)).unwrap();
-    fs::remove_file(ack_file(&env)).unwrap();
+    assert!(!ack_file(&env).exists());
     assert!(!read_index(&env.state, SOURCE)
         .scope_generations
         .contains_key(id));
@@ -178,7 +185,6 @@ fn failed_recovery_marker_restores_pins_and_ordinary_upload_before_idle_catchup(
     let recovered = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(recovered.files_read, 0);
     assert_eq!(recovered.pins_rebuilt, 1);
-    assert_eq!(recovered.uploaded, 1);
     let index = read_index(&env.state, SOURCE);
     assert_eq!(index.files[KEY].start, fs::metadata(&path).unwrap().len());
     assert_eq!(index.scope_generations[id], scope.generation);
@@ -197,7 +203,7 @@ fn failed_recovery_marker_restores_pins_and_ordinary_upload_before_idle_catchup(
 #[test]
 fn failed_first_marker_survives_crash_after_counted_manifest() {
     let (env, mut receiver, now, _) = setup("pending-before-publication");
-    let id = env.scope(SOURCE).scope_id;
+    let id = env.scope(SOURCE).scope_id.clone();
     fs::remove_file(marker(&env)).unwrap();
     window_upload::tests::marker::FAIL_INITIAL.set(true);
     harvest::tests::set_crash_after(Some(1));
@@ -305,7 +311,7 @@ fn obstructed_first_marker_recovers_without_rereading() {
 #[test]
 fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     let (env, mut receiver, now, _) = setup("retry-first-ack");
-    let id = env.scope(SOURCE).scope_id;
+    let id = env.scope(SOURCE).scope_id.clone();
     let saved = ack(&env);
     assert!(saved.windows.is_empty());
     fs::remove_file(marker(&env)).unwrap();
@@ -316,7 +322,6 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     fs::create_dir(&path).unwrap();
     let first = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(first.windows["marker_ack_failed"], 1);
-    assert_eq!(first.windows["receipt_unread"], 1);
     assert_eq!(first.files_read, 1);
     assert!(!marker(&env).exists());
     assert!(receiver.posts.is_empty());
@@ -325,7 +330,6 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     assert!(index.initializing_windows.contains(&id));
     let blocked = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(blocked.windows["marker_ack_failed"], 1);
-    assert_eq!(blocked.windows["receipt_unread"], 1);
     assert_eq!(blocked.pins_rebuilt, 0);
     assert!(receiver.posts.is_empty());
 
@@ -333,8 +337,22 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     saved.save(&path).unwrap();
     let retry = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(retry.files_read, 0);
-    assert!(!retry.windows.contains_key("receipt_unread"));
+    assert!(!retry.windows.contains_key("marker_ack_failed"));
     assert_eq!(retry.windows["markers_created"], 1);
+    assert_eq!(receiver.unit(0)["requests"], 1);
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 1);
+    env.cleanup();
+}
+
+#[test]
+fn damaged_first_marker_ack_does_not_hold_the_folder() {
+    let (env, mut receiver, now, _) = setup("damaged-first-ack");
+    fs::remove_file(marker(&env)).unwrap();
+    fs::write(ack_file(&env), b"{").unwrap();
+    let first = env.run(SOURCE, now, Some(&mut receiver));
+    assert!(!first.windows.contains_key("marker_ack_failed"));
+    assert_eq!(first.windows["markers_created"], 1);
     assert_eq!(receiver.unit(0)["requests"], 1);
     env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(receiver.posts.len(), 1);
@@ -848,7 +866,7 @@ fn published_shard_joins_prior_debt_until_the_answer_save_succeeds() {
     receiver.lose_reply = true;
     let first = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(first.windows["full_scan"], 1);
-    let id = env.scope(SOURCE).scope_id;
+    let id = env.scope(SOURCE).scope_id.clone();
     let prior = scope::shard_id(KEY);
     assert_eq!(
         read_index(&env.state, SOURCE).owed_shards[&id],

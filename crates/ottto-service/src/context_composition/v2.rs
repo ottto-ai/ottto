@@ -3,19 +3,19 @@
 //! Per-file checkpoints remember offsets and parse state (open tool calls,
 //! residency and copied-history mode); normal later runs read added lines,
 //! and full reads of rewritten files share a daily budget.
-//! Daily rows and part, tool, file and session totals live in per-scope local
-//! state, and uploads send only the days that changed.
+//! What each session took in on each day lives in the checkpoints, and uploads
+//! send only the session days that changed.
 //!
 //! - `reader`: whole-line reader (length at open, complete lines only).
 //! - `decode`: typed borrowed views of transcript lines and the text
 //!   measurement over them, with no whole-line `Value` trees.
 //! - `claude`, `codex`: the per-line handlers, resumable at any line.
-//! - `aggregate`: per-scope totals and the residency of open lines.
+//! - `aggregate`: one read's totals and the residency of open lines.
 //! - `checkpoint`: per-file checkpoints, file pins and the run record.
 //! - `scope`: the stable repository scope a file belongs to.
 //! - `harvest`: three scheduled slots per UTC day (gate, budgets,
 //!   discovery, commit per scope).
-//! - `upload`: the changed-days kinds_version 2 payload.
+//! - `upload`: what the senders share: target, receipts file, name rules.
 //!
 //! Methodology changes apply forward only: a checkpoint keeps its offset
 //! when the parser changes, so old bytes are never read twice.
@@ -91,15 +91,6 @@ const COPIED_SLACK_SECS: i64 = 60;
 /// Pins and checkpoints of files gone this long are dropped. One whose file
 /// has a compressed copy stays `KEEP_DAYS`, like the daily rows it counted.
 const FORGET_MISSING_DAYS: i32 = 30;
-
-// Upload.
-const UPLOAD_TOP_FILES: usize = 100;
-const UPLOAD_TOP_SESSIONS: usize = 50;
-const UPLOAD_TOP_TOOLS: usize = 20;
-const UPLOAD_TOP_SERVERS: usize = 10;
-const MAX_TOOL_LABEL_CHARS: usize = 64;
-/// Re-upload at least this often when nothing changed.
-const UPLOAD_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;
 
 #[cfg(test)]
 mod tests;
