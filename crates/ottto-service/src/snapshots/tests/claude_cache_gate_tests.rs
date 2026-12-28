@@ -641,7 +641,12 @@ fn a_compaction_next_to_a_conflicting_response_stays_recorded() {
         ("after", [conflict, empty, compact(-16)]),
     ] {
         let dir = temp_dir(&format!("claude-cache-gate-conflict-{name}"));
-        let lines = [&[warm.clone()], &lines[..], &[cold.clone()]].concat();
+        let lines = [
+            std::slice::from_ref(&warm),
+            &lines[..],
+            std::slice::from_ref(&cold),
+        ]
+        .concat();
         let (path, parsed) = root_session(&dir, ROOT, &lines);
         let mut items = vec![parsed];
         let mut index = indexed(&[&path]);
