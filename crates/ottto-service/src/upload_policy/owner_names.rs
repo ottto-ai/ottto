@@ -71,6 +71,7 @@ fn folded(text: &str) -> String {
 }
 
 /// The name of the account this process runs under, when the system tells it.
+#[cfg(test)]
 pub(crate) fn account() -> Option<&'static str> {
     owner().map(|owner| owner.account.as_str())
 }
