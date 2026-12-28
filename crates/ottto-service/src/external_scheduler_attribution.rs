@@ -480,16 +480,86 @@ fn refresh_launchd_inventory(
     (definitions, files)
 }
 
-fn collect_plists(root: &Path, paths: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+fn collect_plists(root: &Path, paths: &mut Vec<PathBuf>) -> bool {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
+    let mut complete = true;
     paths.extend(
         entries
+            .inspect(|entry| complete &= entry.is_ok())
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("plist")),
     );
+    complete
+}
+
+fn launchd_id<'a>(root: &'a Dictionary, key: &[u8]) -> Option<(&'a str, String)> {
+    let label = root.get("Label")?.as_string()?.trim();
+    if label.is_empty() || label.len() > 256 {
+        return None;
+    }
+    let id = opaque_hmac_id(key, "external_schedule_definition", label)?;
+    Some((label, id))
+}
+
+/// Read just the declared timers. An unseen file could duplicate a wanted label.
+pub(crate) fn matched_timers(
+    dirs: [&Path; 2],
+    key: &[u8],
+    wanted: &BTreeSet<String>,
+    seen_at: &str,
+) -> Option<Vec<serde_json::Value>> {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    let mut paths = Vec::new();
+    let mut stamps = Vec::new();
+    for dir in dirs {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => stamps.push((dir, Some(stamp(&meta)))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamps.push((dir, None)),
+            _ => return None,
+        }
+        if !collect_plists(dir, &mut paths) || paths.len() > MAX_LAUNCHD_FILES {
+            return None;
+        }
+    }
+    let mut found = BTreeMap::new();
+    let mut bytes = Vec::new();
+    for path in &paths {
+        let file = crate::context_footprint::open_regular(path, false).ok()??;
+        let meta = file.metadata().ok()?;
+        if meta.len() > MAX_LAUNCHD_FILE_BYTES {
+            return None;
+        }
+        bytes.resize(meta.len() as usize, 0);
+        stamps.push((path, Some(stamp(&meta))));
+        (&file).read_exact(&mut bytes).ok()?;
+        let plist = Value::from_reader(std::io::Cursor::new(&bytes)).ok()?;
+        let root = plist.as_dictionary()?;
+        let (_, id) = launchd_id(root, key)?;
+        if let Some(id) = wanted.get(&id) {
+            found
+                .entry(id)
+                .and_modify(|row| *row = None)
+                .or_insert_with(|| {
+                    let timer = declared_timer(root)?;
+                    Some(serde_json::json!({
+                        "schedule_definition_id":id, "schedule":timer, "seen_at":seen_at
+                    }))
+                });
+        }
+    }
+    for (path, before) in stamps {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if Some(stamp(&meta)) == before => {}
+            Err(e) if before.is_none() && e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    Some(found.into_values().flatten().collect())
 }
 
 fn parse_launchd_definition(
@@ -499,10 +569,7 @@ fn parse_launchd_definition(
 ) -> Option<ExternalSchedulerDefinition> {
     let value = Value::from_file(path).ok()?;
     let root = value.as_dictionary()?;
-    let label = root.get("Label")?.as_string()?.trim();
-    if label.is_empty() || label.len() > 256 {
-        return None;
-    }
+    let (label, opaque_id) = launchd_id(root, key)?;
     let arguments = launchd_arguments(root);
     let mut command_material = arguments.join(" ");
     let mut referenced_path = referenced_local_file(&arguments);
@@ -528,8 +595,10 @@ fn parse_launchd_definition(
     let repository_hash = workspace_path
         .as_deref()
         .and_then(|workspace| resolve_repository_identity(workspace, false).repository_hash);
-    let schedule = launchd_schedule(root);
-    let opaque_id = opaque_hmac_id(key, "external_schedule_definition", label)?;
+    let mut schedule = launchd_schedule(root).0;
+    if !schedule.calendar.is_empty() {
+        schedule.direct_prompt = direct_calendar_prompt(root);
+    }
     Some(ExternalSchedulerDefinition {
         scheduler_kind: ExternalSchedulerKind::Launchd,
         opaque_id,
@@ -586,24 +655,48 @@ fn referenced_local_file(arguments: &[String]) -> Option<PathBuf> {
         })
 }
 
-fn launchd_schedule(root: &Dictionary) -> ScheduleConstraint {
+/// Keep permissive matching independent of whether the timer is safe to display.
+fn launchd_schedule(root: &Dictionary) -> (ScheduleConstraint, bool) {
     let mut schedule = ScheduleConstraint::default();
+    let mut valid = true;
     if let Some(value) = root.get("StartCalendarInterval") {
-        if let Some(dictionary) = value.as_dictionary() {
-            schedule.calendar.push(calendar_from_dictionary(dictionary));
-        } else if let Some(values) = value.as_array() {
-            schedule.calendar.extend(
-                values
-                    .iter()
-                    .filter_map(Value::as_dictionary)
-                    .map(calendar_from_dictionary),
-            );
+        let values = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        valid = !values.is_empty();
+        for value in values {
+            let Some(dict) = value.as_dictionary() else {
+                valid = false;
+                continue;
+            };
+            let c = calendar_from_dictionary(dict);
+            let fields = [c.minute, c.hour, c.day, c.month, c.weekday];
+            valid &= fields.into_iter().flatten().count() == dict.len();
+            schedule.calendar.push(c);
         }
     }
-    if !schedule.calendar.is_empty() {
-        schedule.direct_prompt = direct_calendar_prompt(root);
+    (schedule, valid)
+}
+
+fn declared_timer(root: &Dictionary) -> Option<serde_json::Value> {
+    let (schedule, valid) = launchd_schedule(root);
+    let interval = match root.get("StartInterval") {
+        Some(v) => Some(u32::try_from(value_integer(v)?).ok()?),
+        None => None,
+    };
+    if !valid || interval == Some(0) || (interval.is_none() && schedule.calendar.is_empty()) {
+        return None;
     }
-    schedule
+    let calendar: Vec<_> = schedule
+        .calendar
+        .iter()
+        .map(|c| {
+            [c.minute, c.hour, c.day, c.month, c.weekday.map(|w| w % 7)]
+                .map(|field| field.map_or_else(|| "*".to_owned(), |n| n.to_string()))
+                .join(" ")
+        })
+        .collect();
+    Some(serde_json::json!({"kind":"launchd", "interval_seconds":interval, "calendar":calendar}))
 }
 
 /// In direct argv the prompt ends before the model option. For short prompts
@@ -1125,6 +1218,62 @@ mod tests {
         assert_eq!(run("printf test; exec 1>&-; exit 7"), None);
         // Closing the pipe cannot turn a hung command into a successful read.
         assert_eq!(run("printf test; exec 1>&-; exec /bin/sleep 3"), None);
+    }
+
+    /// [regress] Only a complete, unambiguous read can describe a matched job.
+    #[test]
+    fn matched_timer() {
+        let home = crate::test_scratch::private_dir("ottto-timers");
+        let other = home.join("system");
+        let file = home.join("one.plist");
+        let sibling = home.join("other.plist");
+        let key = [7; 32];
+        let label = "example.timer";
+        let id = opaque_hmac_id(&key, "external_schedule_definition", label).unwrap();
+        let wanted = BTreeSet::from([id.clone()]);
+        let read = || matched_timers([&home, &other], &key, &wanted, "2026-01-01T00:00:00Z");
+        let mut root = Dictionary::new();
+        root.insert("Label".into(), "other".into());
+        root.insert("StartInterval".into(), 31_i64.into());
+        Value::Dictionary(root.clone())
+            .to_file_xml(&sibling)
+            .unwrap();
+        root.insert("Label".into(), format!(" {label} ").into());
+        root.insert("Program".into(), "private".into());
+        let mut minute = Dictionary::new();
+        minute.insert("Minute".into(), 5_i64.into());
+        let mut sunday = Dictionary::new();
+        sunday.insert("Weekday".into(), 7_i64.into());
+        root.insert("StartCalendarInterval".into(), minute.clone().into());
+        Value::Dictionary(root.clone()).to_file_xml(&file).unwrap();
+        assert_eq!(read().unwrap()[0]["schedule"]["calendar"][0], "5 * * * *");
+        let calendar = |second| Value::Array(vec![Value::Dictionary(minute.clone()), second]);
+        root.insert("StartCalendarInterval".into(), calendar(sunday.into()));
+        Value::Dictionary(root.clone())
+            .to_file_binary(&file)
+            .unwrap();
+        let expected = serde_json::json!({
+            "kind": "launchd", "interval_seconds": 31, "calendar": ["5 * * * *", "* * * * 0"]
+        });
+        assert_eq!(
+            read().unwrap(),
+            vec![serde_json::json!({
+                "schedule_definition_id":id,"seen_at":"2026-01-01T00:00:00Z","schedule":expected
+            })]
+        );
+        fs::copy(&file, &sibling).unwrap();
+        assert!(read().unwrap().is_empty());
+        fs::remove_file(&sibling).unwrap();
+        for bad in [true.into(), 4.5.into(), 60_i64.into(), "1-3".into()] {
+            let mut invalid = Dictionary::new();
+            invalid.insert("Minute".into(), bad);
+            root.insert("StartCalendarInterval".into(), calendar(invalid.into()));
+            Value::Dictionary(root.clone()).to_file_xml(&file).unwrap();
+            assert!(read().unwrap().is_empty());
+        }
+        fs::write(&file, br#"{"Label":"example.timer","StartInterval":31}"#).unwrap();
+        assert!(read().is_none());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

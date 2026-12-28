@@ -1178,6 +1178,8 @@ fn codex_partial_ack_keeps_the_unacknowledged_new_file_owed_without_a_restart() 
     assert_eq!(first.snapshots.len(), 2, "page 1 reads two of three files");
     let acknowledged = first.snapshots[0].clone();
     let unacknowledged = first.snapshots[1].source_session_id.clone();
+    use crate::context_footprint::task_worker::tests::assert_usage_unchanged;
+    assert_usage_unchanged(&working, &first, &unacknowledged);
     let mut progress = test_upload_progress();
     progress
         .accepted_fingerprints
@@ -1213,6 +1215,7 @@ fn codex_partial_ack_keeps_the_unacknowledged_new_file_owed_without_a_restart() 
     let later = (2..=4)
         .map(|minute| page(&mut index, minute, 2))
         .collect::<Vec<_>>();
+    assert_usage_unchanged(&index, &later[0], &unacknowledged);
     let expected = usage(&fresh, &unacknowledged);
     assert_eq!(expected.len(), 1);
     assert_eq!(
