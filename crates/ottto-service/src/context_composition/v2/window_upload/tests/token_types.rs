@@ -685,7 +685,6 @@ fn restarted(e: Example) -> Example {
             replies: Default::default(),
             bodies: Vec::new(),
             last_body: Vec::new(),
-            compositions: Vec::new(),
             status: 200,
             statuses: Default::default(),
             fail_after: None,
@@ -705,7 +704,7 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             r.units.insert(10, (7, rows(11000, 56)));
         });
         e.relay.fail_after = Some(1);
-        let (stats, _) = e.execute(false, Some(true));
+        let (stats, _) = e.execute(false, true);
         assert_eq!(e.relay.bodies.len(), 1);
         let body = &e.relay.bodies[0];
         assert_eq!(body["counting_version"], 1);
@@ -725,7 +724,7 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
         (restarted(e), highest)
     };
 
-    e.pass(true);
+    e.pass();
     let mut pieces: Vec<&Value> = Vec::new();
     for body in &e.relay.bodies {
         assert_eq!(body["counting_version"], TYPE_RULES);
@@ -766,7 +765,7 @@ fn an_unanswered_day_gets_a_higher_revision_after_a_restart() {
         let before = e.relay.bodies[0]["units"][0]["revision"].as_u64().unwrap();
 
         let mut e = restarted(e);
-        e.pass(true);
+        e.pass();
         assert_eq!(e.relay.bodies.len(), 1);
         let unit = &decode(&e.relay.bodies[0])["units"][0];
         assert_eq!(unit["pieces"], 1);

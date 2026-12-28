@@ -1986,24 +1986,6 @@ impl SnapshotApiClient {
         }
     }
 
-    /// POST a per-day context-composition capture to the composition ingest
-    /// endpoint. Auth is the same source-scoped relay token used for snapshot
-    /// batches; the backend validates the relay principal and enforces the
-    /// agent_source scope. The body holds aggregates only; the backend rejects
-    /// unknown fields and absolute paths with 422.
-    ///
-    /// Sends the serialized body, so the bytes the run counts are the bytes
-    /// sent (identical to what `send_json` would send).
-    pub fn upload_context_composition_body(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/context-composition/snapshot", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        relay_token_upload_response(sent, "context composition")
-    }
-
     /// One agent's composition run health: one request, never retried. A refusal
     /// is counted by the caller; the next run sends its own counts.
     pub fn post_context_composition_run_health(

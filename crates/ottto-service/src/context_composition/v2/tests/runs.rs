@@ -1786,3 +1786,53 @@ fn history_preserves_a_concurrent_new_opening_until_its_answer_arrives() {
     );
     env.cleanup();
 }
+
+/// The totals files of `scope` on disk.
+fn totals_files(env: &Env, scope: &str) -> Vec<PathBuf> {
+    let files = super::super::scope::scope_files(&scope_path(&env.state, Source::Claude, scope));
+    let totals = files.into_iter().filter(|file| {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        name.contains(".totals.")
+    });
+    totals.collect()
+}
+
+/// [format] A folder's saved state keeps an empty totals file, which a build
+/// that sends daily totals starts from. Without it, or with a damaged one, the
+/// folder goes on from where it was read.
+#[test]
+fn the_totals_file_is_empty_and_nothing_depends_on_it() {
+    let damages: [fn(&Path); 3] = [
+        |_| {},
+        |file| fs::remove_file(file).unwrap(),
+        |file| fs::write(file, b"damaged").unwrap(),
+    ];
+    for damage in damages {
+        let env = Env::new("totals-file");
+        let now = base_now();
+        let path = whole_file(&env, "a", now);
+        env.run(Source::Claude, now, None);
+        let first = env.scope(Source::Claude);
+        let [file] = &totals_files(&env, &first.scope_id)[..] else {
+            panic!("one totals file")
+        };
+        let kept = checkpoint::read_json::<Value>(file).unwrap().unwrap();
+        assert_eq!(kept, json!({"aggregate": {}, "file_sessions": []}));
+        assert!(total_tokens(&first.agg) > 0);
+
+        damage(file);
+        let more = claude_turn(&env.cwd(), now.date(), 9);
+        append_records(&path, &more);
+        let stats = env.run(Source::Claude, now + time::Duration::hours(8), None);
+        assert_eq!((stats.files_read, stats.scan_errors), (1, 0));
+        assert_eq!(stats.bytes_new, body(&more).len() as u64);
+        let second = env.scope(Source::Claude);
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(total_tokens(&second.agg) > total_tokens(&first.agg));
+        let files = totals_files(&env, &second.scope_id);
+        assert_eq!(files.len(), 1);
+        let kept = checkpoint::read_json::<Value>(&files[0]).unwrap().unwrap();
+        assert_eq!(kept, json!({"aggregate": {}, "file_sessions": []}));
+        env.cleanup();
+    }
+}

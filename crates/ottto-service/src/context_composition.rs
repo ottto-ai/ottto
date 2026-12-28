@@ -1,8 +1,8 @@
 //! Context composition for Claude Code and Codex transcripts.
 //!
 //! The kinds_version 2 incremental reader in `v2`: per-file checkpoints
-//! retain parse state, per-scope aggregates feed changed-day uploads, and
-//! runs share a daily repair budget. `measure` and
+//! retain parse state and the session days to send, and runs share a daily
+//! repair budget. `measure` and
 //! the shared MCP decoder in `codex` provide measurement helpers;
 //! `discovery` preserves transcript-copy identity and `harvest` owns the
 //! scheduler entry point and shared opt-out and destination helpers.
@@ -36,14 +36,6 @@ pub use v2::run_context_composition_worker;
 
 /// Tokenizer proxy: ~4 chars per token. ESTIMATE ONLY.
 const CHARS_PER_TOKEN: usize = 4;
-
-const COUNTER_SOURCE: &str = "context_composition_v1";
-/// Aggregate rows bucket by the UTC calendar day. `time` in this crate has no
-/// timezone database (formatting/parsing features only) and local-offset lookup
-/// is unsound in a multithreaded daemon, so UTC is the deterministic,
-/// explicit day boundary. The backend stores this so the boundary is never
-/// guessed at read time.
-const BUCKET_TIMEZONE: &str = "UTC";
 
 const LOCAL_DISABLE_ENV: &str = "OTTTO_CONTEXT_COMPOSITION_HARVEST_DISABLED";
 

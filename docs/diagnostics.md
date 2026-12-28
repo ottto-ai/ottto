@@ -1434,19 +1434,9 @@ counts, with no paths or values:
   is still left out.
   The Codex line `codex_session_start_harvest_metrics` carries the same three
   as `codex_prelude_sent` (uploads made), `codex_prelude_left_no_day`
-  (session starts left out) and `codex_prelude_start_day`. Each app's daily
-  context line `context_composition_v2_metrics` ends with the same three as
-  `upload_sent` (the same number as `uploaded`), `upload_left_no_day` and
-  `upload_start_day`, counted per repository, or
-  per folder when no repository is found for it, so two folders that resolve
-  to one repository count once. There a folder left out is counted only in
-  the passes where it is due to be looked at (at first, when what is kept
-  for it or a setting that shapes the upload changes, about weekly, and
-  again after a receipt that could not be saved), not in every pass, and
-  it stays 0 in a pass that has no upload target. For an account that
-  started without its earlier history, on the day of the sign-in itself the
-  daily line shows the start day ahead and counts nothing; folders are
-  counted from the first day on.
+  (session starts left out) and `codex_prelude_start_day`. Each app's context
+  line `context_composition_v2_metrics` ends with `upload_start_day`, that
+  first day for its session days.
   The two footprint lines count from the first pass. Counts and that one
   date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
