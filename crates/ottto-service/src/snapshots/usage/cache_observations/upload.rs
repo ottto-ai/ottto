@@ -192,7 +192,9 @@ pub(crate) fn prepare_cache_observations(item: &mut SnapshotItem, prior: Option<
 }
 /// The accepted rows by event id. An unreadable row is left out, so its
 /// replacement is sent.
-fn cache_rows_held(prior: Option<&Value>) -> BTreeMap<String, cache_observations::Observation> {
+pub(in crate::snapshots) fn cache_rows_held(
+    prior: Option<&Value>,
+) -> BTreeMap<String, cache_observations::Observation> {
     prior
         .and_then(|prior| prior["observations"].as_array())
         .into_iter()

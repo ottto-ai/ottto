@@ -396,3 +396,52 @@ fn a_forced_member_reads_natively_only_for_missing_evidence() {
     }
     assert!(forced_member_needs_native(&index, "absent.jsonl"));
 }
+
+/// [format] Restart before the first offer. The restored reduction has
+/// no reason, but its original file can still supply the condition.
+#[test]
+fn claude_cache_reason_after_restart_before_first_upload() {
+    let mut route = route();
+    let mut input = lines(1);
+    let mut row: Value = serde_json::from_str(&input[1]).unwrap();
+    let name = format!("{}.jsonl", row["sessionId"].as_str().unwrap());
+    row["message"]["usage"]["input_tokens"] = json!(40_000);
+    row["message"]["diagnostics"] = json!({
+        "cache_miss_reason":{"type":"tools_changed","cache_missed_input_tokens":654321},
+        "extra":"private-canary"
+    });
+    input[1] = row.to_string();
+    let (path, key) = super::tests::committed_lines(&mut route, &name, &input);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    let (mut items, read) = stored_finish(&route, &path, &key);
+    assert_eq!(read, 0);
+    let item = &mut items[0];
+    item.claude_file_birth_verdict = Some(ClaudeFileBirthVerdict::Admitted);
+    item.cache_observations = Some(cache_wire(
+        &item.source_session_id,
+        &item.cache_requests,
+        true,
+    ));
+    let mut scan = finalize(&mut route, &local_index_key(&path), items, false);
+    let meta = path.metadata().unwrap();
+    let entry = route.index.files.get_mut(&local_index_key(&path)).unwrap();
+    entry.size_bytes = meta.len();
+    // The writer has moved the live tail past the scanned reply.
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(meta.len() + 3 * 1024 * 1024).unwrap();
+    scan.prepare_claude_cache_rows(
+        &route.index,
+        std::slice::from_ref(&route.dir),
+        &BTreeMap::new(),
+        |item| {
+            prepare_cache_observations(item, None);
+            usize::MAX
+        },
+    );
+    let wire = serde_json::to_string(&scan.snapshots[0]).unwrap();
+    assert!(wire.contains("claude_tools_changed"));
+    assert!(!wire.contains("private-canary") && !wire.contains("654321"));
+}
