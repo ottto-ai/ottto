@@ -3,6 +3,7 @@ use crate::agent_status::CodexHomeBinding;
 use crate::context_footprint::{checked_home_label, sha256_hex_shape};
 use crate::snapshot_roots::folders::{valid_id, Folder, Kind};
 use crate::snapshots::SnapshotSource;
+use crate::upload_policy::owner_names::in_path;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -84,7 +85,7 @@ impl Capture<'_> {
                 .then(|| {
                     checked_home_label(codex_home, home, |word| word == folder.id)
                         .ok()?
-                        .filter(|s| s.chars().count() <= 255)
+                        .filter(|s| s.chars().count() <= 255 && !in_path(s))
                 })
                 .flatten(),
             pair: labels.then(|| pair(codex_home)).flatten(),

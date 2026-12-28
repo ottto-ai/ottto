@@ -1,12 +1,15 @@
-//! Names and paths that hold the shape of a key.
+//! Names and paths that hold the shape of a key or show the owner of this Mac.
 use super::*;
 
-/// [privacy] An opening file whose path holds the shape of a key goes by its
-/// private id where that is allowed, and is counted as not listed elsewhere.
+/// [privacy] An opening file whose path holds the shape of a key or a name of
+/// the owner goes by its private id where that is allowed, and is counted as not
+/// listed elsewhere.
 #[test]
-fn an_opening_path_with_a_key_shape_counts_as_missing() {
+fn an_opening_path_that_may_not_go_out_counts_as_missing() {
     // Made here, so that the repository holds no such text.
     let shaped = format!("docs/{}p_{}.md", "gh", "kV7q".repeat(5));
+    let owner = crate::upload_policy::owner_names::account().unwrap();
+    let owned = format!("docs/{owner}/guide.md");
     let start = |path: Option<&str>| SnapshotSessionStart {
         opening_request_count: Some(1),
         file_candidates: [Some("docs/guide.md"), path]
@@ -25,8 +28,10 @@ fn an_opening_path_with_a_key_shape_counts_as_missing() {
             .collect(),
         ..Default::default()
     };
-    for (labels, ids) in [(true, true), (true, false), (false, true), (false, false)] {
-        let (mut held, mut missing) = (start(Some(&shaped)), start(None));
+    let settings = [(true, true), (true, false), (false, true), (false, false)];
+    let cases = settings.map(|setting| [(setting, &shaped), (setting, &owned)]);
+    for ((labels, ids), path) in cases.concat() {
+        let (mut held, mut missing) = (start(Some(path)), start(None));
         held.apply_upload_policy(labels, ids);
         missing.apply_upload_policy(labels, ids);
         assert_eq!(held, missing, "labels {labels}, ids {ids}");

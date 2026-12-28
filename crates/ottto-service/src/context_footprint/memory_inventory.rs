@@ -36,6 +36,7 @@ use crate::snapshot_client::{
 };
 use crate::snapshot_roots::folders;
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
+use crate::upload_policy::owner_names::in_path;
 use anyhow::{anyhow, Result};
 use ottto_core::claude_account::{billing_identity_hash, CLAUDE_CLI_CONFIG_FILE_NAME};
 use ottto_core::{compiled_release_version, FileClaudeConfigSlotSettingsStore};
@@ -892,7 +893,8 @@ fn build_body(
     machine_id: &str,
     scanned_at: &str,
 ) -> Result<Inventory> {
-    let shown = |path: &Option<String>| path.clone().filter(|_| names_on);
+    // A folder with a name of the owner in its path is listed without it.
+    let shown = |path: &Option<String>| path.clone().filter(|path| names_on && !in_path(path));
     let config_roots = specs
         .iter()
         .zip(&mut scan.roots)

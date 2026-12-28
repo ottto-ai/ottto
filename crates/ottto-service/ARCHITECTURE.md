@@ -2001,6 +2001,11 @@ What a privacy setting removes from an upload is decided in `upload_policy.rs`, 
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
 sent. The same step leaves out a session title, label or skill with the shape of a key (`key_shapes`)
 and gives such a tool the shared hidden name, its calls added up.
+A path in a list of files or settings folders goes through one check for the owner's names
+(`upload_policy/owner_names.rs`): the account's and the home folder's as a whole part of it, and the
+path of the home folder. Such a path goes unsent, and so does every path while the account is not
+known. The folder is still read and what was counted stays. The system is asked for the account in a
+thread of its own, and an upload waits for it two seconds at most.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a

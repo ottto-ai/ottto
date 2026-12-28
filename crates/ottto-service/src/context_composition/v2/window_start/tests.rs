@@ -210,12 +210,16 @@ fn a_name_with_a_key_shape_is_cleared() {
     // Made here, so that the repository holds no such text.
     let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
     let shaped = format!("{front}{}", "kV7q".repeat(3));
+    let account = crate::upload_policy::owner_names::account().unwrap();
     // The last one holds it only as the tool was written, `<server>__<tool>`.
     for (name, kept) in [
         ("docs/list".to_string(), true),
         (shaped.clone(), false),
         (format!("docs/{shaped}"), false),
         (format!("{front}/{}", "kV7q".repeat(2)), false),
+        // So is a path with a name of the owner.
+        (format!("docs/{account}/AGENTS.md"), false),
+        (format!("docs/my{account}list/AGENTS.md"), true),
     ] {
         let mut parts = Parts::default();
         let key = Key::Start(Group::YourSetup, Kind::Instructions, Some(name.into()));

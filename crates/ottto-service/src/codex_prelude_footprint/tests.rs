@@ -273,6 +273,27 @@ fn items(
     })
 }
 
+/// [safety] A file below a folder with a name of the owner keeps its size and
+/// goes without its path.
+#[test]
+fn an_instruction_path_with_a_name_of_the_owner_is_left_out() {
+    let owner = crate::upload_policy::owner_names::account().unwrap();
+    let files = chain(&[
+        ("AGENTS.md", "AGENTS.md", 4),
+        (&format!("team/{owner}/AGENTS.md"), "AGENTS.md", 6),
+    ]);
+    let out = items("root\n\nnested", &files, None, 32_768);
+    let row = |item: &ContextFootprintItemInput| {
+        let bytes = item.file_counts.file_bytes;
+        (item.name.clone(), item.relative_path.clone(), bytes)
+    };
+    let name = || "AGENTS.md".to_string();
+    assert_eq!(
+        out.iter().map(row).collect::<Vec<_>>(),
+        [(name(), Some(name()), Some(4)), (name(), None, Some(6))]
+    );
+}
+
 #[test]
 fn user_and_project_chain_split_into_files() {
     let root = "root rules\n";

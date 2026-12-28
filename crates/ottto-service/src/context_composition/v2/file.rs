@@ -221,44 +221,14 @@ impl Names<'_> {
 
 /// The path below the home folder of a file in no repository, when it may go
 /// out. `Library` holds the data of apps, and cloud folders there are named by
-/// an account. The name of the home folder and of the account may stand nowhere
-/// in it, also not inside a longer word. No path goes out while one of the two
-/// is not known.
+/// an account. No name of the owner may stand in it, also not inside a longer
+/// word.
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
-    let home = crate::snapshot_sync::home_dir().ok()?;
-    let own = shows_owner(path, [home.file_name()?.to_str()?, account()?]);
+    let own = crate::upload_policy::owner_names::inside_path(path);
     let library = path.split('/').next()?.eq_ignore_ascii_case("library");
     (!own && !library)
         .then(|| checked_file_path(path))
         .flatten()
-}
-
-/// The name of the account this process runs under. By the system and not by
-/// `USER`, which can be missing or another one's. An answer is kept while the
-/// process runs. Without one the system, which can be slow, is asked again
-/// after a while.
-fn account() -> Option<&'static str> {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static NAME: OnceLock<String> = OnceLock::new();
-    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
-    const ASK_AGAIN: Duration = Duration::from_secs(60);
-    if NAME.get().is_none() {
-        let mut asked = ASKED.lock().ok()?;
-        if NAME.get().is_none() && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
-            if let Some(user) = ottto_core::session_launch::launch_user() {
-                let _ = NAME.set(user.name);
-            }
-            *asked = Some(Instant::now());
-        }
-    }
-    NAME.get().map(String::as_str)
-}
-
-/// Whether one of the names stands anywhere in the path.
-pub(super) fn shows_owner(path: &str, names: [&str; 2]) -> bool {
-    let lower = path.to_lowercase();
-    (names.iter()).any(|name| lower.contains(&name.to_lowercase()))
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.
@@ -275,24 +245,8 @@ fn temporary(path: &Path) -> bool {
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
-    if crate::key_shapes::holds_key(path) {
+    if crate::upload_policy::owner_names::stays_local(path) {
         return None;
-    }
-    if let Ok(home) = crate::snapshot_sync::home_dir() {
-        let lower = path.to_lowercase();
-        let user = home
-            .file_name()
-            .and_then(|v| v.to_str())
-            .map(str::to_lowercase);
-        if user.is_some_and(|user| lower.split('/').any(|part| part == user)) {
-            return None;
-        }
-        if let Some(home) = home.to_str().filter(|v| v.len() > 1) {
-            let home = home.to_lowercase();
-            if lower.contains(&home) || lower.contains(&home.replace('/', "-")) {
-                return None;
-            }
-        }
     }
     plain_name(path)
 }

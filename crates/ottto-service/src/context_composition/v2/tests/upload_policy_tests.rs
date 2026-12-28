@@ -54,6 +54,36 @@ fn source_methodology_hashes_include_rendered_additions_and_codex_surfaces() {
     );
 }
 
+/// [safety] A saved file whose path has a name of the owner stays off the list.
+#[test]
+fn a_file_with_a_name_of_the_owner_is_not_listed() {
+    let mut scope = scope_with_file();
+    let alone = super::details::payload(&scope, true, true);
+    let account = crate::upload_policy::owner_names::account().unwrap();
+    let day = day_of(base_now().date());
+    for path in [
+        format!("docs/{account}/a.md"),
+        account.to_uppercase(),
+        format!("logs/{}-b/c.md", {
+            let home = crate::snapshot_sync::home_dir().unwrap();
+            let home = home.to_str().unwrap().to_string();
+            home.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+        }),
+    ] {
+        let mut key = scope.agg.all_files.keys().next().unwrap().clone();
+        key.path = path.into();
+        let totals = *scope.agg.all_files.values().next().unwrap();
+        scope.agg.day_files.insert((day, key.clone()), totals);
+        scope.agg.all_files.insert(key, totals);
+    }
+    let sent = super::details::payload(&scope, true, true);
+    assert_eq!(sent, alone);
+    // Sent without names, the totals count these files too.
+    let off = withheld_payload(&scope, true, false);
+    assert_eq!(off["top_files_withheld"]["files"], 4);
+    assert!(!off.to_string().contains(account));
+}
+
 #[test]
 fn names_off_omits_file_rows_and_keeps_the_same_body_otherwise() {
     let scope = scope_with_file();
