@@ -219,7 +219,8 @@ pub(crate) fn line_weights(shares: &[CallShare], lines: Option<u64>) -> Vec<u64>
     };
     let open = shares.iter().filter(|share| share.lines.is_none());
     let open: u64 = open.map(|share| u64::from(share.weight)).sum();
-    // The lines the parts without a limit share, at least one for each.
+    // The lines the parts without a limit share. Each is taken to have shown one,
+    // also when the limits leave fewer.
     let rest = lines.map_or(open * USUAL_LINES, |lines| {
         let known: u64 = shares.iter().filter_map(limited).sum();
         let all = lines.saturating_mul(SEGMENT_WEIGHT.into());

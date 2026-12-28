@@ -358,6 +358,34 @@ fn programs_count_when_their_codex_command_ends() {
     assert_eq!(extra(&day(true)), [("rg".to_owned(), 1)]);
 }
 
+/// [behaviour] A direct Codex call counts at its own result, for all its
+/// programs, also without an item and beside another command's.
+#[test]
+fn programs_of_a_direct_codex_call_count_with_it() {
+    let arguments = json!({"cmd":"git status | head -30; rg x"}).to_string();
+    let named =
+        json!({"type":"function_call","name":"exec_command","call_id":"d","arguments":arguments});
+    let output = json!({"type":"function_call_output","call_id":"d","output":"clean"});
+    for (late, ends) in [(false, false), (true, false), (false, true)] {
+        let mut lines = vec![item(1, named.clone()), usage(2, 1, 100, 10, 0)];
+        let other = with(command("ls", "a.rs"), "id", json!("exec-1"));
+        lines.extend(late.then(|| inner(3, other)));
+        let mut result: Value = serde_json::from_str(&item(4, output.clone())).unwrap();
+        result["ordinal"] = json!(4);
+        lines.push(result.to_string());
+        let own = with(command("git status; rg x", "clean"), "id", json!("d"));
+        lines.extend(ends.then(|| inner(5, own)));
+        lines.push(usage(6, 2, 200, 0, 0));
+        let day = codex_days(lines);
+        let extra = day.extra_calls.iter().flatten().flat_map(|(_, rows)| rows);
+        let extra: Vec<_> = extra
+            .map(|row| (row.0 .2.as_deref().unwrap(), row.2))
+            .collect();
+        assert_eq!(extra, [("rg", 1)], "{late} {ends}");
+        assert_eq!(cell_sum(&day, 0), 1 + u64::from(late), "{late} {ends}");
+    }
+}
+
 /// [money] The files a program shows are in its own row, with its tokens.
 #[test]
 fn a_file_has_the_lines_its_program_printed() {

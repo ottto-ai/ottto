@@ -569,19 +569,26 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     key
                 };
                 // The command in the cell's text has not ended: it counts when it does.
-                let running = items.is_empty() && command.is_some() && view.ordinal.u64().is_some();
+                let running = is_cell(&class)
+                    && items.is_empty()
+                    && command.is_some()
+                    && view.ordinal.u64().is_some();
                 let counted = items.iter().any(|item| item.call() == ItemCall::Counted);
                 // The first share has the call, unless its item is another one.
                 let (status, apart) = if viewed {
                     (Some(status), None)
                 } else if is_cell(&class) && counted {
                     (None, None)
-                } else if is_cell(&class) && (running || first != ItemCall::Result) {
+                } else if running || (is_cell(&class) && first != ItemCall::Result) {
                     let cell = kinds::codex_call(&ctx, Some("exec"), "");
                     let key = result_key(&cell, labels, None, 0);
                     (None, Some((key, CallStatus::Unknown)))
                 } else if first != ItemCall::Result {
-                    let own = own.unwrap_or_else(|| (own_key(), CallStatus::Unknown));
+                    let own = own.unwrap_or_else(|| {
+                        let key = own_key();
+                        ran.extend(programs(&class, &key));
+                        (key, CallStatus::Unknown)
+                    });
                     (None, Some(own))
                 } else {
                     (Some(status), None)
@@ -714,7 +721,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let image = matches!(item, SavedItem::Mcp { image: true, .. });
                 let part = inner_item(item);
                 let (class, key) = item_key(item, &part, &class, named, image.into());
-                for key in beside(&result_rows(&class, key.clone(), None, [0; 3], Vec::new())) {
+                for key in programs(&class, &key) {
                     w.beside(&key);
                 }
                 w.call(key, item_status(&view));
@@ -1494,6 +1501,11 @@ fn item_key(
 /// The programs that ran beside a command's main one, each once.
 fn beside(rows: &[ResultRow]) -> impl Iterator<Item = Key> + '_ {
     (rows.iter().filter(|row| row.beside)).map(|row| row.key.clone())
+}
+
+/// The same for a command whose output is not divided here.
+fn programs(class: &CallClass, key: &Key) -> Vec<Key> {
+    beside(&result_rows(class, key.clone(), None, [0; 3], Vec::new())).collect()
 }
 
 /// Keep status and product only when counting this item's call.
