@@ -3,6 +3,7 @@
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
+use super::saved::Origin;
 use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
@@ -110,7 +111,7 @@ impl Pending {
                     .parts
                     .push(Key::Start(Summary, Kind::Summary, None), summary.take()?);
             } else {
-                start.item(raw, &payload, input, true)?;
+                start.item(raw, &payload, input, None)?;
             }
         }
         summary.is_none().then_some(start)
@@ -122,14 +123,14 @@ impl Pending {
 
     /// Pass each owned response_item payload up to the accepted receipt.
     /// A malformed input invalidates the whole split, including earlier items.
-    pub(in super::super) fn observe(&mut self, raw: Raw, input: &Input) {
+    pub(super) fn observe(&mut self, raw: Raw, input: &Input, origin: Origin) {
         if !self.open() {
             return;
         }
         self.incomplete = raw
             .text()
             .and_then(|s| serde_json::from_str(s).ok())
-            .and_then(|payload| self.item(raw, &payload, input, false))
+            .and_then(|payload| self.item(raw, &payload, input, Some(origin)))
             .is_none();
     }
 
@@ -147,17 +148,18 @@ impl Pending {
             .fit(measured_input, self.tools && !self.incomplete)
     }
 
+    /// `origin` is `None` for an item of an installed history.
     fn item(
         &mut self,
         raw: Raw,
         payload: &CodexPayload,
         input: &Input,
-        installed: bool,
+        origin: Option<Origin>,
     ) -> Option<()> {
         let kind = payload.kind.str()?;
         let role = payload.role.str();
         let class = response_item_kind(Some(&kind), role.as_deref());
-        if !installed
+        if origin.is_some()
             && (matches!(
                 class,
                 ResponseItem::AssistantMessage | ResponseItem::ModelOutput
@@ -172,8 +174,8 @@ impl Pending {
             ResponseItem::AdditionalTools => self.tools(raw, input.labels),
             ResponseItem::InputMessage
             | ResponseItem::AssistantMessage
-            | ResponseItem::ToolOutput => self.content(payload, class, input, installed),
-            _ if kind == "agent_message" => self.content(payload, class, input, installed),
+            | ResponseItem::ToolOutput => self.content(payload, class, input, origin),
+            _ if kind == "agent_message" => self.content(payload, class, input, origin),
             _ if kind == "configuration_update" => Some(()),
             _ => None,
         }
@@ -184,8 +186,9 @@ impl Pending {
         payload: &CodexPayload,
         class: ResponseItem,
         input: &Input,
-        installed: bool,
+        origin: Option<Origin>,
     ) -> Option<()> {
+        let installed = origin.is_none();
         let raw = if class == ResponseItem::ToolOutput {
             payload.output
         } else {
@@ -262,6 +265,14 @@ impl Pending {
                     };
                     self.message_text(part, label, &text, installed, input.labels)?;
                     continue;
+                }
+                // Such an output answers no call: another thread sent it.
+                ResponseItem::ToolOutput
+                    if origin == Some(Origin::SessionStart)
+                        && payload.kind.str().as_deref() == Some("function_call_output")
+                        && !payload.call_id.is_present() =>
+                {
+                    Key::Item(Part::ByAgent)
                 }
                 ResponseItem::ToolOutput => {
                     Key::Start(ConversationKept, Kind::KeptToolResults, None)
