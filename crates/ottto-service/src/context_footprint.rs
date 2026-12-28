@@ -50,7 +50,7 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
-use crate::upload_policy::owner_names::in_path;
+use crate::upload_policy::owner_names::{self, in_path};
 use crate::upload_policy::{
     filter_footprint, harvest_allowed, leave_out_ids, FootprintRules, NamesWithheld,
 };
@@ -255,6 +255,19 @@ pub(crate) struct RepositoryIdentity {
 impl RepositoryIdentity {
     pub(crate) fn is_repository(&self) -> bool {
         self.repository_hash.is_some()
+    }
+
+    /// Whether a repository can be kept with the name it has here. Without the
+    /// source of a name nobody could look for one.
+    pub(crate) fn has_its_name(&self) -> bool {
+        self.is_repository() && self.repository_label_source.is_some()
+    }
+
+    /// A saved identity as it goes out.
+    pub(crate) fn with_home_label(mut self) -> Self {
+        let hash = self.repository_hash.as_deref();
+        self.repository_label = owner_names::saved_name(self.repository_label.take(), hash);
+        self
     }
 }
 
@@ -1286,13 +1299,14 @@ pub(crate) fn resolve_repository_identity(
     } else {
         &toplevel
     };
+    let named = labels_enabled && owner_names::known();
     RepositoryIdentity {
         repository_hash: Some(sha256_hex(&[common_text.as_ref()])),
-        repository_label: labels_enabled
-            .then(|| label_basis.file_name()?.to_str())
+        repository_label: named
+            .then(|| owner_names::folder_name(label_basis))
             .flatten()
             .and_then(|name| safe_text(name, 255)),
-        repository_label_source: labels_enabled.then(|| "git_root".to_string()),
+        repository_label_source: named.then(|| "git_root".to_string()),
         repository_identity_source: Some(
             if linked_worktree {
                 "git_worktree"
@@ -2455,9 +2469,7 @@ fn org_disabled_marker_path(support_dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
-    workspace
-        .file_name()
-        .and_then(|name| name.to_str())
+    owner_names::folder_name(workspace)
         .and_then(|name| safe_text(name, 255))
         .or_else(|| {
             workspace

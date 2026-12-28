@@ -36,7 +36,7 @@ use crate::snapshot_client::{
 };
 use crate::snapshot_roots::folders;
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
-use crate::upload_policy::owner_names::in_path;
+use crate::upload_policy::owner_names::{in_path, saved_name};
 use anyhow::{anyhow, Result};
 use ottto_core::claude_account::{billing_identity_hash, CLAUDE_CLI_CONFIG_FILE_NAME};
 use ottto_core::{compiled_release_version, FileClaudeConfigSlotSettingsStore};
@@ -845,9 +845,9 @@ fn merge_bindings(
                     display_name: kept.display_name.clone(),
                 }),
             }?;
+            let hash = Some(binding.repository_hash.as_str());
             Some(Binding {
-                display_name: binding
-                    .display_name
+                display_name: saved_name(binding.display_name, hash)
                     .filter(|_| names_on)
                     .and_then(|name| scan::checked(&name, 200)),
                 ..binding

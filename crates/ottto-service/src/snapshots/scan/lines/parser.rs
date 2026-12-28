@@ -626,12 +626,13 @@ impl OwnedJsonlParser {
         // transactions. A saved Git binding is permanent. Otherwise live Git
         // or non-Git evidence is pinned (Git replaces a saved non-Git); an
         // unavailable lookup keeps the saved non-Git and retries on ordinary
-        // selected work.
+        // selected work, and so does Git while no name can be looked for.
         let saved_git = accumulator
             .repository_binding
             .as_ref()
             .filter(|saved| saved.is_repository())
-            .cloned();
+            .cloned()
+            .map(crate::context_footprint::RepositoryIdentity::with_home_label);
         let repository_identity = saved_git.or_else(|| {
             let live = repository_identity.or_else(|| {
                 accumulator
@@ -640,11 +641,14 @@ impl OwnedJsonlParser {
                     .map(cached_repository_identity)
             });
             if live.as_ref().is_some_and(|identity| {
-                identity.is_repository() || identity.workspace_kind.as_deref() == Some("non_git")
+                identity.has_its_name() || identity.workspace_kind.as_deref() == Some("non_git")
             }) {
                 accumulator.repository_binding = live.clone();
             }
-            accumulator.repository_binding.clone().or(live)
+            match live {
+                Some(live) if live.is_repository() => Some(live),
+                live => accumulator.repository_binding.clone().or(live),
+            }
         });
         accumulator.finish_job_template(attribution_context);
         // PRE-finalization seam: the accumulator before any finalization

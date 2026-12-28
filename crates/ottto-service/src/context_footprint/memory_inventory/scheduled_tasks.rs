@@ -398,7 +398,9 @@ fn row(
             .map(str::to_string),
         created_by_agent: task.get("madeByClaude").and_then(Value::as_bool),
         workspace_hash: cwd.map(|cwd| sha256_hex(&[cwd])),
-        workspace_label: named(cwd.and_then(|cwd| folder_label(Path::new(cwd)))),
+        workspace_label: cwd
+            .filter(|_| names_on)
+            .and_then(|cwd| folder_label(Path::new(cwd))),
         created_at: task.get("createdAt").and_then(epoch_ms),
         last_run_at: text("lastRunAt").and_then(instant),
         last_scheduled_for: text("lastScheduledFor").and_then(instant),

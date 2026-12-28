@@ -1087,7 +1087,7 @@ impl SnapshotAccumulator {
 type RepositoryIdentityCache =
     BTreeMap<PathBuf, (SystemTime, crate::context_footprint::RepositoryIdentity)>;
 
-fn repository_identity_cache() -> &'static Mutex<RepositoryIdentityCache> {
+pub(in crate::snapshots) fn repository_identity_cache() -> &'static Mutex<RepositoryIdentityCache> {
     static CACHE: OnceLock<Mutex<RepositoryIdentityCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
@@ -1130,7 +1130,7 @@ pub(in crate::snapshots) fn cached_repository_identity(
 
     let identity = crate::context_footprint::resolve_repository_identity(workspace, true);
     // Negative observations must not delay a later git init or repaired lookup.
-    if identity.is_repository() {
+    if identity.has_its_name() {
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= REPOSITORY_IDENTITY_CACHE_MAX_ENTRIES {
                 guard.clear();

@@ -1997,6 +1997,8 @@ A path in a list of files or settings folders goes through one check for the own
 path of the home folder. Such a path goes unsent, and so does every path while the account is not
 known. The folder is still read and what was counted stays. The system is asked for the account in a
 thread of its own, and an upload waits for it two seconds at most.
+Where a folder or a repository goes by name, a home folder is called `HOME_LABEL`, also when another
+name was saved with it. A folder inside one keeps its own name, and the ids stay as they are.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a

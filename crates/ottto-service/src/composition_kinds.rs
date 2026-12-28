@@ -914,13 +914,9 @@ pub(crate) fn user() -> u32 {
 /// disk, the agents' own folders, and the top folder of a disk or a cloud
 /// drive. Compared without case, as the disk does.
 fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
-    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let folder = lower(folder);
-    let folder = match folder.strip_prefix("/system/volumes/data") {
-        Ok(rest) => Path::new("/").join(rest),
-        Err(_) => folder,
-    };
-    let home = home.map(lower);
+    use crate::upload_policy::owner_names::{folded, places};
+    let (folder, on_disk) = places(folder);
+    let home = home.map(|home| PathBuf::from(folded(&home.to_string_lossy())));
     if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
         return true;
     }
@@ -938,10 +934,6 @@ fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     let account = |place: &Path| {
         of_account(place, path_roots::users()) || of_account(place, path_roots::home())
     };
-    let on_disk = folder.strip_prefix("/volumes").ok().map(|rest| {
-        let inside: PathBuf = rest.components().skip(1).collect();
-        Path::new("/").join(inside)
-    });
     if account(&folder) || on_disk.as_deref().is_some_and(account) {
         return true;
     }

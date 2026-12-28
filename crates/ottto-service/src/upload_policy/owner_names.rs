@@ -64,9 +64,88 @@ fn shows(path: &str, account: &str, home: &Path) -> bool {
             && ([&home, &slashes].into_iter().chain(&written)).any(|form| path.contains(form)))
 }
 
+/// What a home folder is called where the name of a folder or of a repository
+/// goes out: its own name is a person's. With `None` it goes without a name.
+pub(crate) const HOME_LABEL: Option<&str> = Some("Home folder");
+
+/// Whether the owner is known, so that a missing name is an answer.
+pub(crate) fn known() -> bool {
+    owner().is_some()
+}
+
+/// The name a folder goes by. One inside a home folder keeps its own. The disk
+/// is asked only about a folder with a name of the owner, which can be a link.
+/// Such a one has no name when the disk doesn't tell, and none has one while
+/// the owner is not known.
+pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
+    let (account, homes) = homes()?;
+    let name = folder.file_name()?.to_str()?;
+    let shown = || {
+        let name = folded(name);
+        homes.iter().any(|home| shows(&name, account, home))
+    };
+    let at_home =
+        is_home(folder, &homes) || (shown() && is_home(&folder.canonicalize().ok()?, &homes));
+    if at_home {
+        HOME_LABEL
+    } else {
+        Some(name)
+    }
+}
+
+/// A saved name of the repository with this id, as it goes out. One in a home
+/// folder is known by the id, also when it is no longer there. No name goes
+/// while the owner is not known.
+pub(crate) fn saved_name(saved: Option<String>, repository: Option<&str>) -> Option<String> {
+    let (_, homes) = homes()?;
+    let of_home = |hash: &str| {
+        homes.iter().any(|home| {
+            let git = home.join(".git");
+            crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
+        })
+    };
+    if repository.is_some_and(of_home) {
+        saved.and(HOME_LABEL.map(str::to_string))
+    } else {
+        saved
+    }
+}
+
+/// Whether a folder is one of these home folders or that of any account, by its
+/// path alone.
+fn is_home(folder: &Path, homes: &[PathBuf]) -> bool {
+    use ottto_protocol::path_roots::{home, users};
+    let plain = crate::composition_kinds::shell::normalize_lexically(&folder.to_string_lossy());
+    let (folder, on_disk) = places(Path::new(&plain));
+    let of_account = |place: &Path| {
+        let root = place.parent();
+        let in_users = [users(), home()]
+            .iter()
+            .any(|top| root == Some(Path::new(top)));
+        in_users && place.file_name().is_some_and(|name| name != "shared")
+    };
+    let own = |home: &PathBuf| home.parent().is_some() && places(home).0 == folder;
+    of_account(&folder) || on_disk.as_deref().is_some_and(of_account) || homes.iter().any(own)
+}
+
+/// A folder as names are compared, without the system's own prefix, and what it
+/// is below the top folder of another disk.
+pub(crate) fn places(folder: &Path) -> (PathBuf, Option<PathBuf>) {
+    let folder = PathBuf::from(folded(&folder.to_string_lossy()));
+    let folder = match folder.strip_prefix("/system/volumes/data") {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => folder,
+    };
+    let on_disk = folder.strip_prefix("/volumes").ok().map(|rest| {
+        let inside: PathBuf = rest.components().skip(1).collect();
+        Path::new("/").join(inside)
+    });
+    (folder, on_disk)
+}
+
 /// A text as names are compared: without regard to case and to how an accent is
 /// written.
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     text.nfc().collect::<String>().to_lowercase()
 }
 
@@ -152,7 +231,7 @@ fn owner() -> Option<&'static Owner> {
 
 #[cfg(test)]
 mod tests {
-    use super::{account, folded, in_path, inside, shows};
+    use super::{account, folded, folder_name, in_path, inside, is_home, shows, HOME_LABEL};
     use std::path::Path;
 
     /// [safety] Either name as a whole part, and the path of the home folder.
@@ -230,6 +309,39 @@ mod tests {
         }
         assert!(!inside("notes/plan.md", "alex", &homes));
         assert!(inside("notes/plan.md", "alex", &["/".into()]));
+    }
+
+    /// [safety] The home folder of any account goes by one name, a folder inside
+    /// one by its own.
+    #[test]
+    fn a_home_folder_goes_by_one_name() {
+        let users = ottto_protocol::path_roots::users();
+        let server = ottto_protocol::path_roots::home();
+        for home in [
+            format!("{users}amy"),
+            format!("{users}Amy/"),
+            format!("{server}amy"),
+            format!("/System/Volumes/Data{users}amy"),
+            format!("/Volumes/Disk{users}amy"),
+        ] {
+            assert_eq!(folder_name(Path::new(&home)), HOME_LABEL, "{home}");
+        }
+        for (folder, name) in [
+            (format!("{users}amy/project"), "project"),
+            (format!("{users}amy/git/amy"), "amy"),
+            (format!("{users}Shared"), "Shared"),
+        ] {
+            assert_eq!(folder_name(Path::new(&folder)), Some(name), "{folder}");
+        }
+        for folder in ["", "/", &format!("{users}..")] {
+            assert!(!is_home(Path::new(folder), &["/".into()]), "{folder}");
+        }
+        // Written another way, and one that isn't with the others.
+        let homes = ["/nowhere/Zo\u{e9}".into()];
+        for home in ["/nowhere/a/../zoe\u{301}", "/nowhere/ZO\u{c9}/"] {
+            assert!(is_home(Path::new(home), &homes), "{home}");
+        }
+        assert!(!is_home(Path::new("/nowhere/Zo\u{e9}/project"), &homes));
     }
 
     /// [safety] `USER` is not asked, and a missing `HOME` hides nothing else.
