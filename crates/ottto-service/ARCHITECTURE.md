@@ -1320,11 +1320,13 @@ cannot save can count a day again, and a label change after those 14 days can
 count an answered one as dropped.
 
 The run report carries two counts for each app. `session_days_not_sent` is the
-days a run held for their size or gave up. `session_days_oldest_unsent_days` is
-the age in UTC days of the oldest day its send left without an answer. It is
-left out when the run could not send, and when the send stopped before it had
-seen every folder and no day older than today was waiting until then. The count
-of dropped days stays in the log.
+sum of the pass line's `oversize`, `days_held_for_size` and `days_given_up`, so
+a day counts each time a run finds it too large.
+`session_days_oldest_unsent_days` is the age in UTC days of the oldest day that
+was ready to send and got no answer. 0 means that the send went through every
+folder and left no older day. When the send could not start, or stopped early
+with no older day left so far, the age is not in the report. The count of
+dropped days stays in the log.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
