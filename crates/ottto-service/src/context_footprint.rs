@@ -20,6 +20,8 @@
 mod folder_trust;
 mod memory_inventory;
 mod pass_account;
+#[cfg(unix)]
+pub(crate) use folder_trust::read_regular;
 use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
 pub(crate) use memory_inventory::task_worker;
 pub(crate) use memory_inventory::{

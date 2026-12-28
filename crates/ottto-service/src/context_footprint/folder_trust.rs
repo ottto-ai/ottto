@@ -349,8 +349,9 @@ fn read_trust_file(file: &Path, slot_dir: Option<&Path>) -> TrustFile {
     )
 }
 
+/// An open file's bytes, when it is a regular file of at most `max` bytes.
 #[cfg(unix)]
-fn read_regular(file: &fs::File, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_regular(file: &fs::File, max: u64) -> Option<Vec<u8>> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > max {
         return None;

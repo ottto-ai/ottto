@@ -326,6 +326,10 @@ struct EvalState {
     /// The folder git runs in, also below `~`; `None` when unknown or left
     /// open, by a `cd` in a branch or loop or in brackets that ended.
     git_dir: Option<String>,
+    /// The folder below `~` the script starts in (`leading_home`), until the
+    /// next change of folder. `base` is `None` then, and relative paths a
+    /// command reads are below this folder.
+    home: Option<String>,
     /// Branches and loops not closed yet.
     blocks: usize,
     vars: Vec<(String, String)>,
@@ -338,6 +342,7 @@ impl EvalState {
             naming,
             git_dir: base.clone(),
             base,
+            home: None,
             blocks: 0,
             vars: Vec::new(),
         }
@@ -371,8 +376,10 @@ enum Tok {
     /// Redirect plus its target word, when it takes one.
     Redirect(Redir, Option<Word>),
     Pipe,
-    /// `&&`, `;`, `&`, newline.
+    /// `&&`, `;`, newline.
     Separator,
+    /// `&`.
+    Background,
     /// `||`.
     Or,
     /// `(`.
@@ -609,8 +616,10 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         if self.peek() == Some('&') {
                             self.bump();
+                            tokens.push(Tok::Separator);
+                        } else {
+                            tokens.push(Tok::Background);
                         }
-                        tokens.push(Tok::Separator);
                     }
                 }
                 '|' => {
@@ -726,6 +735,7 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
     let mut pipeline: Vec<SimpleCommand> = vec![SimpleCommand::default()];
     let mut after_or = false;
     let mut groups = Vec::new();
+    let mut home = leading_home(script);
     for token in tokens.into_iter().chain([Tok::Separator]) {
         match token {
             Tok::Word(word) => pipeline.last_mut().expect("never empty").words.push(word),
@@ -739,7 +749,7 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
                 }
             }
             Tok::Pipe => pipeline.push(SimpleCommand::default()),
-            Tok::Separator | Tok::Or | Tok::Open | Tok::Close => {
+            Tok::Separator | Tok::Background | Tok::Or | Tok::Open | Tok::Close => {
                 let stages = std::mem::replace(&mut pipeline, vec![SimpleCommand::default()]);
                 let branch = after_or;
                 after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
@@ -753,6 +763,13 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
                 }
                 if open {
                     state.git_dir = None;
+                }
+                if home.is_some() {
+                    state.home = home.take();
+                }
+                // `cd ~/x && a &` leaves the folder with the job it starts.
+                if token == Tok::Background {
+                    state.home = None;
                 }
             }
         }
@@ -1136,9 +1153,11 @@ fn eval_words(
                 }
                 _ => None,
             };
+            state.home = None;
             return Stage::Silent;
         }
         "popd" => {
+            state.home = None;
             state.base = None;
             state.git_dir = None;
             return Stage::Silent;
@@ -1168,6 +1187,7 @@ fn eval_words(
                     skip += 1;
                 } else if program == "env" && (text == "-C" || text == "--chdir") {
                     let dir = words.get(skip + 1).and_then(|word| resolve(word, state));
+                    state.home = None;
                     state.git_dir = None;
                     state.base = dir.and_then(|dir| join(state.base.as_deref(), &dir));
                     skip += 2;
@@ -1272,6 +1292,7 @@ fn eval_words(
             let mut nested = EvalState {
                 base: state.base.clone(),
                 git_dir: state.git_dir.clone(),
+                home: state.home.clone(),
                 blocks: state.blocks,
                 vars: state.vars.clone(),
                 naming: state.naming.as_ref().map(|naming| Naming {
@@ -1573,9 +1594,40 @@ fn eval_reader(
         // `{}` is `xargs -I{}`'s placeholder, not a file.
         .filter(|text| text != "-" && text != "{}" && !text.contains("://"))
         .filter_map(|text| join(state.base.as_deref(), &text))
+        .map(|path| match &state.home {
+            Some(home) => below_home(home, path),
+            None => path,
+        })
         .take(MAX_SHELL_PATH_TOKENS)
         .collect();
     Stage::Class(ShellClass::Read, paths)
+}
+
+/// The folder of a script that starts with a plain `cd ~/folder` and `&&`, `;`
+/// or a new line.
+fn leading_home(script: &str) -> Option<String> {
+    let rest = script.trim_start_matches(' ').strip_prefix("cd ")?;
+    let rest = rest.trim_start_matches(' ');
+    let plain = |ch: char| ch.is_alphanumeric() || "~/._-+@".contains(ch);
+    let (folder, next) = rest.split_at(rest.find(|ch| !plain(ch))?);
+    let next = next.trim_start_matches(' ');
+    let below = folder.strip_prefix('~')?;
+    ((below.is_empty() || below.starts_with('/'))
+        && !below.split('/').any(|part| part == "..")
+        && ["&&", ";", "\n"].iter().any(|end| next.starts_with(end)))
+    .then(|| folder.trim_end_matches('/').to_string())
+}
+
+/// A relative path below `home`. One with `..` stays as written: where it
+/// leads depends on links. So does one too long to be written out.
+fn below_home(home: &str, path: String) -> String {
+    if path.starts_with(['/', '~'])
+        || path.split('/').any(|part| part == "..")
+        || home.len() + path.len() >= MAX_PATH_BYTES
+    {
+        return path;
+    }
+    format!("{home}{}", normalize_lexically(&format!("/{path}")))
 }
 
 /// `raw` joined to `base` when relative and `base` is known, normalized

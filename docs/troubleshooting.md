@@ -253,6 +253,21 @@ ended this Mac's setup run, logout releases the registration with this Mac's
 device credential and reports `device_released: true` with
 `cloud_disconnected: false`.
 
+## Local Off Switches
+
+These switches work on one Mac. Set a variable to `1` in the environment of
+`ottto-service`, or create the file (its content does not matter). `<support>` is
+`~/Library/Application Support/Ottto`.
+
+| Switch | What it stops |
+| --- | --- |
+| `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED` or `<support>/context_footprint/disabled` | Reading what fills the context, and the scans that depend on it |
+| `OTTTO_CODEX_SESSION_START_HARVEST_DISABLED` | Only the Codex session-start footprint |
+| `OTTTO_MCP_HARVEST_DISABLED` or `<support>/mcp_inventory/disabled` | Starting MCP servers to list their tools |
+| `<support>/codex-daily-aggregates-disabled` | Reading daily usage totals from OpenAI |
+| `OTTTO_PATCH_CODEX_DISABLED` | Repair writes and the startup cleanup of Codex settings |
+| `OTTTO_PATCH_CLAUDE_CODE_DISABLED` | Repair writes to Claude Code settings |
+
 ## Support Bundle
 
 ```bash

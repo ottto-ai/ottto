@@ -28,10 +28,10 @@ fn tools() -> Value {
     ]})
 }
 
-fn feed(start: &mut Pending, input: &Input, items: &[Value]) {
+fn feed(start: &mut Pending, input: &Input, origin: Origin, items: &[Value]) {
     for item in items {
         let raw = to_raw_value(item).unwrap();
-        start.observe(Raw(Some(&raw)), input);
+        start.observe(Raw(Some(&raw)), input, origin);
     }
 }
 
@@ -51,6 +51,7 @@ fn first_then_compacted() {
         feed(
             &mut start,
             &input,
+            Origin::SessionStart,
             &[
                 tools(),
                 first,
@@ -92,6 +93,7 @@ fn first_then_compacted() {
         feed(
             &mut next,
             &input,
+            Origin::AfterCompaction,
             &[message("developer", "hooks.additional_context", "More")],
         );
         let second =
@@ -159,6 +161,7 @@ fn requires_local_complete_evidence() {
         feed(
             &mut start,
             &input(false),
+            Origin::SessionStart,
             &[
                 tools(),
                 message("developer", BASE_INSTRUCTIONS_KIND, "Base"),
@@ -190,6 +193,7 @@ fn ordered_setup_preserves_occurrences() {
             feed(
                 &mut start,
                 &input(labels),
+                Origin::SessionStart,
                 &[
                     json!({"type":"additional_tools","tools":[{"type":"namespace","name":"mcp__box","description":"Guide","tools":[
                         {"type":"function","name":"put","description":"Store"}
