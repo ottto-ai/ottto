@@ -158,6 +158,11 @@ fn interrupted_reset_initializes_replacement_before_first_post() {
         assert_eq!(receiver.unit(1)["start_offset"], 0);
         env.run(SOURCE, next, Some(&mut receiver));
         assert_eq!(receiver.posts.len(), 2);
+        // The finished reset does not hide damage that comes later.
+        let files = env.scope(SOURCE).files.len();
+        damage_scope_state(&manifest_of(&env, &env.cwd()), "inline_manifest");
+        env.run(SOURCE, next, Some(&mut receiver));
+        assert_eq!(env.scope(SOURCE).files.len(), files);
         env.cleanup();
     }
 }

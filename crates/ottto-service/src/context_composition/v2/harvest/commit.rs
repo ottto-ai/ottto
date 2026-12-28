@@ -27,7 +27,6 @@ use super::{
 };
 use crate::composition_kinds::GitRootCache;
 use anyhow::Result;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -810,11 +809,7 @@ pub(super) fn run_source_inner(
     let mut resetting = Vec::new();
     for (scope_id, day) in pending {
         let path = scope_path(&run.state_dir, source, &scope_id);
-        #[derive(Deserialize)]
-        struct ResetDate {
-            history_reset_at: Option<Day>,
-        }
-        let applied = read_json::<ResetDate>(&path)
+        let applied = load_scope(&path, source, &scope_id)
             .ok()
             .flatten()
             .is_some_and(|s| s.history_reset_at == Some(day));
