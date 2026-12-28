@@ -16,18 +16,17 @@ use super::aggregate::{Day, Slot};
 use super::checkpoint::{CopiedMode, ItemCall, ParseState, SavedItem};
 use super::connectors::Connectors;
 use super::decode::{
-    codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
-    line_timestamp_ms, tokens_for_chars, BlockView, CodexLine, CodexPayload, ItemView, Joined, Raw,
-    SessionMetaView,
+    codex_never_counted, codex_usage_record, content_chars_and_images, content_text_and_images,
+    decode_view, line_count, line_timestamp, line_timestamp_ms, tokens_for_chars, BlockView,
+    CodexLine, CodexPayload, ItemView, Joined, Raw, SessionMetaView,
 };
-use super::file::{result_key, tool_list, LineSink, Source};
+use super::file::{result_key, result_rows, tool_list, LineSink, ResultRow, Source};
 use super::window_start::codex::Input;
 use crate::composition_kinds::{
-    self as kinds, Author, CallClass, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part,
-    Verdict,
+    self as kinds, Author, CallClass, ContentLabel, InnerItem, Kind, LineCtx, Part, Verdict,
 };
 use crate::context_counter::files::ResultFiles;
-use crate::context_counter::{CallStatus, Charge, Key, Usage, Window};
+use crate::context_counter::{CallStatus, Charge, Key, ResultShare, Usage, Window};
 use crate::start_token_meter;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -457,14 +456,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None, None),
             };
             let rule = image_rule(out, state, copied);
-            let (chars, images) = content_chars_and_images(payload.output, rule);
+            let text = Joined::default();
+            let (text, images) = content_text_and_images(payload.output, rule, text);
+            let (chars, lines) = (text.chars(), Some(text.lines()));
             let tokens = tokens_for_chars(chars);
-            let parsed: Vec<Vec<ParsedCommand>> = items.iter().map(parsed_commands).collect();
-            let inner: Vec<InnerItem> = items
-                .iter()
-                .zip(&parsed)
-                .map(|(item, parsed)| inner_item(item, parsed))
-                .collect();
+            let inner: Vec<InnerItem> = items.iter().map(inner_item).collect();
             let producer = items
                 .iter()
                 .position(|i| matches!(i, SavedItem::Mcp { image: true, .. }));
@@ -474,15 +470,24 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let window = out.counter(state, copied);
             let allowed = labels && items.iter().all(SavedItem::labels);
             let mut files = vec![Vec::new(); items.len().max(1)];
-            let cells = kinds::cell_parts(&class, &inner, tokens, |index, share, size, first| {
-                if window.is_some()
-                    && let Some(name) = out.file_share(share.part, share.file.as_deref(), allowed)
-                {
-                    files[index].push((name, size, u64::from(first)));
-                }
-            });
+            let cells = kinds::cell_parts(
+                &class,
+                &inner,
+                tokens,
+                lines,
+                |index, share, size, first| {
+                    if window.is_some()
+                        && let Some(name) =
+                            out.file_share(share.part, share.file.as_deref(), allowed)
+                    {
+                        let file = (name, size, u64::from(first));
+                        files[index].push((share.part, share.command.clone(), file));
+                    }
+                },
+            );
             if let Some(w) = window {
-                let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
+                let (hidden, mut whole, weight, within) =
+                    inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
                 let weights = if within.iter().any(|&n| n > 0) {
                     kinds::split_tokens(weight, &within)
@@ -491,39 +496,42 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 } else {
                     kinds::codex_item_tokens(&inner, weight)
                 };
-                let mut shares = Vec::new();
-                let mut results = std::collections::BTreeMap::new();
-                let has_files = files.iter().any(|list| !list.is_empty());
+                // Each row with its item, and the size of that item's output.
+                let mut shares: Vec<(ResultRow, usize, u64)> = Vec::new();
+                // The programs beside the main one of the first share's item.
+                let mut ran: Vec<Key> = Vec::new();
                 let mut status = CallStatus::Unknown;
                 // The call of the first share's item, and the item of this result's call.
                 let (mut first, mut own) = (ItemCall::Result, None);
-                let parts = lengths.into_iter().zip(weights);
-                for (i, ((item, part), (length, weight))) in
-                    items.iter().zip(&inner).zip(parts).enumerate()
+                // Without items the files are the call's own.
+                let mut own_files = if items.is_empty() {
+                    std::mem::take(&mut files[0])
+                } else {
+                    Vec::new()
+                };
+                let sizes = lengths.into_iter().zip(weights).zip(files);
+                for (i, ((item, part), ((length, weight), files))) in
+                    items.iter().zip(&inner).zip(sizes).enumerate()
                 {
                     let labels = labels && item.labels();
-                    let key = item_key(item, part, &class, labels, images.count);
+                    let (class, key) = item_key(item, part, &class, labels, images.count);
                     let screen = images.count > 0
-                        && producer.map_or(&*key.0 == "screenshots", |i| i == shares.len());
+                        && producer.map_or(&*key.0 == "screenshots", |producer| producer == i);
+                    let lines = part.output_lines();
+                    let sizes = [length, weight, weight];
+                    let rows = result_rows(&class, key, lines, sizes, files);
+                    // Rows that divide one output are not measured on their own.
+                    whole &= rows.len() == 1;
                     if shares.is_empty() || screen {
                         (first, status) = (item.call(), item.status());
+                        ran = beside(&rows).collect();
                     }
                     if own.is_none() && item.call() == ItemCall::Result {
-                        own = Some((key.clone(), item.status()));
+                        let ran = beside(&rows).collect();
+                        own = Some((rows[0].key.clone(), item.status(), ran));
                     }
-                    // Bind the original item before image producers move to the front.
-                    if has_files {
-                        let overhead = if files[i].is_empty() { weight } else { 0 };
-                        let row = results.entry(key.clone()).or_insert((0, 0, Vec::new()));
-                        row.0 += weight;
-                        row.1 += overhead;
-                        row.2.append(&mut files[i]);
-                    }
-                    if screen {
-                        shares.insert(0, (key, length, weight));
-                    } else {
-                        shares.push((key, length, weight));
-                    }
+                    let at = if screen { 0 } else { shares.len() };
+                    shares.splice(at..at, rows.into_iter().map(|row| (row, i, weight)));
                 }
                 let view_type = view_type.filter(|_| images.count > 0);
                 let viewed = view_type.is_some();
@@ -531,12 +539,21 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let mut key = Key::part("file_tool");
                     key.1 = Some("view_image".into());
                     key.3 = Some(ext);
-                    let (len, share) = if shares.is_empty() {
+                    let (length, weight) = if shares.is_empty() {
                         (tokens, weight)
                     } else {
                         (0, 0)
                     };
-                    shares.insert(0, (key, len, share));
+                    let row = ResultRow {
+                        key,
+                        length,
+                        weight,
+                        tokens: weight,
+                        main: true,
+                        beside: false,
+                        files: own_files.drain(..).map(|(.., file)| file).collect(),
+                    };
+                    shares.insert(0, (row, items.len(), weight));
                     (first, status) = (ItemCall::Result, CallStatus::Unknown);
                 }
                 let own_key = || {
@@ -551,51 +568,77 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     key
                 };
                 // The command in the cell's text has not ended: it counts when it does.
-                let running = items.is_empty() && command.is_some() && view.ordinal.u64().is_some();
+                let running = is_cell(&class)
+                    && items.is_empty()
+                    && command.is_some()
+                    && view.ordinal.u64().is_some();
                 let counted = items.iter().any(|item| item.call() == ItemCall::Counted);
-                // The first share has the call, unless its item is another one.
-                let (status, apart) = if viewed {
-                    (Some(status), None)
+                // The first share has the call, unless its item is another one. The
+                // programs beside the main one count with the call.
+                let (status, apart, ran) = if viewed {
+                    (Some(status), None, Vec::new())
                 } else if is_cell(&class) && counted {
-                    (None, None)
-                } else if is_cell(&class) && (running || first != ItemCall::Result) {
+                    (None, None, Vec::new())
+                } else if running || (is_cell(&class) && first != ItemCall::Result) {
                     let cell = kinds::codex_call(&ctx, Some("exec"), "");
                     let key = result_key(&cell, labels, None, 0);
-                    (None, Some((key, CallStatus::Unknown)))
+                    (None, Some((key, CallStatus::Unknown)), Vec::new())
                 } else if first != ItemCall::Result {
-                    let own = own.unwrap_or_else(|| (own_key(), CallStatus::Unknown));
-                    (None, Some(own))
+                    let (key, status, ran) = own.unwrap_or_else(|| {
+                        let key = own_key();
+                        let ran = programs(&class, &key);
+                        (key, CallStatus::Unknown, ran)
+                    });
+                    (None, Some((key, status)), ran)
+                } else if items.is_empty() {
+                    (Some(status), None, programs(&class, &own_key()))
                 } else {
-                    (Some(status), None)
+                    (Some(status), None, ran)
                 };
                 if shares.is_empty() {
-                    shares.push((own_key(), tokens, weight));
+                    let sizes = [tokens, weight, weight];
+                    let rows = result_rows(&class, own_key(), lines, sizes, own_files);
+                    shares.extend(rows.into_iter().map(|row| (row, 0, weight)));
                 }
-                if items.is_empty() && has_files {
-                    results.insert(
-                        shares[0].0.clone(),
-                        (weight, 0, std::mem::take(&mut files[0])),
-                    );
-                }
-                if let Some((size, overhead, _)) = results.get_mut(&shares[0].0) {
-                    *size = size.saturating_add(images.tokens);
-                    *overhead = overhead.saturating_add(images.tokens);
-                }
-                shares[0].1 = shares[0].1.saturating_add(images.tokens);
-                shares[0].2 = shares[0].2.saturating_add(images.tokens);
-                // Only the first share of each key carries its files.
-                let shares = shares.into_iter().map(|(key, len, w)| {
-                    let files = results
-                        .remove(&key)
-                        .filter(|(_, _, files)| !files.is_empty())
-                        .map(|(weight, overhead, files)| ResultFiles {
-                            weight,
-                            overhead,
-                            files,
+                // The first share of each key carries the files of all.
+                let mut results = std::collections::BTreeMap::new();
+                if shares.iter().any(|(row, ..)| !row.files.is_empty()) {
+                    for (row, ..) in &mut shares {
+                        let result = results.entry(row.key.clone()).or_insert(ResultFiles {
+                            weight: 0,
+                            overhead: 0,
+                            files: Vec::new(),
                         });
-                    (key, len, w, w, files)
+                        result.weight += row.weight;
+                        result.overhead += if row.files.is_empty() { row.weight } else { 0 };
+                        result.files.append(&mut row.files);
+                    }
+                    if let Some(result) = results.get_mut(&shares[0].0.key) {
+                        result.weight = result.weight.saturating_add(images.tokens);
+                        result.overhead = result.overhead.saturating_add(images.tokens);
+                    }
+                }
+                let (row, imaged, _) = &mut shares[0];
+                for tokens in [&mut row.length, &mut row.weight, &mut row.tokens] {
+                    *tokens = tokens.saturating_add(images.tokens);
+                }
+                let imaged = *imaged;
+                for (.., whole) in shares.iter_mut().filter(|(_, item, _)| *item == imaged) {
+                    *whole = whole.saturating_add(images.tokens);
+                }
+                let shares = shares.into_iter().map(|(row, _, whole)| ResultShare {
+                    files: (results.remove(&row.key)).filter(|result| !result.files.is_empty()),
+                    key: row.key,
+                    length: row.length,
+                    weight: row.weight,
+                    tokens: row.tokens,
+                    whole,
+                    main: row.main,
                 });
                 w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
+                for key in ran {
+                    w.beside(&key);
+                }
                 if let Some((key, status)) = apart {
                     w.call(key, status);
                 }
@@ -603,7 +646,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let class = producer
                 .or((inner.len() == 1).then_some(0))
                 .and_then(|i| match inner[i] {
-                    InnerItem::Mcp { surface, .. } => surface.map(|_| inner[i].class(&class)),
+                    InnerItem::Mcp { surface, .. } => surface.map(|_| inner[i].class(&class).0),
                     _ => None,
                 })
                 .unwrap_or(class);
@@ -674,10 +717,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 && let (Some(w), Some(item)) = (out.counter(state, copied), &item)
             {
                 let class = cell.unwrap_or_else(|| kinds::codex_call(&ctx, Some("exec"), ""));
-                let parsed = parsed_commands(item);
                 let image = matches!(item, SavedItem::Mcp { image: true, .. });
-                let part = inner_item(item, &parsed);
-                let key = item_key(item, &part, &class, named, image.into());
+                let part = inner_item(item);
+                let (class, key) = item_key(item, &part, &class, named, image.into());
+                for key in programs(&class, &key) {
+                    w.beside(&key);
+                }
                 w.call(key, item_status(&view));
             }
             let last = state.last_call.as_deref();
@@ -1419,19 +1464,15 @@ fn is_cell(class: &CallClass) -> bool {
     matches!(class.tool.as_str(), "exec" | "wait")
 }
 
-/// The row of one finished item.
+/// One finished item's class and the row its call counts in.
 fn item_key(
     item: &SavedItem,
     part: &InnerItem<'_>,
     class: &CallClass,
     labels: bool,
     images: u64,
-) -> Key {
-    let class = part.class(class);
-    let command = match item {
-        SavedItem::Command { command, .. } => Some(kinds::names::command_name(command)),
-        _ => None,
-    };
+) -> (CallClass, Key) {
+    let (class, command) = part.class(class);
     let mut key = result_key(&class, labels, command, images);
     match item {
         SavedItem::Mcp {
@@ -1453,18 +1494,17 @@ fn item_key(
         }
         _ => {}
     }
-    key
+    (class, key)
 }
 
-fn parsed_commands(item: &SavedItem) -> Vec<ParsedCommand<'_>> {
-    let SavedItem::Command { parsed, .. } = item else {
-        return Vec::new();
-    };
-    let commands = parsed.iter().map(|(kind, path)| ParsedCommand {
-        kind,
-        path: path.as_deref(),
-    });
-    commands.collect()
+/// The programs that ran beside a command's main one, each once.
+fn beside(rows: &[ResultRow]) -> impl Iterator<Item = Key> + '_ {
+    (rows.iter().filter(|row| row.beside)).map(|row| row.key.clone())
+}
+
+/// The same for a command whose output is not divided here.
+fn programs(class: &CallClass, key: &Key) -> Vec<Key> {
+    beside(&result_rows(class, key.clone(), None, [0; 3], Vec::new())).collect()
 }
 
 /// Keep status and product only when counting this item's call.
@@ -1498,22 +1538,8 @@ fn saved_item(
                 Some(Value::String(text)) => text,
                 _ => String::new(),
             },
-            parsed: item
-                .parsed_cmd
-                .elements()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|entry| {
-                    let entry = entry.value()?;
-                    Some((
-                        entry.get("type")?.as_str()?.to_string(),
-                        entry
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    ))
-                })
-                .collect(),
+            parsed: Vec::new(),
+            output_lines: (output.as_deref()).map(|output| line_count(output) as u64),
             output_chars: output.map_or(0, |output| output.chars().count() as u64),
         },
         "McpToolCall" => {
@@ -1577,17 +1603,18 @@ fn saved_item(
     Some(saved)
 }
 
-fn inner_item<'a>(item: &'a SavedItem, parsed: &'a [ParsedCommand<'a>]) -> InnerItem<'a> {
+fn inner_item(item: &SavedItem) -> InnerItem<'_> {
     match item {
         SavedItem::Command {
             cwd,
             command,
             output_chars,
+            output_lines,
             ..
         } => InnerItem::Command {
             cwd: cwd.as_deref(),
             command,
-            parsed,
+            output_lines: *output_lines,
             output_chars: *output_chars,
         },
         SavedItem::Mcp {

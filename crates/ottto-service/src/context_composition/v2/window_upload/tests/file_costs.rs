@@ -67,7 +67,7 @@ fn read(w: &mut Window, path: &str) {
     };
     w.tool_result_weighted(
         None,
-        [(key, 400, 400, 400, Some(result))],
+        [(key, 400, 400, 400, Some(result)).into()],
         crate::context_counter::CallStatus::Unknown,
         None,
         false,

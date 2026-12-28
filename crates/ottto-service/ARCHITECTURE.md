@@ -1301,10 +1301,20 @@ This selection changes no saved counts.
 
 When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
 22-column day carry two more columns, the last: how many of the row's tool
-results were above 5,000 tokens, and their tokens. A result divided over
-several commands is tested per command. A size is the reader's estimate when
+results were above 5,000 tokens, and their tokens. The output of a command line
+is tested as a whole: the count is on the main program's row, and each row has
+its own tokens. A size is the reader's estimate when
 the result arrives, and it is credited to the request that carries the result.
 A day partly counted by an earlier build goes without the two columns.
+
+A command line has a row for each kind of work and program. The programs share
+its output by the lines each can print (`head -20`, `sed -n '1,60p'`); those
+without a limit share the rest. The main program has the largest limit, 20
+lines without one, and the first in the line when equal. The call, its status
+and an image are on its row. Loops, groups and `$( )` have equal parts and one
+row for each kind. When the hint's `session_days_extra_calls_ok` is true too, a
+last column counts the commands in which a row's program ran beside the main
+one. A day partly counted by an earlier build goes without it.
 
 For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
