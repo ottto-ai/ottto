@@ -567,6 +567,57 @@ fn counted_positions_never_hide_an_item_cap_refusal() {
         .is_some());
 }
 
+/// [money] [regress] A session that fits with the paths of its opening files,
+/// and not with the longer ids in their place, goes up without the list. The
+/// files count as not listed, and its usage stays.
+#[test]
+fn a_list_of_opening_files_never_holds_a_session_back() {
+    let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
+    let make = |by_id: bool, pad: usize| {
+        let mut item = counted_cap_body(true, 2_000);
+        let name = item.session_display_name.as_mut().unwrap();
+        name.push_str(&"x".repeat(pad));
+        let files = (0..3).map(|n| crate::snapshots::SnapshotOpeningFile {
+            request: 2,
+            tool: "Read".to_string(),
+            repo_path: (!by_id).then(|| format!("docs/{n}.md")),
+            path_hash: by_id.then(|| format!("{n:058}")),
+            ext: by_id.then(|| "md".to_string()),
+            ..Default::default()
+        });
+        item.session_start = Some(Box::new(crate::snapshots::SnapshotSessionStart {
+            opening_request_count: Some(1),
+            opening_files: files.collect(),
+            opening_file_overflow: Some(0),
+            ..Default::default()
+        }));
+        item.snapshot_fingerprint =
+            crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &item);
+        item
+    };
+    let size = |item: &SnapshotItem| counted_wire_sizes(&counted_request(vec![item]))[0];
+    let pad = cap - size(&make(false, 0));
+    let (named, by_id) = (make(false, pad), make(true, pad));
+    assert_eq!(size(&named), cap);
+    assert!(size(&by_id) > cap);
+
+    let send = |request: &SnapshotBatchRequest<&SnapshotItem>, _| Ok(request.snapshots[0].clone());
+    let preflight = crate::snapshot_sync::upload::preflight_snapshot_request;
+    let sent = preflight(&counted_request(vec![&named]), cap, send).unwrap();
+    assert_eq!(sent.session_start, named.session_start);
+    let sent = preflight(&counted_request(vec![&by_id]), cap, send).unwrap();
+    let start = sent.session_start.as_ref().unwrap();
+    assert!(start.opening_files.is_empty());
+    assert_eq!(start.opening_file_overflow, Some(3));
+    let mut without_start = by_id.clone();
+    without_start.session_start.clone_from(&sent.session_start);
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::to_value(&without_start).unwrap(),
+        "every other byte stays"
+    );
+}
+
 /// [regress] The roster fits normally. An item that only fits without its
 /// roster keeps chart positions and its original money and witness.
 #[test]

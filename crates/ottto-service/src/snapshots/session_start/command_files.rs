@@ -57,6 +57,13 @@ impl SnapshotSessionStart {
         self.opening_file_overflow = self.opening_file_overflow.map(|count| count - unlisted);
         self.bytes_left_out = bytes - wire_bytes(self);
     }
+
+    /// Counts every listed file as not listed, for a session too large with them.
+    pub(crate) fn leave_out_opening_files(&mut self) {
+        let listed = std::mem::take(&mut self.opening_files).len() as u64;
+        self.opening_file_overflow = Some(self.opening_file_overflow.unwrap_or(0) + listed);
+        self.bytes_left_out = 0;
+    }
 }
 
 impl SnapshotItem {

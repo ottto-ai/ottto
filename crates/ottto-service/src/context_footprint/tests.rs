@@ -42,6 +42,23 @@ use super::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
+/// [regress] One path the server refuses is left out, so its scan goes up. A cut
+/// can make one too.
+#[test]
+fn a_path_the_server_refuses_is_left_out() {
+    let cut = format!("{}/..drafts/AGENTS.md", "x".repeat(509));
+    for path in [" ~drafts/AGENTS.md", "a:/AGENTS.md", "a/../AGENTS.md", &cut] {
+        assert_eq!(safe_path(path, 512), None, "{path}");
+    }
+    for path in [
+        "..drafts/AGENTS.md",
+        "a/~drafts/AGENTS.md",
+        "a..b/AGENTS.md",
+    ] {
+        assert_eq!(safe_path(path, 512).as_deref(), Some(path));
+    }
+}
+
 /// [safety] A memory file below a folder with a name of the owner keeps its size
 /// and goes by the name of its file, without its path.
 #[test]
