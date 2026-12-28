@@ -1276,7 +1276,8 @@ folder, none of them a checkout, and it has the home folder's disk and owner: th
 walk that looks for a repository proves this. In a session without a repository
 the walk is made for such a path only, and opens nothing. It stays `outside` when
 the first folder is `Library`, when the name of the home folder or of the account
-stands anywhere in the path, and when the path may not go out. A day keeps the
+stands anywhere in the path or is not known (the system names the account, not
+`USER`), and when the path may not go out. A day keeps the
 path after a colon, which a version without this place refuses too. It is sent
 as `home` when the hint's `session_days_home_files_ok` is true, else in the
 group `outside` with its cost. Reads

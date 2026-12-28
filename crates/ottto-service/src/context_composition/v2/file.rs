@@ -222,21 +222,43 @@ impl Names<'_> {
 /// The path below the home folder of a file in no repository, when it may go
 /// out. `Library` holds the data of apps, and cloud folders there are named by
 /// an account. The name of the home folder and of the account may stand nowhere
-/// in it, also not inside a longer word.
+/// in it, also not inside a longer word. No path goes out while one of the two
+/// is not known.
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
     let home = crate::snapshot_sync::home_dir().ok()?;
-    let account = std::env::var("USER").unwrap_or_default();
-    let own = shows_owner(path, [home.file_name()?.to_str()?, &account]);
+    let own = shows_owner(path, [home.file_name()?.to_str()?, account()?]);
     let library = path.split('/').next()?.eq_ignore_ascii_case("library");
     (!own && !library)
         .then(|| checked_file_path(path))
         .flatten()
 }
 
+/// The name of the account this process runs under. By the system and not by
+/// `USER`, which can be missing or another one's. An answer is kept while the
+/// process runs. Without one the system, which can be slow, is asked again
+/// after a while.
+fn account() -> Option<&'static str> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static NAME: OnceLock<String> = OnceLock::new();
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    const ASK_AGAIN: Duration = Duration::from_secs(60);
+    if NAME.get().is_none() {
+        let mut asked = ASKED.lock().ok()?;
+        if NAME.get().is_none() && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
+            if let Some(user) = ottto_core::session_launch::launch_user() {
+                let _ = NAME.set(user.name);
+            }
+            *asked = Some(Instant::now());
+        }
+    }
+    NAME.get().map(String::as_str)
+}
+
 /// Whether one of the names stands anywhere in the path.
 pub(super) fn shows_owner(path: &str, names: [&str; 2]) -> bool {
     let lower = path.to_lowercase();
-    (names.iter()).any(|name| !name.is_empty() && lower.contains(&name.to_lowercase()))
+    (names.iter()).any(|name| lower.contains(&name.to_lowercase()))
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.

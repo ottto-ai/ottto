@@ -1,6 +1,6 @@
 //! A file of the home folder that is in no repository: its name, and the paths
 //! the disk is asked about for it.
-use super::super::super::super::file::shows_owner;
+use super::super::super::super::file::{checked_home_path, shows_owner};
 use super::other_repositories::{asked, repositories};
 use super::*;
 use crate::context_counter::files::Place;
@@ -23,6 +23,8 @@ fn a_file_in_no_repository_has_its_path_below_the_home_folder() {
     // Made here, so that the repository holds no such text.
     let key = format!("notes/{}IA{}.md", "AK", "7Q2M".repeat(4));
     let inside_a_word = format!("notes/my{}list.md", user.to_uppercase());
+    let account = ottto_core::session_launch::launch_user().unwrap().name;
+    let of_the_account = format!("notes/{}-list.md", account.to_uppercase());
     let as_a_folder = format!("notes/-Users-{user}-work/a.md");
     write(&root, "notes/plan.md");
     std::os::unix::fs::symlink(root.join("notes"), root.join("linked")).unwrap();
@@ -31,6 +33,7 @@ fn a_file_in_no_repository_has_its_path_below_the_home_folder() {
         "Library/Notes/a.md",
         "library/Notes/a.md",
         &inside_a_word,
+        &of_the_account,
         &as_a_folder,
         &key,
         "notes/a:b.md",
@@ -97,12 +100,50 @@ fn a_path_with_either_name_of_its_owner_is_held_back() {
         "myAlexList/a.md",
         "WORK/a.md",
         "homework.md",
+        "notes/deep/down/alex/plan.md",
+        "notes/deep/down/work/plan.md",
     ] {
         assert!(shows_owner(path, names), "{path}");
     }
     assert!(!shows_owner("notes/plan.md", names));
-    // A name that is not known holds back nothing.
-    assert!(!shows_owner("notes/plan.md", ["work", ""]));
+}
+
+/// [safety] The account's name is the system's, whatever `USER` says, and the
+/// home folder can have another one. Each setting has a process of its own.
+#[test]
+fn neither_name_of_the_owner_goes_out_whatever_user_says() {
+    const INSIDE: &str = "HOME_PATH_OWNER_TEST";
+    if std::env::var_os(INSIDE).is_none() {
+        for user in [None, Some(""), Some("someoneelse")] {
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            test.args(["neither_name_of_the_owner_goes_out_whatever_user_says"])
+                .env(INSIDE, "1")
+                .env("HOME", "/nowhere/HomeOfWork")
+                .env_remove("USER");
+            if let Some(user) = user {
+                test.env("USER", user);
+            }
+            let output = test.output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            assert!(output.status.success(), "{user:?}: {text}");
+            assert!(text.contains("1 passed"), "{user:?}: {text}");
+        }
+        return;
+    }
+    let account = ottto_core::session_launch::launch_user().unwrap().name;
+    for name in [account.as_str(), "homeofwork"] {
+        for name in [name.to_string(), name.to_uppercase()] {
+            for path in [
+                format!("{name}/plan.md"),
+                format!("notes/{name}.md"),
+                format!("notes/deep/down/{name}/plan.md"),
+                format!("notes/deep/my{name}list/plan.md"),
+            ] {
+                assert!(checked_home_path(&path).is_none(), "{path}");
+            }
+        }
+    }
+    assert!(checked_home_path("notes/plan.md").is_some());
 }
 
 /// [behaviour] The disk finds an agent's folder by a name in another case.
@@ -113,5 +154,72 @@ fn an_agent_folder_in_another_case_is_the_agents() {
         write(&root, file);
         let (name, _) = asked(&root, file, None, true);
         assert!(name.0 == Some(Place::Agent) && name.1.is_none(), "{file}");
+    }
+}
+
+/// [safety] A path through a link and then `..` is shortened before the disk is
+/// asked. It never gives a name with names off, nor that of a file outside the
+/// home folder or of `Library`.
+#[test]
+fn a_link_and_a_step_back_name_no_file_outside_the_home_folder() {
+    let top = repositories();
+    let home = top.join("own");
+    for file in [
+        "own/plan.md",
+        "own/Library/app.md",
+        "own/Library/Notes/a.md",
+        "away/deep/a.md",
+        "away/plan.md",
+        "away/secret.md",
+    ] {
+        write(&top, file);
+    }
+    for (to, link) in [("away/deep", "link"), ("own/Library/Notes", "jump")] {
+        std::os::unix::fs::symlink(top.join(to), home.join(link)).unwrap();
+    }
+    let full = home.to_str().unwrap();
+    for (path, expected) in [
+        // Another file of this name was read: the name is of the home folder.
+        ("link/../plan.md", Some("plan.md")),
+        ("link/../secret.md", None),
+        ("link/../../away/secret.md", None),
+        ("link/a.md", None),
+        ("jump/../app.md", None),
+        ("jump/../Library/app.md", None),
+    ] {
+        for line in [
+            format!("cat ~/{path}"),
+            format!("cat {path}"),
+            format!("cat {full}/{path}"),
+            format!(
+                "cd ~/{} && cat {}",
+                path.split_once('/').unwrap().0,
+                path.split_once('/').unwrap().1
+            ),
+        ] {
+            for labels in [true, false] {
+                let mut cache = GitRootCache::v2();
+                cache.home = Some(home.clone());
+                let mut names = Names::Resolve {
+                    cache: &mut cache,
+                    repository_hash: None,
+                };
+                let output = crate::composition_kinds::shell::shell_output(&line, Some(&home));
+                let paths: Vec<_> = output.segments.iter().flat_map(|one| &one.paths).collect();
+                assert!(!paths.is_empty(), "{line}");
+                for raw in paths {
+                    let name = names.file_name(raw, labels);
+                    let found = name.in_home();
+                    assert!(
+                        found.is_none() || (labels && found == expected),
+                        "{line}: {found:?}"
+                    );
+                    assert!(found.is_some() || name.1.is_none(), "{line}");
+                    if labels && line.starts_with("cat ~") {
+                        assert_eq!(found, expected, "{line}");
+                    }
+                }
+            }
+        }
     }
 }
