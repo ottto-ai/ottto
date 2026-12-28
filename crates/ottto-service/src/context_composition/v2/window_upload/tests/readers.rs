@@ -1,6 +1,7 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod calls;
 mod command_lists;
+mod command_split;
 mod content;
 mod files;
 mod large_outputs;
@@ -1467,7 +1468,7 @@ fn codex_compaction_counts_classified_images_once() {
 }
 
 #[test]
-fn codex_no_inner_items_keeps_combined_names_across_resume() {
+fn codex_no_inner_items_keeps_its_programs_across_resume() {
     let script = "git status --short && rg private_pattern";
     for payload in [
         json!({"type":"function_call","name":"exec_command","call_id":"id","arguments":json!({"cmd":script}).to_string()}),
@@ -1479,17 +1480,22 @@ fn codex_no_inner_items_keeps_combined_names_across_resume() {
             cell_output(3, "id", &["matches"]),
             usage(4, 2, 220, 0, 0),
         ];
-        let masked = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
-        for part in ["tool_call_text", "git + search"] {
-            assert_eq!(
-                row(&masked, part).0 .2.as_deref(),
-                Some("git status + other")
-            );
-        }
+        let hidden = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
         let r = codex_days(lines);
-        let (key, _, cells) = row(&r, "git + search");
-        assert_eq!(key.2.as_deref(), Some("git status + other"));
-        assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));
+        for day in [&hidden, &r] {
+            for (part, name) in [
+                ("tool_call_text", "git status"),
+                ("git", "git status"),
+                ("search", "rg"),
+            ] {
+                assert_eq!(row(day, part).0 .2.as_deref(), Some(name));
+            }
+        }
+        // The first program has the call. Both share the 110 tokens, so
+        // neither has any measured on its own.
+        let (git, search) = (row(&r, "git").2, row(&r, "search").2);
+        assert_eq!((git[0], git[1], git[9]), (1, 55, 0));
+        assert_eq!((search[0], search[1], search[9]), (0, 55, 0));
         assert!(!json!(r.wire_rows()).to_string().contains("private_pattern"));
     }
 }
@@ -1499,7 +1505,7 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let r = codex_days([
         cell(1, "c1"),
         usage(2, 1, 100, 10, 0),
-        inner(3, command("rg needle", "yes")),
+        inner(3, command("rg needle; git status", "yes")),
         inner(
             3,
             json!({"type":"McpToolCall","server":"computer_use","tool":"screenshot","status":"completed"}),
@@ -1513,6 +1519,13 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let (key, _, cells) = row(&r, "screenshots");
     assert_eq!(key.1.as_deref(), Some("computer_use/screenshot"));
     assert_eq!((cells[0], cells[10]), (1, 1));
+    // The command has no call here, so neither have its other programs.
+    assert_eq!(cell_sum(&r, 0), 1);
+    assert!(r
+        .extra_calls
+        .iter()
+        .flatten()
+        .all(|(_, rows)| rows.is_empty()));
 }
 
 #[test]

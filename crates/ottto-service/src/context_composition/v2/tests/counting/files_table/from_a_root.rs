@@ -4,7 +4,7 @@ use super::*;
 
 /// A command run in `repo`, the name in the window's list and the one in the
 /// daily list. The home folder is the one that holds `repo`.
-const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
+const COMMANDS: [(&str, Option<&str>, Option<&str>); 72] = [
     ("git show main:src/a.rs", Some("src/a.rs"), Some("src/a.rs")),
     // From the root, whatever folder of the checkout git runs in.
     (
@@ -76,7 +76,6 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
         None,
     ),
     ("git -C \"$DIR\" show main:~/repo/src/a.rs", None, None),
-    ("env -C ../other true; git show main:src/a.rs", None, None),
     // Git shows no file, or the word is a flag's.
     ("git show -S 'main:src/a.rs' HEAD", None, None),
     ("F=-S; git show $F main:src/a.rs HEAD", None, None),
@@ -97,6 +96,17 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
         None,
     ),
     // It does not here.
+    (
+        "env -C ../other true; git show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "env --chdir=src cat a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    ("sudo -D src cat a.rs", Some("src/a.rs"), Some("src/a.rs")),
     (
         "if x; then ls; fi; cd src; git show main:src/a.rs",
         Some("src/a.rs"),
