@@ -305,6 +305,8 @@ impl SnapshotAccumulator {
         // use); `None` after a tool use or an unresolved response. A response
         // whose prompt follows it starts a turn: the time between is idle.
         let mut turn_end: Option<String> = None;
+        // The last cache request's sequence.
+        let mut last_cached: Option<u64> = None;
         // The whole retained book, in order: never a count from a Tail offset.
         self.counted_requests = Some(CountedRequests::default());
         for response in responses {
@@ -336,14 +338,21 @@ impl SnapshotAccumulator {
                 .terminal_timestamp
                 .as_deref()
                 .and_then(rfc3339_unix_nanos);
-            if !response.cache_slot.request_ref.is_empty() {
+            // A response with no tokens (Claude Code's own message after a
+            // stopped or failed turn, or a report without usage) is no cache
+            // request and ends no turn: the next one is compared with the
+            // request before it. This is the one test for the detector, the
+            // pause counts and the size counts.
+            let counted = !response.usage.is_zero();
+            if counted && !response.cache_slot.request_ref.is_empty() {
                 self.cache_requests.push(OwnedRequest {
                     slot: response.cache_slot.clone(),
                     ordering: "sequential".into(),
-                    compaction_before: self
-                        .claude_compaction_observations
-                        .iter()
-                        .any(|b| b.response_count_before == response.sequence),
+                    // Also across responses in between that are no request.
+                    compaction_before: self.claude_compaction_observations.iter().any(|b| {
+                        b.response_count_before <= response.sequence
+                            && last_cached.is_none_or(|last| b.response_count_before > last)
+                    }),
                     configuration_changed: false,
                     configuration_witness: None,
                     idle_seconds: turn_end
@@ -351,12 +360,15 @@ impl SnapshotAccumulator {
                         .zip(response.preceding_user_timestamp.as_deref())
                         .and_then(|(end, prompt)| cache_observations::elapsed_seconds(end, prompt)),
                 });
+                last_cached = Some(response.sequence);
             }
-            turn_end = response
-                .tool_uses
-                .is_empty()
-                .then(|| response.terminal_timestamp.clone())
-                .flatten();
+            if counted {
+                turn_end = response
+                    .tool_uses
+                    .is_empty()
+                    .then(|| response.terminal_timestamp.clone())
+                    .flatten();
+            }
             let effective_input_context = response
                 .computed_effective_input_context
                 .unwrap_or_else(|| response.usage.effective_input_context());
@@ -428,9 +440,22 @@ impl SnapshotAccumulator {
                 // request identity; their request index is not trustworthy.
                 if !request_id_was_new || prior_occurrence.is_some() {
                     self.claude_context_curve_identity_complete = false;
+                    if let Some(money) = money.as_mut() {
+                        money.note_identity_gap();
+                    }
                 }
             } else {
                 self.claude_context_curve_identity_complete = false;
+                // Claude Code writes its own message (a stopped or failed turn)
+                // without an id and with every counter 0: nothing to count. Its
+                // slot keeps that 0 only for a line that states no usage.
+                let empty = response.usage.is_zero()
+                    && advisor.is_empty()
+                    && response.cache_slot.prompt_tokens == Some(0)
+                    && response.cache_slot.output_tokens == Some(0);
+                if let Some(money) = money.as_mut().filter(|_| !empty) {
+                    money.note_identity_gap();
+                }
                 // An id-less response is never a compaction size. Mark the
                 // compaction it sits just before or just after for the fold's
                 // local counters; the sizes themselves are unchanged.

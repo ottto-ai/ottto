@@ -3,7 +3,7 @@
 //! command split, Codex inner items and checkout-relative file names. Every id
 //! produced must be one the shared wire fixture allows.
 
-use super::shell::{classify_and_name, classify_shell, shown_programs, ShellClass, ShellSegment};
+use super::shell::{shell_output, ShellClass};
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -68,16 +68,10 @@ type Segment = (ShellClass, Vec<String>);
 
 fn segments(script: &str) -> Vec<Segment> {
     let cwd = Some(Path::new(WORKSPACE));
-    let found = classify_shell(script, cwd);
-    // The one-pass class and name equal the two passes.
-    assert_eq!(
-        classify_and_name(script, cwd),
-        (found.clone(), shown_programs(script)),
-        "{script}"
-    );
+    let found = shell_output(script, cwd).segments;
     found
         .into_iter()
-        .map(|ShellSegment { class, paths }| (class, paths))
+        .map(|part| (part.class, part.paths))
         .collect()
 }
 
@@ -246,13 +240,8 @@ fn shell_commands_split_into_output_segments() {
     let read = [&format!("{folder}/note1.md"), "note10.md"];
     assert_eq!(segments(&script), vec![(Read, paths(&read))]);
     // Without a session folder, relative paths stay as written.
-    assert_eq!(
-        classify_shell("cat ./a.md", None),
-        vec![ShellSegment {
-            class: Read,
-            paths: paths(&["a.md"])
-        }]
-    );
+    let read = shell_output("cat ./a.md", None).segments.remove(0);
+    assert_eq!((read.class, read.paths), (Read, paths(&["a.md"])));
     // Unbalanced quotes and huge commands still end.
     assert_eq!(segments("cat 'a.md").len(), 1);
     let long = "echo x && ".repeat(10_000);
@@ -295,13 +284,13 @@ fn claude_bash_output_splits_evenly_across_segments_and_files() {
         split(&read, 9),
         ["files_read/shell_read 9 /w/repo/src/a.rs"]
     );
-    // Repeated parts merge.
+    // Two programs of one kind are one kind.
     let git = claude_tool(
         &claude(),
         "Bash",
         &json!({"command": "git diff; git log -3"}),
     );
-    assert!(git.shares.is_empty());
+    assert_eq!(git.shares.len(), 2);
     assert_eq!(split(&git, 9), ["command_output/git 9 -"]);
     // Only writes: what it prints is errors.
     let write = claude_tool(
@@ -327,7 +316,7 @@ fn claude_bash_output_splits_evenly_across_segments_and_files() {
 }
 
 #[test]
-fn one_shell_pass_classifies_and_names_like_two() {
+fn a_named_bash_call_has_the_class_and_name_of_its_command() {
     let many = vec!["cat a"; 70].join("; ");
     let scripts = [
         "",
@@ -358,13 +347,6 @@ fn one_shell_pass_classifies_and_names_like_two() {
         &many,
     ];
     for script in scripts {
-        for cwd in [None, Some(Path::new(WORKSPACE)), Some(Path::new("/"))] {
-            assert_eq!(
-                classify_and_name(script, cwd),
-                (classify_shell(script, cwd), shown_programs(script)),
-                "{script} in {cwd:?}"
-            );
-        }
         let input = json!({ "command": script });
         assert_eq!(
             claude_bash_named(&claude(), &input),
@@ -382,8 +364,6 @@ fn one_shell_pass_classifies_and_names_like_two() {
             "{input}"
         );
     }
-    // Pinned apart from `shown_programs`, so a change to `rtk` stripping that
-    // both sides share still fails here.
     for (script, expected) in [
         ("rtk rtk git diff", "git diff"),
         ("rtk cat f", "cat"),
@@ -624,6 +604,7 @@ fn attachment(
         att_type,
         file_type,
         has_rendered: true,
+        from_session: false,
     }
 }
 
@@ -1147,22 +1128,13 @@ fn a_missing_or_unknown_sender_counts_as_before() {
     }
 }
 
-fn command<'a>(
-    cwd: Option<&'a str>,
-    command: &'a str,
-    parsed: &'a [ParsedCommand<'a>],
-    output_chars: u64,
-) -> InnerItem<'a> {
+fn command<'a>(cwd: Option<&'a str>, command: &'a str, output_chars: u64) -> InnerItem<'a> {
     InnerItem::Command {
         cwd,
         command,
-        parsed,
         output_chars,
+        output_lines: None,
     }
-}
-
-fn parsed<'a>(kind: &'a str, path: Option<&'a str>) -> ParsedCommand<'a> {
-    ParsedCommand { kind, path }
 }
 
 #[test]
@@ -1172,10 +1144,9 @@ fn codex_cells_split_across_inner_items() {
         Some("exec"),
         "await tools.exec_command({cmd: 'ls'})",
     );
-    let read = [parsed("read", Some("a.md"))];
     // Two items: output split by each item's output length.
     let items = [
-        command(Some("file:///w/repo"), "cat a.md", &read, 300),
+        command(Some("file:///w/repo"), "cat a.md", 300),
         InnerItem::Mcp {
             surface: None,
             server: "codex_apps",
@@ -1190,55 +1161,18 @@ fn codex_cells_split_across_inner_items() {
             "other_tools/addon 10 -"
         ]
     );
-    // Codex's own parse for reads and searches.
-    let search = [parsed("search", None), parsed("list_files", Some("src"))];
-    let items = [command(Some("/w/repo"), "rg x && ls src", &search, 10)];
+    let items = [command(Some("/w/repo"), "rg x && ls src", 10)];
     assert_eq!(
         cells(&codex_cell(&exec, &items, 8)),
         ["command_output/search 8 -"]
     );
-    let two = [
-        parsed("read", Some("a.md")),
-        parsed("read", Some("/abs/b.md")),
-    ];
-    let items = [command(Some("/w/repo/sub"), "cat a.md /abs/b.md", &two, 10)];
-    assert_eq!(
-        cells(&codex_cell(&exec, &items, 9)),
-        [
-            "files_read/shell_read 5 /w/repo/sub/a.md",
-            "files_read/shell_read 4 /abs/b.md"
-        ]
-    );
-    // Ours when Codex gave up on any part.
-    let unknown = [parsed("unknown", None)];
-    let items = [command(
-        Some("/w/repo"),
-        "nl -ba src/x.rs | sed -n 1,20p",
-        &unknown,
-        10,
-    )];
-    assert_eq!(
-        cells(&codex_cell(&exec, &items, 6)),
-        ["files_read/shell_read 6 /w/repo/src/x.rs"]
-    );
-    let mixed = [parsed("read", Some("a.md")), parsed("unknown", None)];
-    let items = [command(
-        Some("/w/repo"),
-        "cat a.md && git status",
-        &mixed,
-        10,
-    )];
+    let items = [command(Some("/w/repo"), "cat a.md && git status", 10)];
     assert_eq!(
         cells(&codex_cell(&exec, &items, 6)),
         [
             "files_read/shell_read 3 /w/repo/a.md",
             "command_output/git 3 -"
         ]
-    );
-    let items = [command(Some("/w/repo"), "cargo test", &[], 10)];
-    assert_eq!(
-        cells(&codex_cell(&exec, &items, 6)),
-        ["command_output/tests_builds 6 -"]
     );
     // Computer use by server name; web search items.
     let items = [
@@ -1772,14 +1706,8 @@ fn command_arrays_give_their_script() {
         (json!(["cat", "it's.md"]), vec!["/w/repo/it's.md"]),
     ] {
         let script = command_words_script(words.as_array().unwrap());
-        assert_eq!(
-            classify_shell(&script, Some(Path::new(WORKSPACE))),
-            vec![ShellSegment {
-                class: ShellClass::Read,
-                paths: paths(&expected)
-            }],
-            "{script}"
-        );
+        let read = (ShellClass::Read, paths(&expected));
+        assert_eq!(segments(&script), [read], "{script}");
     }
     let call = codex_call(
         &codex(),

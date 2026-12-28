@@ -39,56 +39,70 @@ pub fn redact_inline(input: &str) -> String {
     // non-empty token is the credential and must be redacted wholesale.
     let mut redact_next_token = false;
 
-    for token in input.split_whitespace() {
-        if prompt_tail_redacted {
-            continue;
-        }
+    for line in input.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut path_end = 0;
+        for (index, &token) in tokens.iter().enumerate() {
+            if prompt_tail_redacted {
+                break;
+            }
 
-        if redact_next_token {
-            // `Authorization: Bearer <token>` chains two labels before the
-            // value; keep stacking labels (and re-arm) until we reach the
-            // actual credential so we redact the value, not the `Bearer` word.
-            if is_auth_label(token) {
-                redacted.push(token.to_string());
+            if index >= path_end
+                && let Some(start) = local_path_start(token)
+            {
+                redacted.push("[path]".to_string());
+                path_end = index + local_path_tokens(&tokens[index..], start);
+            }
+            if index < path_end {
+                // A hidden token still decides about the ones after the path.
+                prompt_tail_redacted = looks_like_raw_prompt_assignment(token);
+                redact_next_token = is_auth_label(token);
                 continue;
             }
-            redact_next_token = false;
-            // Only redact the following token when it is actually credential-
-            // shaped. Auth-label words (`token`, `password`, `authorization`,
-            // ...) are extremely common in ordinary diagnostic prose, so blindly
-            // redacting the next word would corrupt legitimate output (e.g.
-            // `the token expired yesterday`). A real credential is either caught
-            // by `looks_like_secret` or is an opaque high-entropy token; plain
-            // English words after the label are emitted verbatim.
-            if looks_like_secret(token) || is_opaque_credential(token) {
+
+            if redact_next_token {
+                // `Authorization: Bearer <token>` chains two labels before the
+                // value; keep stacking labels (and re-arm) until we reach the
+                // actual credential so we redact the value, not the `Bearer` word.
+                if is_auth_label(token) {
+                    redacted.push(token.to_string());
+                    continue;
+                }
+                redact_next_token = false;
+                // Only redact the following token when it is actually credential-
+                // shaped. Auth-label words (`token`, `password`, `authorization`,
+                // ...) are extremely common in ordinary diagnostic prose, so blindly
+                // redacting the next word would corrupt legitimate output (e.g.
+                // `the token expired yesterday`). A real credential is either caught
+                // by `looks_like_secret` or is an opaque high-entropy token; plain
+                // English words after the label are emitted verbatim.
+                if looks_like_secret(token) || is_opaque_credential(token) {
+                    redacted.push("[REDACTED]".to_string());
+                } else {
+                    redacted.push(token.to_string());
+                }
+                continue;
+            }
+
+            // Account / machine / prompt classification must win for their own
+            // tokens before the generic secret fallback.
+            if looks_like_machine_identifier(token) {
+                redacted.push("[machine_id]".to_string());
+            } else if looks_like_account_identifier(token) {
+                redacted.push("[account_id]".to_string());
+            } else if looks_like_raw_prompt_assignment(token) {
+                redacted.push("[prompt]".to_string());
+                prompt_tail_redacted = true;
+            } else if looks_like_secret(token) {
                 redacted.push("[REDACTED]".to_string());
+            } else if is_auth_label(token) {
+                // A bare auth label (`Bearer`, `Authorization:`, `token`, ...)
+                // keeps its own text but marks the following value for redaction.
+                redacted.push(token.to_string());
+                redact_next_token = true;
             } else {
                 redacted.push(token.to_string());
             }
-            continue;
-        }
-
-        // Path / account / machine / prompt classification must win for their
-        // own tokens before the generic secret fallback so that, e.g.,
-        // `path=/Users/...` stays `[path]` rather than `[REDACTED]`.
-        if looks_like_local_path(token) {
-            redacted.push("[path]".to_string());
-        } else if looks_like_machine_identifier(token) {
-            redacted.push("[machine_id]".to_string());
-        } else if looks_like_account_identifier(token) {
-            redacted.push("[account_id]".to_string());
-        } else if looks_like_raw_prompt_assignment(token) {
-            redacted.push("[prompt]".to_string());
-            prompt_tail_redacted = true;
-        } else if looks_like_secret(token) {
-            redacted.push("[REDACTED]".to_string());
-        } else if is_auth_label(token) {
-            // A bare auth label (`Bearer`, `Authorization:`, `token`, ...)
-            // keeps its own text but marks the following value for redaction.
-            redacted.push(token.to_string());
-            redact_next_token = true;
-        } else {
-            redacted.push(token.to_string());
         }
     }
 
@@ -439,15 +453,50 @@ fn base64url_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
 }
 
-fn looks_like_local_path(token: &str) -> bool {
-    let normalized = trimmed_token(token);
-    let value = token_value(normalized);
-    let lower = value.to_ascii_lowercase();
-    ottto_protocol::path_roots::starts_with_home_root(&lower)
-        || lower.starts_with("/private/")
-        || lower.starts_with("~/")
-        || lower.starts_with("file:/")
-        || lower.starts_with("c:\\users\\")
+/// How many of `tokens` a local path takes that starts in the first one, at byte
+/// `start`. A path can hold spaces, so it goes on to the last token that ends
+/// with the quote or bracket opened right before it, else to the end of the
+/// line. That can also hide ordinary words after the path.
+fn local_path_tokens(tokens: &[&str], start: usize) -> usize {
+    let (before, path) = tokens[0].split_at(start);
+    let close = match before.chars().next_back() {
+        Some(quote @ ('"' | '\'' | '`')) => quote,
+        Some('(') => ')',
+        Some('[') => ']',
+        Some('{') => '}',
+        Some('<') => '>',
+        _ => return tokens.len(),
+    };
+    let closes = |token: &str| {
+        token
+            .trim_end_matches(|ch: char| ch != close && ch.is_ascii_punctuation())
+            .ends_with(close)
+    };
+    match tokens[1..].iter().rposition(|token| closes(token)) {
+        Some(last) => last + 2,
+        None if closes(path) => 1,
+        None => tokens.len(),
+    }
+}
+
+/// Where a local path starts in `token`. A letter or digit before it makes it
+/// the middle of something else, such as the `/users/` of a web address.
+fn local_path_start(token: &str) -> Option<usize> {
+    let lower = token.to_ascii_lowercase();
+    [
+        ottto_protocol::path_roots::users(),
+        ottto_protocol::path_roots::home(),
+        "/volumes/",
+        "/private/",
+        "~/",
+        "file:/",
+        "c:\\users\\",
+    ]
+    .iter()
+    .flat_map(|root| lower.match_indices(root))
+    .map(|(start, _)| start)
+    .filter(|&start| !lower[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+    .min()
 }
 
 fn looks_like_account_identifier(token: &str) -> bool {
@@ -614,13 +663,51 @@ mod tests {
     #[test]
     fn redacts_paths_account_ids_and_raw_prompt_inline() {
         let redacted = redact_inline(
-            "failed path=/Users/example/.codex/config.toml account=org_123 raw_prompt=explain my code",
+            "failed account=org_123 path=/Users/example/.codex/config.toml\nraw_prompt=explain my code",
         );
 
-        assert_eq!(redacted, "failed [path] [account_id] [prompt]");
+        assert_eq!(redacted, "failed [account_id] [path] [prompt]");
         assert!(!redacted.contains("/Users/example"));
         assert!(!redacted.contains("org_123"));
         assert!(!redacted.contains("explain my code"));
+    }
+
+    #[test]
+    fn redacts_paths_on_other_disks_and_paths_with_spaces() {
+        for (text, expected) in [
+            ("cannot read /Volumes/Work/plan.md", "cannot read [path]"),
+            (
+                "cannot read /Users/example/My Notes/plan.md\nnext line",
+                "cannot read [path] next line",
+            ),
+            (
+                r#"cannot read "/Users/example/My Notes/plan.md" (os error 2)"#,
+                "cannot read [path] (os error 2)",
+            ),
+            (
+                "cannot read '/Volumes/Work/Example's Notes/plan.md' twice",
+                "cannot read [path] twice",
+            ),
+            (
+                r#"{"detail":"cannot read /Users/example/My Notes/plan.md","code":"missing"}"#,
+                r#"{"code":"missing","detail":"cannot read [path]"}"#,
+            ),
+            // What stands inside or after a path is still checked.
+            ("/Users/example/a prompt=one\nprivate", "[path]"),
+            (
+                r#""/Users/example/a b" "token" s3ssion-Tok3n-42"#,
+                "[path] [REDACTED]",
+            ),
+            ("token s3ssion-/Users/example/a", "token [path]"),
+        ] {
+            assert_eq!(redact_inline(text), expected);
+        }
+    }
+
+    #[test]
+    fn preserves_words_that_only_resemble_a_path() {
+        let text = "GET https://api.example.com/v1/users/me failed: list volumes and/or retry";
+        assert_eq!(redact_inline(text), text);
     }
 
     #[test]

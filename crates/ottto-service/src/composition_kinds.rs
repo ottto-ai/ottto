@@ -361,22 +361,29 @@ pub(crate) struct CallShare {
     /// The add-on (MCP) tool behind the share, `server/tool`: a code cell's
     /// call names `exec`, not the add-on tools it ran.
     pub(crate) tool: Option<ToolKey>,
+    /// The program of a shell command behind the share, from the closed list.
+    pub(crate) command: Option<Box<str>>,
+    /// The most lines that program shows, where the command sets a limit.
+    pub(crate) lines: Option<u32>,
 }
 
 impl CallClass {
-    /// A class from its shares; equal (kind, part, file, tool) shares merge.
+    /// A class from its shares. Shares that differ in weight only merge. A
+    /// shell command's main share is its first, else the largest is.
     fn from_shares(tool: ToolKey, shares: Vec<CallShare>) -> Self {
         let mut merged: Vec<CallShare> = Vec::with_capacity(shares.len());
         for share in shares {
             match merged.iter_mut().find(|known| {
                 (known.kind, known.part, &known.file, &known.tool)
                     == (share.kind, share.part, &share.file, &share.tool)
+                    && (&known.command, known.lines) == (&share.command, share.lines)
             }) {
                 Some(known) => known.weight = known.weight.saturating_add(share.weight),
                 None => merged.push(share),
             }
         }
-        let largest = merged
+        let shell = merged.first().is_some_and(|share| share.command.is_some());
+        let largest = merged[..if shell { 1 } else { merged.len() }]
             .iter()
             .enumerate()
             .max_by(|(left_index, left), (right_index, right)| {
@@ -391,6 +398,8 @@ impl CallClass {
                 weight: 1,
                 file: None,
                 tool: None,
+                command: None,
+                lines: None,
             });
         Self {
             kind: largest.kind,
@@ -414,6 +423,8 @@ impl CallClass {
                 weight: 1,
                 file: self.file.clone(),
                 tool: None,
+                command: None,
+                lines: None,
             }]
         } else {
             self.shares.to_vec()
@@ -436,6 +447,20 @@ pub(crate) struct ClaudeAttachment<'a> {
     pub(crate) file_type: Option<&'a str>,
     /// The record carries the client's `rendered` text.
     pub(crate) has_rendered: bool,
+    /// Another session sent it, by the sender Claude Code writes beside it.
+    pub(crate) from_session: bool,
+}
+
+impl<'a> ClaudeAttachment<'a> {
+    pub(crate) fn of(att: &'a Value) -> Self {
+        let text = |value: &'a Value| value.as_str();
+        Self {
+            att_type: text(&att["type"]).unwrap_or(""),
+            file_type: text(&att["files"][0]["type"]).or_else(|| text(&att["commandMode"])),
+            has_rendered: att.get("rendered").is_some(),
+            from_session: att["origin"]["kind"] == CLAUDE_FROM_SESSION,
+        }
+    }
 }
 
 pub(crate) fn claude_attachment(ctx: &LineCtx, att: &ClaudeAttachment) -> Verdict {
@@ -544,13 +569,13 @@ impl Surface {
 pub(crate) enum InnerItem<'a> {
     /// `CommandExecution`. `cwd` as written (a `file://` prefix is fine);
     /// `command` is the script: for a `[shell, -lc, script]` array the last
-    /// element (see `command_words_script`); `output_chars` is the length of
-    /// `aggregated_output`.
+    /// element (see `command_words_script`); `output_chars` and `output_lines`
+    /// are the length of `aggregated_output`.
     Command {
         cwd: Option<&'a str>,
         command: &'a str,
-        parsed: &'a [ParsedCommand<'a>],
         output_chars: u64,
+        output_lines: Option<u64>,
     },
     /// `McpToolCall`; `output_chars` is the length of `result`.
     Mcp {
@@ -570,14 +595,6 @@ pub(crate) enum InnerItem<'a> {
 /// `[shell, -lc, script]`, else the words as one command, quoted where needed.
 pub(crate) fn command_words_script(words: &[Value]) -> String {
     v2::command_words_script(words)
-}
-
-/// One entry of Codex's own `parsed_cmd` (`read`, `search`, `list_files`,
-/// `unknown`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ParsedCommand<'a> {
-    pub(crate) kind: &'a str,
-    pub(crate) path: Option<&'a str>,
 }
 
 /// One share of a call output's tokens.
@@ -602,15 +619,17 @@ pub(crate) fn codex_cell(
     items: &[InnerItem],
     output_tokens: u64,
 ) -> Vec<CellShare> {
-    cell_parts(call, items, output_tokens, |_, _, _, _| {})
+    cell_parts(call, items, output_tokens, None, |_, _, _, _| {})
 }
 
 /// Report each contribution in item order before equal cells are joined.
-/// A repeated file still counts as a single read in the output.
+/// A repeated file still counts as a single read in the output. `lines` are
+/// the lines of an output without items.
 pub(crate) fn cell_parts(
     call: &CallClass,
     items: &[InnerItem],
     output_tokens: u64,
+    lines: Option<u64>,
     mut part: impl FnMut(usize, &CallShare, u64, bool),
 ) -> Vec<CellShare> {
     if call.part == Part::Unsplit {
@@ -623,8 +642,8 @@ pub(crate) fn cell_parts(
         }];
     }
     let mut cells: Vec<CellShare> = Vec::new();
-    let mut add = |index, shares: Vec<CallShare>, tokens: u64| {
-        let weights: Vec<u64> = shares.iter().map(|share| u64::from(share.weight)).collect();
+    let mut add = |index, shares: Vec<CallShare>, tokens: u64, lines| {
+        let weights = v2::line_weights(&shares, lines);
         for (share, tokens) in shares.into_iter().zip(split_tokens(tokens, &weights)) {
             let existing = cells.iter_mut().find(|cell| {
                 (cell.kind, cell.part, &cell.file, &cell.tool)
@@ -651,14 +670,14 @@ pub(crate) fn cell_parts(
         }
     };
     if items.is_empty() {
-        add(0, call.share_list(), output_tokens);
+        add(0, call.share_list(), output_tokens, lines);
     } else {
         for (i, (item, tokens)) in items
             .iter()
             .zip(codex_item_tokens(items, output_tokens))
             .enumerate()
         {
-            add(i, v2::item_shares(item), tokens);
+            add(i, v2::item_shares(item), tokens, item.output_lines());
         }
     }
     if cells.iter().any(|cell| cell.tokens > 0) {
@@ -679,13 +698,22 @@ pub(crate) fn codex_item_tokens(items: &[InnerItem], total: u64) -> Vec<u64> {
 }
 
 impl InnerItem<'_> {
-    pub(crate) fn class(&self, outer: &CallClass) -> CallClass {
+    /// The item's class and, for a shell command, the name of its main part.
+    pub(crate) fn class(&self, outer: &CallClass) -> (CallClass, Option<Box<str>>) {
         let shares = v2::item_shares(self);
         let tool = shares
             .first()
             .and_then(|s| s.tool.as_ref())
             .unwrap_or(&outer.tool);
-        CallClass::from_shares(tool.clone(), shares)
+        let command = shares.first().and_then(|share| share.command.clone());
+        (CallClass::from_shares(tool.clone(), shares), command)
+    }
+
+    pub(crate) fn output_lines(&self) -> Option<u64> {
+        match *self {
+            InnerItem::Command { output_lines, .. } => output_lines,
+            _ => None,
+        }
     }
 
     fn output_chars(&self) -> u64 {
@@ -700,6 +728,7 @@ impl InnerItem<'_> {
 
 /// One proportional split, shared with the window counter.
 pub(crate) use crate::context_counter::split_tokens;
+pub(crate) use v2::line_weights;
 
 /// An event's payload type, or `compacted` for a rollout checkpoint.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {

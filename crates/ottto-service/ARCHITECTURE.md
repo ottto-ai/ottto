@@ -74,6 +74,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   from the saved offset, is the normal mode, so bytes read track bytes appended. A Full read has a
   named cause (new or replaced file, missing or invalid saved result, a real edit) and is counted
   by cause. Re-reading unchanged content that was already uploaded is treated as a bug.
+  Separately, after selection and ownership checks, the Claude upload can consult
+  the same root file for [cache conditions](../../docs/cache-observations-v1.md)
+  on outgoing rows. This bounded lookup never advances a checkpoint.
   Forced Claude twins with a current, verified, loss-free census may use the same validated Tail
   loader. They still provide no copy proof or body-binding authority. When the loader holds,
   they read natively on their holder's page. Exact/Empty growth can lose
@@ -368,8 +371,8 @@ compaction, which can stop the sync of other sessions too.
 
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
-time the item is built, from the requests the cache detector already reads, less those the money
-fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+time the item is built, from the requests the cache detector already reads (a response with no
+tokens is never one), less a copy the money fold set aside; each request is keyed by its money hour,
 model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
 cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
 before the first write or when it wrote both buckets), pause since the previous counted request
@@ -381,7 +384,10 @@ read on from its saved place, does not withhold it. A request the money fold set
 out, also when its owner is outside the batch. Nothing is stored. The list sits outside the
 session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
-silent, and the schema version changes with any counting rule.
+silent, and the schema version changes with any counting rule. Two responses with one request id,
+or a response without an id, make it partial. A response without an id whose counters are all
+present and 0 (Claude Code's own message after a stopped or failed turn) does not: it has nothing
+to count.
 
 **Context size counts.** The optional session member `context_size_counts` uses the same
 owned Claude Code requests as the pause list. It requires complete coverage of billed
@@ -390,7 +396,7 @@ billed prefix, reads, writes by lifetime and output summed by hour, model, price
 and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
 omits the member: those tokens are billed under another model and prompt. Codex requires a single file with
 one unique timed slot per fully admitted native request, no pending or published UI
-fallback, one emitted model and price bucket per hour and exact agreement with each
+fallback (a totals line written again with nothing new is none), one emitted model and price bucket per hour and exact agreement with each
 hour's usage. Its prompt includes cached tokens and the billing column implies no
 cache lifetime. Joined files omit the member.
 
@@ -1288,10 +1294,20 @@ This selection changes no saved counts.
 
 When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
 22-column day carry two more columns, the last: how many of the row's tool
-results were above 5,000 tokens, and their tokens. A result divided over
-several commands is tested per command. A size is the reader's estimate when
+results were above 5,000 tokens, and their tokens. The output of a command line
+is tested as a whole: the count is on the main program's row, and each row has
+its own tokens. A size is the reader's estimate when
 the result arrives, and it is credited to the request that carries the result.
 A day partly counted by an earlier build goes without the two columns.
+
+A command line has a row for each kind of work and program. The programs share
+its output by the lines each can print (`head -20`, `sed -n '1,60p'`); those
+without a limit share the rest. The main program has the largest limit, 20
+lines without one, and the first in the line when equal. The call, its status
+and an image are on its row. Loops, groups and `$( )` have equal parts and one
+row for each kind. When the hint's `session_days_extra_calls_ok` is true too, a
+last column counts the commands in which a row's program ran beside the main
+one. A day partly counted by an earlier build goes without it.
 
 For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The

@@ -51,7 +51,8 @@ const MEMORY: Key = Key::Start(YourSetup, Kind::Memory, None);
 const SUMMARY: Key = Key::Start(Summary, Kind::Summary, None);
 const KEPT_MESSAGES: Key = Key::Start(ConversationKept, Kind::KeptMessages, None);
 
-/// Each starts a section at the start of its first line, in any order.
+/// Each starts a section at the start of its first line, in any order and as
+/// often as it occurs: after a compaction a text can hold two lists of a kind.
 const SECTIONS: [(&str, Section); 7] = [
     ("# Environment", Section::System),
     ("The following deferred tools", Section::Fields(Att::Listed)),
@@ -524,18 +525,13 @@ impl Waiting {
     }
 
     fn attachment(&mut self, at: At, line: &LogLine, att: &Value, ctx: &LineCtx) {
-        let att_type = att["type"].as_str().unwrap_or("");
-        let facts = ClaudeAttachment {
-            att_type,
-            file_type: att["files"][0]["type"]
-                .as_str()
-                .or_else(|| att["commandMode"].as_str()),
-            has_rendered: att.get("rendered").is_some(),
-        };
+        let facts = ClaudeAttachment::of(att);
         let Verdict::Count { part, .. } = kinds::claude_attachment(&later(ctx), &facts) else {
             return;
         };
-        let fields = ATTACHMENTS.iter().position(|(name, _)| *name == att_type);
+        let fields = ATTACHMENTS
+            .iter()
+            .position(|(name, _)| *name == facts.att_type);
         if let Some(index) = fields {
             self.latest[index] = Some(at);
         }
@@ -929,23 +925,18 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
     }
 
-    /// A hook wins even on a header's first line, which still consumes
-    /// that header. Keep adjacent sections separate for counting.
+    /// A hook wins even on a header's first line. Keep adjacent sections
+    /// separate for counting.
     fn system_text(&mut self, text: &str) -> Option<()> {
-        let mut seen = [false; SECTIONS.len()];
         let (mut from, mut section) = (0, Section::System);
         let mut start = 0;
         for line in text.split_inclusive('\n') {
-            let mut next = None;
-            for (seen, (header, kind)) in seen.iter_mut().zip(SECTIONS) {
-                if !*seen && line.starts_with(header) {
-                    *seen = true;
-                    next = Some(kind);
-                }
-            }
-            if line.contains(HOOK_LINE) {
-                next = Some(Section::Hooks);
-            }
+            let header = SECTIONS.iter().find(|(header, _)| line.starts_with(header));
+            let next = if line.contains(HOOK_LINE) {
+                Some(Section::Hooks)
+            } else {
+                header.map(|(_, kind)| *kind)
+            };
             if let Some(next) = next {
                 self.section(section, &text[from..start])?;
                 (from, section) = (start, next);

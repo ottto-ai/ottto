@@ -79,7 +79,7 @@ pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells, RowEnd<'a>);
 enum RowEnd<'a> {
     OptionalImages,
     Images,
-    Typed(&'a TypeCells, Option<&'a LargeCells>),
+    Typed(&'a TypeCells, Option<&'a LargeCells>, Option<u64>),
 }
 
 impl Serialize for WireRow<'_> {
@@ -88,7 +88,9 @@ impl Serialize for WireRow<'_> {
         let width = match end {
             RowEnd::OptionalImages => 16 + usize::from(cells[IMAGES] != 0),
             RowEnd::Images => 17,
-            RowEnd::Typed(_, large) => 22 + large.map_or(0, |cells| cells.len()),
+            RowEnd::Typed(_, large, extra) => {
+                22 + large.map_or(0, |cells| cells.len()) + usize::from(extra.is_some())
+            }
         };
         let mut row = serializer.serialize_tuple(width)?;
         row.serialize_element(part)?;
@@ -104,8 +106,9 @@ impl Serialize for WireRow<'_> {
         if width >= 17 {
             row.serialize_element(&cells[IMAGES])?;
         }
-        if let RowEnd::Typed(types, large) = end {
-            for &count in types.iter().chain(large.into_iter().flatten()) {
+        if let RowEnd::Typed(types, large, extra) = end {
+            let ends = large.into_iter().flatten().chain(&extra);
+            for &count in types.iter().chain(ends) {
                 // The receiver stores signed counts. Never truncate a measured total.
                 let count = i64::try_from(count).map_err(serde::ser::Error::custom)?;
                 row.serialize_element(&count)?;
@@ -124,7 +127,7 @@ const OUTPUT: usize = 4;
 /// Of a row's results: how many are larger than [`LARGE_OUTPUT`], and their
 /// tokens. Sizes are estimates made when a result arrives.
 pub(crate) type LargeCells = [u64; 2];
-/// Tokens above which one result, or one command's share of it, is large.
+/// Tokens above which one result, or one command's output in it, is large.
 const LARGE_OUTPUT: u64 = 5000;
 
 /// The rules tokens are counted by type under. Raise it when numbers counted
@@ -279,6 +282,10 @@ pub(crate) struct DaySums {
     /// build counted part of the day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) large: Option<Windows<LargeCells>>,
+    /// Commands a row's program ran in beside the one the call counts under.
+    /// None when an earlier build counted part of the day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extra_calls: Option<Windows<u64>>,
 }
 
 /// Path in the repository, file type, reads and estimated tokens. Without a
@@ -305,6 +312,7 @@ impl Default for DaySums {
             files: None,
             file_costs: Some(files::Costs::default()),
             large: Some(Vec::new()),
+            extra_calls: Some(Vec::new()),
         }
     }
 }
@@ -455,6 +463,11 @@ impl DaySums {
                 hidden(model);
             }
         }
+        for (_, rows) in self.extra_calls.iter_mut().flatten() {
+            for (_, model, _) in rows {
+                hidden(model);
+            }
+        }
         for (_, model, _) in self.wake_ups.iter_mut().flatten() {
             hidden(model);
         }
@@ -476,6 +489,12 @@ impl DaySums {
             for (sum, by) in mine.iter_mut().zip(more) {
                 bump(sum, *by);
             }
+        }
+    }
+
+    fn add_extra_calls(&mut self, window: i64, key: &Key, model: &Model, more: u64) {
+        if let Some(list) = &mut self.extra_calls {
+            bump(keyed(list, window, key, model), more);
         }
     }
 
@@ -550,6 +569,15 @@ impl DaySums {
         } else {
             self.large = None;
         }
+        if let Some(list) = &more.extra_calls {
+            for (window, rows) in list {
+                for (k, model, commands) in rows {
+                    self.add_extra_calls(*window, &key(k), model, *commands);
+                }
+            }
+        } else {
+            self.extra_calls = None;
+        }
         // Days counted under two rule numbers are counted under neither.
         if self.type_rules != more.type_rules {
             self.type_rules = 0;
@@ -606,13 +634,17 @@ impl DaySums {
 
     /// Join the projected lists in wire order. A reply can have only output,
     /// and a call can have no charged tokens. Both belong to their own window.
-    /// `large`: with the large results, when the whole day counted them.
-    pub(crate) fn column_rows(&self, large: bool) -> Vec<WireRow<'_>> {
+    /// `large`, `extra_calls`: with those numbers, when the whole day counted them.
+    pub(crate) fn column_rows(&self, large: bool, extra_calls: bool) -> Vec<WireRow<'_>> {
         if !self.sends_types() {
             return self.ordinary_rows(RowEnd::Images);
         }
-        const NONE: (&Cells, &TypeCells, &LargeCells) = (&[0; 11], &[0; 5], &[0; 2]);
+        const NONE: (&Cells, &TypeCells, &LargeCells, u64) = (&[0; 11], &[0; 5], &[0; 2], 0);
         let large = self.large.as_ref().filter(|_| large);
+        let extra = self
+            .extra_calls
+            .as_ref()
+            .filter(|_| extra_calls && large.is_some());
         let mut rows = BTreeMap::new();
         for (window, items) in &self.windows {
             for (key, model, cells) in items {
@@ -633,9 +665,14 @@ impl DaySums {
                 rows.entry((*window, key, model)).or_insert(NONE).2 = cells;
             }
         }
+        for (window, items) in extra.into_iter().flatten() {
+            for (key, model, commands) in items {
+                rows.entry((*window, key, model)).or_insert(NONE).3 = *commands;
+            }
+        }
         rows.into_iter()
-            .map(|((window, key, model), (cells, types, pair))| {
-                let end = RowEnd::Typed(types, large.map(|_| pair));
+            .map(|((window, key, model), (cells, types, pair, commands))| {
+                let end = RowEnd::Typed(types, large.map(|_| pair), extra.map(|_| commands));
                 WireRow(window, key, model, cells, end)
             })
             .collect()
@@ -659,6 +696,7 @@ impl DaySums {
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
             + self.large.as_ref().map_or(0, rows_heap)
+            + self.extra_calls.as_ref().map_or(0, rows_heap)
             + self.starts.capacity() * size_of::<StartCuts>()
             + (self.starts.iter())
                 .map(|start| start.1.as_deref().map_or(0, str::len))
@@ -751,6 +789,48 @@ struct Row {
     l: LargeCells,
 }
 
+/// One row's share of a result: its length, split weight and estimated tokens,
+/// and those of the whole output the share is a part of.
+pub(crate) struct ResultShare {
+    pub(crate) key: Key,
+    pub(crate) length: u64,
+    pub(crate) weight: u64,
+    pub(crate) tokens: u64,
+    pub(crate) whole: u64,
+    /// The output's main row, which counts it when it is large.
+    pub(crate) main: bool,
+    pub(crate) files: Option<files::ResultFiles>,
+}
+
+impl From<(Key, u64)> for ResultShare {
+    fn from((key, length): (Key, u64)) -> Self {
+        Self {
+            key,
+            length,
+            weight: length,
+            tokens: length,
+            whole: length,
+            main: true,
+            files: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<(Key, u64, u64, u64, Option<files::ResultFiles>)> for ResultShare {
+    fn from(
+        (key, length, weight, tokens, files): (Key, u64, u64, u64, Option<files::ResultFiles>),
+    ) -> Self {
+        Self {
+            weight,
+            tokens,
+            whole: tokens,
+            files,
+            ..(key, length).into()
+        }
+    }
+}
+
 /// A key's calls that brought no text: calls, failed and unknown not yet
 /// credited, and whether one was credited.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -758,6 +838,19 @@ struct Apart {
     k: Key,
     held: [u64; 3],
     called: bool,
+    /// Commands its program ran in beside the main one, not yet credited.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    x: u64,
+}
+
+fn apart<'a>(calls: &'a mut Vec<Apart>, key: &Key) -> &'a mut Apart {
+    let new = || Apart {
+        k: key.clone(),
+        held: [0; 3],
+        called: false,
+        x: 0,
+    };
+    slot(calls, |entry| entry.k == *key, new)
 }
 
 fn no_large(l: &LargeCells) -> bool {
@@ -857,8 +950,8 @@ impl std::fmt::Debug for Held {
     }
 }
 
-fn is_zero(held: &[u64; 6]) -> bool {
-    *held == [0; 6]
+fn is_zero<T: Default + PartialEq>(held: &T) -> bool {
+    *held == T::default()
 }
 
 fn is_unset(split: &[Option<u64>; 4]) -> bool {
@@ -1619,18 +1712,15 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
-        let shares = shares
-            .into_iter()
-            .map(|(key, len)| (key, len, len, len, None));
+        let shares = shares.into_iter().map(ResultShare::from);
         self.tool_result_weighted(call, shares, status, hidden, whole, images);
     }
 
-    /// A share carries its key, length, split weight, estimated tokens and file shares.
     /// No status: the call was counted apart, the rest stays with the first share.
     pub(crate) fn tool_result_weighted(
         &mut self,
         call: Option<Key>,
-        shares: impl IntoIterator<Item = (Key, u64, u64, u64, Option<files::ResultFiles>)>,
+        shares: impl IntoIterator<Item = ResultShare>,
         status: impl Into<Option<CallStatus>>,
         hidden: Option<u64>,
         whole: bool,
@@ -1640,17 +1730,18 @@ impl Window {
         self.items[WAITING] += 1;
         let mut first = None;
         let mut waiting = Vec::new();
-        for (key, length, weight, tokens, files) in shares {
-            let index = self.index(key);
-            if let Some(files) = files {
+        for share in shares {
+            let index = self.index(share.key);
+            if let Some(files) = share.files {
                 waiting.extend(self.bind_files(index, files));
             }
-            self.hold(index, length, weight, WAITING);
+            self.hold(index, share.length, share.weight, WAITING);
             first.get_or_insert(index);
-            if tokens > LARGE_OUTPUT {
-                let [count, sum] = &mut self.rows[index].l;
-                bump(count, 1);
-                bump(sum, tokens);
+            let row = &mut self.rows[index];
+            if share.whole > LARGE_OUTPUT {
+                let [count, sum] = &mut row.l;
+                bump(count, u64::from(share.main));
+                bump(sum, share.tokens);
             }
         }
         self.marks.admit(waiting);
@@ -1672,17 +1763,17 @@ impl Window {
 
     /// One call of `key`, whatever result its text is in.
     pub(crate) fn call(&mut self, key: Key, status: CallStatus) {
-        let new = || Apart {
-            k: key.clone(),
-            held: [0; 3],
-            called: false,
-        };
-        let entry = slot(&mut self.calls, |entry| entry.k == key, new);
+        let entry = apart(&mut self.calls, &key);
         let failed = u64::from(status == CallStatus::Failed);
         let unknown = u64::from(status == CallStatus::Unknown);
         for (held, by) in entry.held.iter_mut().zip([1, failed, unknown]) {
             bump(held, by);
         }
+    }
+
+    /// One command in which the program of `key` ran beside the main one.
+    pub(crate) fn beside(&mut self, key: &Key) {
+        bump(&mut apart(&mut self.calls, key).x, 1);
     }
 
     /// Keep each raw definition until compaction. A checkpoint without hashes
@@ -1719,14 +1810,9 @@ impl Window {
             row.k = key(&row.k);
         }
         for entry in take(&mut self.calls) {
-            let k = key(&entry.k);
-            let new = || Apart {
-                k: k.clone(),
-                held: [0; 3],
-                called: false,
-            };
-            let kept = slot(&mut self.calls, |kept| kept.k == k, new);
+            let kept = apart(&mut self.calls, &key(&entry.k));
             kept.called |= entry.called;
+            bump(&mut kept.x, entry.x);
             for (held, by) in kept.held.iter_mut().zip(entry.held) {
                 bump(held, by);
             }
@@ -1744,6 +1830,10 @@ impl Window {
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
         for entry in &mut self.calls {
+            if entry.x > 0 {
+                let today = day_sums(&mut self.out, self.day);
+                today.add_extra_calls(self.start, &entry.k, &self.model, take(&mut entry.x));
+            }
             let [calls, failed, unknown] = take(&mut entry.held);
             if calls == 0 {
                 continue;

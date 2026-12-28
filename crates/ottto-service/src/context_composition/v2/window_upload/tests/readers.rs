@@ -1,6 +1,7 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod calls;
 mod command_lists;
+mod command_split;
 mod content;
 mod files;
 mod large_outputs;
@@ -758,6 +759,37 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     assert_eq!(row(&r, "background_reports").2[2], 64);
 }
 
+/// [behaviour] The sender Claude Code writes decides the row, as for a message
+/// between turns, and never the text: a person can quote another session.
+#[test]
+fn a_message_that_came_while_the_agent_worked_goes_by_its_sender() {
+    let quoted = "<cross-session-message from=\"a\">status?</cross-session-message>";
+    for (origin, mode, text, part) in [
+        (json!({"kind":"peer"}), "prompt", "status?", "by_agent"),
+        (json!({"kind":"peer"}), "prompt", quoted, "by_agent"),
+        (json!({"kind":"human"}), "prompt", "status?", "by_you"),
+        (json!({"kind":"human"}), "prompt", quoted, "by_you"),
+        (Value::Null, "prompt", quoted, "by_you"),
+        (json!({"kind":"new"}), "prompt", quoted, "by_you"),
+        (
+            json!({"kind":"task-notification"}),
+            "task-notification",
+            "done",
+            "background_reports",
+        ),
+    ] {
+        let queued = json!({"type":"attachment","attachment":{"type":"queued_command",
+            "commandMode":mode,"origin":origin,"prompt":text}});
+        let sums = finish_claude([reply("one", 10), queued, reply("two", 110)]);
+        // All the growth is on that row. The first request has the other 10.
+        assert_eq!(
+            (row(&sums, part).2[1], cell_sum(&sums, 1)),
+            (100, 110),
+            "{part}"
+        );
+    }
+}
+
 #[test]
 fn queued_prompt_scales_only_the_combined_image_tokens_when_sharing_growth() {
     let mut first = reply("one", 10);
@@ -1436,7 +1468,7 @@ fn codex_compaction_counts_classified_images_once() {
 }
 
 #[test]
-fn codex_no_inner_items_keeps_combined_names_across_resume() {
+fn codex_no_inner_items_keeps_its_programs_across_resume() {
     let script = "git status --short && rg private_pattern";
     for payload in [
         json!({"type":"function_call","name":"exec_command","call_id":"id","arguments":json!({"cmd":script}).to_string()}),
@@ -1448,17 +1480,22 @@ fn codex_no_inner_items_keeps_combined_names_across_resume() {
             cell_output(3, "id", &["matches"]),
             usage(4, 2, 220, 0, 0),
         ];
-        let masked = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
-        for part in ["tool_call_text", "git + search"] {
-            assert_eq!(
-                row(&masked, part).0 .2.as_deref(),
-                Some("git status + other")
-            );
-        }
+        let hidden = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
         let r = codex_days(lines);
-        let (key, _, cells) = row(&r, "git + search");
-        assert_eq!(key.2.as_deref(), Some("git status + other"));
-        assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));
+        for day in [&hidden, &r] {
+            for (part, name) in [
+                ("tool_call_text", "git status"),
+                ("git", "git status"),
+                ("search", "rg"),
+            ] {
+                assert_eq!(row(day, part).0 .2.as_deref(), Some(name));
+            }
+        }
+        // The first program has the call. Both share the 110 tokens, so
+        // neither has any measured on its own.
+        let (git, search) = (row(&r, "git").2, row(&r, "search").2);
+        assert_eq!((git[0], git[1], git[9]), (1, 55, 0));
+        assert_eq!((search[0], search[1], search[9]), (0, 55, 0));
         assert!(!json!(r.wire_rows()).to_string().contains("private_pattern"));
     }
 }
@@ -1468,7 +1505,7 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let r = codex_days([
         cell(1, "c1"),
         usage(2, 1, 100, 10, 0),
-        inner(3, command("rg needle", "yes")),
+        inner(3, command("rg needle; git status", "yes")),
         inner(
             3,
             json!({"type":"McpToolCall","server":"computer_use","tool":"screenshot","status":"completed"}),
@@ -1482,6 +1519,13 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let (key, _, cells) = row(&r, "screenshots");
     assert_eq!(key.1.as_deref(), Some("computer_use/screenshot"));
     assert_eq!((cells[0], cells[10]), (1, 1));
+    // The command has no call here, so neither have its other programs.
+    assert_eq!(cell_sum(&r, 0), 1);
+    assert!(r
+        .extra_calls
+        .iter()
+        .flatten()
+        .all(|(_, rows)| rows.is_empty()));
 }
 
 #[test]

@@ -33,7 +33,7 @@ fn result(w: &mut Window, names: &[&str], weight: u64, enabled: bool) {
     });
     w.tool_result_weighted(
         None,
-        [(key(), weight, weight, weight, result)],
+        [(key(), weight, weight, weight, result).into()],
         CallStatus::Ok,
         None,
         false,

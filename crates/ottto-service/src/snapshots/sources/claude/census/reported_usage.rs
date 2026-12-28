@@ -291,9 +291,8 @@ fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
 }
 
 /// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
-/// requests its cache rows read, less those the money fold does not count (a
-/// set-aside copy, zero usage), keyed by each one's money hour, model and
-/// context bucket. A request whose money key the cells cannot take is left
+/// requests its cache rows read (none has zero usage), less a copy the money
+/// fold set aside, keyed by each one's money hour, model and context bucket. A request whose money key the cells cannot take is left
 /// out and makes the list partial. None without a money fold.
 fn claude_request_counts(
     item: &SnapshotItem,
@@ -307,8 +306,7 @@ fn claude_request_counts(
             None,
         ));
     };
-    let mut complete =
-        item.claude_context_curve_identity_complete && fold.entity.resolver_conflicts == 0;
+    let mut complete = !fold.has_identity_gap() && fold.entity.resolver_conflicts == 0;
     let mut rows = Vec::new();
     let mut previous: Option<&OwnedRequest> = None;
     let mut previous_sequence = None;
@@ -317,11 +315,16 @@ fn claude_request_counts(
         .then_some(0u64);
     let markers = &item.claude_context_curve_boundaries;
     for request in owned {
-        let Some(occurrence) = item.claude_usage_occurrences.get(&request.slot.request_ref) else {
+        // An empty occurrence is another response that repeats this id.
+        let Some(occurrence) = item
+            .claude_usage_occurrences
+            .get(&request.slot.request_ref)
+            .filter(|occurrence| !occurrence.usage.is_zero())
+        else {
             complete = false;
             continue;
         };
-        if fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero() {
+        if fold.is_skipped(occurrence.sequence) {
             continue;
         }
         // An attached telemetry row may supply the money row's model; the
