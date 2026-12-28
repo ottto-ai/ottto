@@ -435,8 +435,8 @@ impl SnapshotAccumulator {
             } else {
                 self.claude_context_curve_identity_complete = false;
                 // Claude Code writes its own message (a stopped or failed turn)
-                // without an id and with every counter 0: nothing to count. A
-                // missing counter or an advisor part is no such proof.
+                // without an id and with every counter 0: nothing to count. Its
+                // slot keeps that 0 only for a line that states no usage.
                 let empty = response.usage.is_zero()
                     && advisor.is_empty()
                     && response.cache_slot.prompt_tokens == Some(0)

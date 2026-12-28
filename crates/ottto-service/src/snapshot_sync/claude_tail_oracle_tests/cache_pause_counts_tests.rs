@@ -1175,51 +1175,69 @@ fn a_request_id_billed_once_and_set_aside_once_keeps_its_row() {
 
 /// [regress] Claude Code's own message has no request id and no tokens: the
 /// session keeps complete counts, read cold or on from its saved place. One
-/// token, a missing counter or an advisor part without an id does not.
+/// token, a missing or unreadable counter, or an advisor part does not.
 #[test]
 fn a_message_without_id_and_tokens_keeps_the_counts_complete() {
+    let own = {
+        let line = usage_line(ROOT, "x", "2026-08-02T07:01:00Z", "<synthetic>", [0; 5]);
+        let mut line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        line.as_object_mut().unwrap().remove("requestId");
+        line["message"]["usage"]["iterations"] = serde_json::Value::Null;
+        line
+    };
+    let with = |field: &str, value: serde_json::Value| {
+        let mut line = own.clone();
+        line["message"]["usage"][field] = value;
+        Some(line)
+    };
+    let missing = {
+        let mut line = own.clone();
+        let usage = line["message"]["usage"].as_object_mut().unwrap();
+        usage.remove("cache_read_input_tokens");
+        Some(line)
+    };
+    let call = |kind: &str, input: serde_json::Value| {
+        json!([{"type":kind, "model":HAIKU_5_5, "input_tokens":input, "output_tokens":0}])
+    };
+    let cases = [
+        ("none", None, true),
+        ("empty", Some(own.clone()), true),
+        ("token", with("output_tokens", json!(1)), false),
+        ("missing", missing, false),
+        ("call", with("iterations", call("message", json!("bad"))), false),
+        ("advisor", with("iterations", call("advisor_message", json!(7))), false),
+        (
+            "split",
+            with("cache_creation", json!({"ephemeral_1h_input_tokens":"bad"})),
+            false,
+        ),
+    ];
     with_e2(|| {
-        let requests = cached_line("r1", AT, 90_000) + &cached_line("r2", "2026-08-02T07:02:00Z", 0);
-        let plain = {
-            let mut c = corpus("counts-no-empty-line");
-            c.root(ROOT, &requests);
-            let page = page(&c, ScanIndex::default(), 100, false);
-            (counts(&page, ROOT), sizes(&page, ROOT))
-        };
-        assert_eq!(plain.0["coverage"], "complete");
-        let own = |change: &dyn Fn(&mut serde_json::Value)| {
-            let line = usage_line(ROOT, "x", "2026-08-02T07:01:00Z", "<synthetic>", [0; 5]);
-            let mut line: serde_json::Value = serde_json::from_str(&line).unwrap();
-            line.as_object_mut().unwrap().remove("requestId");
-            change(&mut line);
-            line.to_string() + "\n"
-        };
-        let read = |name: &str, own: &str| {
-            let mut c = corpus(name);
-            let path = c.root(ROOT, &(cached_line("r1", AT, 90_000) + own));
-            let first = page(&c, ScanIndex::default(), 100, false);
+        let mut plain = None;
+        for (name, own, complete) in cases {
+            let mut c = corpus(&format!("counts-own-message-{name}"));
+            let own = own.map(|line| format!("{line}\n")).unwrap_or_default();
+            let path = c.root(ROOT, &(cached_line("r1", AT, 90_000) + &own));
+            let (session, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &c.base.join("state"),
+            );
+            let prior = commit(&session, page(&c, index, 100, true));
             append(&path, &cached_line("r2", "2026-08-02T07:02:00Z", 0));
             let cold = page(&c, ScanIndex::default(), 100, false);
-            let on = hinted(&c, first.index, 100, true, &[path]);
-            [cold, on]
-        };
-        for page in read("counts-empty-line", &own(&|_| {})) {
-            assert_eq!((counts(&page, ROOT), sizes(&page, ROOT)), plain);
-        }
-        let advisor = json!([{"type":"advisor_message", "model":HAIKU_5_5, "input_tokens":7,
-            "output_tokens":1, "cache_read_input_tokens":0, "cache_creation_input_tokens":0}]);
-        let changes: [(&str, &dyn Fn(&mut serde_json::Value)); 3] = [
-            ("token", &|line| line["message"]["usage"]["output_tokens"] = json!(1)),
-            ("missing", &|line| {
-                let usage = line["message"]["usage"].as_object_mut().unwrap();
-                usage.remove("cache_read_input_tokens");
-            }),
-            ("advisor", &|line| line["message"]["usage"]["iterations"] = advisor.clone()),
-        ];
-        for (name, change) in changes {
-            for page in read(&format!("counts-own-{name}"), &own(change)) {
-                assert_eq!(counts(&page, ROOT)["coverage"], "partial", "{name}");
-                assert!(body(&page, ROOT).unwrap().context_size_counts.is_none(), "{name}");
+            let on = hinted(&c, prior, 100, true, &[path]);
+            assert!(on.modes.0 == 0 && on.modes.1 > 0, "{name}: read on");
+            for page in [cold, on] {
+                let coverage = &counts(&page, ROOT)["coverage"];
+                if !complete {
+                    assert_eq!(coverage, "partial", "{name}");
+                    assert!(body(&page, ROOT).unwrap().context_size_counts.is_none());
+                    continue;
+                }
+                assert_eq!(coverage, "complete", "{name}");
+                let read = (counts(&page, ROOT), sizes(&page, ROOT));
+                assert_eq!(plain.get_or_insert(read.clone()), &read, "{name}");
             }
         }
     });

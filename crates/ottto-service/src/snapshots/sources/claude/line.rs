@@ -342,6 +342,32 @@ pub(in crate::snapshots) fn claude_code_effective_input_context(root: &Value) ->
         )
 }
 
+/// A usage object that states no usage: the four flat counters are present
+/// and 0, and there is no per-call entry and no split write that could hold
+/// more. A value that cannot be read is no 0.
+fn claude_code_states_no_usage(usage: &Value) -> bool {
+    let empty_split = |split: &Value| {
+        split.is_null()
+            || split
+                .as_object()
+                .is_some_and(|parts| parts.values().all(|part| part.as_u64() == Some(0)))
+    };
+    [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .all(|name| usage.get(name).and_then(Value::as_u64) == Some(0))
+        && usage
+            .get("iterations")
+            .is_none_or(|calls| calls.is_null() || calls.as_array().is_some_and(Vec::is_empty))
+        && usage.get("cache_creation").is_none_or(empty_split)
+}
+
+/// A response without a request id is never a cache request: its slot only
+/// says whether the line states no usage (an output counter of 0).
 pub(in crate::snapshots) fn claude_cache_request_slot(
     value: &Value,
     model: Option<String>,
@@ -357,10 +383,11 @@ pub(in crate::snapshots) fn claude_cache_request_slot(
     let uncached = field("input_tokens");
     let read = field("cache_read_input_tokens");
     let write = field("cache_creation_input_tokens");
+    let request_ref = string_at(value, &["requestId"])
+        .or_else(|| string_at(value, &["request_id"]))
+        .unwrap_or_default();
+    let has_request_id = !request_ref.is_empty();
     RequestSlot {
-        request_ref: string_at(value, &["requestId"])
-            .or_else(|| string_at(value, &["request_id"]))
-            .unwrap_or_default(),
         occurred_at: timestamp.unwrap_or_default(),
         model,
         effort,
@@ -371,7 +398,9 @@ pub(in crate::snapshots) fn claude_cache_request_slot(
         cache_read_tokens: read,
         cache_creation_tokens: write,
         uncached_tokens: uncached,
-        output_tokens: field("output_tokens"),
+        output_tokens: field("output_tokens")
+            .filter(|_| has_request_id || usage.is_some_and(claude_code_states_no_usage)),
+        request_ref,
     }
 }
 
