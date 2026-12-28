@@ -11,7 +11,7 @@ fn hint(source: Source) -> ActivityHintResponse {
         "recommended_scan_after":"2026-01-01T00:05:00Z",
         "local_usage_reconciliation_enabled":true, "backfill_window_days":30,
         "session_titles_enabled":true, "workspace_labels_enabled":true,
-        "mcp_inventory_harvest_enabled":false, "context_footprint_harvest_enabled":false,
+        "mcp_inventory_harvest_enabled":true, "context_footprint_harvest_enabled":false,
         "session_attribution_enabled":true, "session_attribution_labels_enabled":true,
         "session_attribution_scheduler_labels":true, "entrypoint_inherited_supported":true,
         "session_attribution_hmac_key":URL_SAFE_NO_PAD.encode([7;32]),
@@ -41,6 +41,10 @@ fn quiet_tasks() {
         )
     };
     let mut schedule = ContextSchedule::default();
+    hint.mcp_inventory_harvest_enabled = false;
+    assert!(observe_at(&hint, Instant::now()).is_none());
+    assert!(!inputs.0.lock().unwrap().1);
+    hint.mcp_inventory_harvest_enabled = true;
     let now = Instant::now();
     let old = observe_at(&hint, now).unwrap();
     let key = hint.session_attribution_hmac_key.take();
@@ -99,6 +103,45 @@ fn item(id: &str) -> SnapshotItem {
         ],
         ..Default::default()
     }
+}
+
+/// [regress] Pending list and timer cancellation
+#[test]
+fn context_scan_off_blocks_both_uploads() {
+    let dir = crate::test_scratch::private_dir("ottto-task-consent");
+    let inputs = FootprintInputs::default();
+    let source = Source::ClaudeCode;
+    let mut hint = hint(source);
+    let start = |h: &ActivityHintResponse| {
+        observe(
+            &inputs,
+            &dir,
+            source,
+            h,
+            ("machine-a", [1; 32]),
+            Instant::now(),
+            || [2; 32],
+        )
+    };
+    let grant = start(&hint).unwrap();
+    assert!(std::mem::take(&mut inputs.0.lock().unwrap().1));
+    let rows = [item("one")];
+    offer_when_ready(&grant, &inputs, &dir, &rows);
+    {
+        let slots = SLOTS.lock().unwrap();
+        let slot = &slots[&dir][source.slot()];
+        assert!(slot.pending.is_some() && slot.work.0 && slot.work.1.contains("one"));
+    }
+    hint.mcp_inventory_harvest_enabled = false;
+    assert!(start(&hint).is_none());
+    grant.clone().offer(&inputs, &dir, &rows);
+    {
+        let slots = SLOTS.lock().unwrap();
+        let slot = &slots[&dir][source.slot()];
+        assert!(!grant.active(slot));
+        assert!(slot.pending.is_none() && !slot.work.0 && slot.work.1.is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// [regress] A triple must be unambiguous on one item, even across pages.

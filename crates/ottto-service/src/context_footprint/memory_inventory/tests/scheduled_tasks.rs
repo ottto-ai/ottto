@@ -482,6 +482,11 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
         hint_with(
             Some(TASKS_SCHEMA),
             true,
+            json!({"local_usage_reconciliation_enabled": false}),
+        ),
+        hint_with(
+            Some(TASKS_SCHEMA),
+            true,
             json!({"mcp_inventory_harvest_enabled": false}),
         ),
     ] {

@@ -257,6 +257,10 @@ fn run(
     outcome
 }
 
+fn task_consent(hint: &ActivityHintResponse) -> bool {
+    hint.local_usage_reconciliation_enabled && hint.mcp_inventory_harvest_enabled
+}
+
 /// The shared steps (contract gate, ceiling, record), the task part, then
 /// the memory part; `tasks` is set once the task part ran.
 fn pass_steps(
@@ -269,11 +273,9 @@ fn pass_steps(
     tasks: &mut Option<TasksOutcome>,
 ) -> Outcome {
     let memory_on = pass.hint.agent_memory_inventory_contract.as_deref() == Some(SCHEMA);
-    // The org's harvest opt-out, as the hint sends it, also ends the task
-    // part (the memory part keeps its own gate).
     let tasks_on = pass.hint.scheduled_task_inventory_contract.as_deref()
         == Some(scheduled_tasks::SCHEMA)
-        && pass.hint.mcp_inventory_harvest_enabled
+        && task_consent(pass.hint)
         && pass.hint.task_epoch.is_none();
     if !memory_on && !tasks_on {
         return Outcome::status("contract_off");

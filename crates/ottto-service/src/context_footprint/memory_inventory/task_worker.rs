@@ -79,7 +79,7 @@ pub(crate) fn observe(
         && (source != Source::ClaudeCode || hint.entrypoint_inherited_supported);
     let enabled = (list || launchd)
         && hint.source == source.api_slug()
-        && hint.local_usage_reconciliation_enabled
+        && super::task_consent(hint)
         && hint.backfill_window_days > 0
         && (1..=128).contains(&machine.chars().count());
     let allowed = enabled && hint.session_attribution_enabled && hint.task_epoch.is_some();
