@@ -4,7 +4,7 @@ Review tier: `official`
 
 ## Default Posture
 
-- `local_sessions` defaults on for official pilot installs because it reads local transcript files and uploads aggregate session usage only.
+- `local_sessions` defaults on for official pilot installs.
 - `otel_config` requires setup and user/org telemetry controls before live telemetry is enabled.
 - `quota_status` requires setup. It should prefer the local Codex app-server
   `account/rateLimits/read` protocol for quota windows and ChatGPT credit
@@ -54,13 +54,11 @@ Review tier: `official`
 
 ## Local-Only Behavior
 
-- Local transcript reads stay on the user's machine until transformed into aggregate usage or collector-health records.
 - Local OAuth credential reads for quota/status must stay in `ottto-locald`; only redacted quota windows, reset-bank counts, credit state, plan evidence, and collector health may leave the machine after setup.
-- Local status collection must hash or omit workspace, path, account, and machine-specific details before upload, apart from the account details [`docs/privacy.md`](../../../docs/privacy.md) lists.
 
 ## Upload Boundaries
 
-- Do not upload Codex session transcripts, responses, command output, tool output, or absolute local paths. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md).
+- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
 - Do not upload OAuth access tokens, ID tokens, refresh tokens, cookies, account pages, or raw provider responses.
 - Do not upload raw reset-bank source payloads. Emit only normalized counts, names, units, freshness, and timestamps. If no explicit reset-bank count is available, omit the reset-bank credit balance instead of inferring it from rate-limit windows or ChatGPT credits.
 - Preserve selector context v1 names such as `service_tier`, `batch_mode`, `billing_channel`, `auth_mode`, and `gateway_provider`.

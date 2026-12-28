@@ -4,7 +4,7 @@ Review tier: `official`
 
 ## Default Posture
 
-- `local_sessions` defaults on for official pilot installs because it uploads aggregate usage and metadata only.
+- `local_sessions` defaults on for official pilot installs.
 - `live_batches` is disabled by default. It remains documented as a future live path, but Pi acceptance must use local session and route evidence until live ingestion is explicitly re-enabled.
 - `route_status` defaults on when local non-secret route metadata is available.
 - `identity_probe` defaults on as a parity stub: it runs no subprocess, reads no files, and never accesses Keychain. It emits `not_applicable` heartbeats so the resolver can distinguish intentional absence from collector failure.
@@ -24,11 +24,10 @@ Review tier: `official`
 
 ## Local-Only Behavior
 
-- Local Pi session reads stay on the user's machine until transformed into aggregate usage, source-plan, or collector-health records.
 - Local route observations must omit provider credentials and raw endpoint secrets.
 - Verify checks local presence and registration. Only accepted uploads establish usage.
 
 ## Upload Boundaries
 
-- Do not upload prompt text beyond the first words covered by Names and text, responses, local paths, provider credentials, or API keys.
+- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
 - Use `gateway_provider` only for gateway/proxy/broker evidence.

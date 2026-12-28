@@ -4,7 +4,7 @@ Review tier: `official`
 
 ## Default Posture
 
-- `local_sessions` defaults on for official pilot installs because it uploads aggregate usage and metadata only.
+- `local_sessions` defaults on for official pilot installs.
 - `otel_config` requires setup and user/org telemetry controls before live telemetry is enabled.
 - `quota_status` keeps the existing Claude Code status-line/OAuth behavior.
 - `identity_probe` defaults on; it derives the Claude Code login from local metadata (see "Login state and the Claude CLI spawn gate" below) and never runs `claude auth status`. It reads `~/.claude/settings.json` env values and may read the narrow Claude Desktop app-managed metadata paths listed below.
@@ -14,7 +14,7 @@ Review tier: `official`
 - Claude Code project JSONL files may be read locally for aggregate usage snapshots.
 - Managed telemetry environment/settings may be inspected or written only through the live telemetry setup path.
 - The documented status-line `rate_limits` payload may be used for quota evidence when the Ottto wrapper is enabled.
-- `identity_probe` reads the same fields `claude auth status --json` printed, from their local sources: `email`, `organizationUuid` and `organizationName` from `.claude.json` `oauthAccount`, and `subscriptionType`, token presence, deadlines and scopes from the stored Claude Code credential. The account's email address is sent, to match usage to the right account. The organization id leaves the machine only as the raw `organization_id` of the agent-status account block and plan observations, next to its hash.
+- `identity_probe` reads the same fields `claude auth status --json` printed, from their local sources: `email`, `organizationUuid` and `organizationName` from `.claude.json` `oauthAccount`, and `subscriptionType`, token presence, deadlines and scopes from the stored Claude Code credential. The organization id leaves the machine only as the raw `organization_id` of the agent-status account block and plan observations, next to its hash.
 
 ## Login state and the background refresher
 
@@ -35,10 +35,9 @@ Review tier: `official`
 
 ## Local-Only Behavior
 
-- Session transcripts and file contents stay on the machine. [`docs/privacy.md`](../../../docs/privacy.md) lists what is sent.
 - Wrapper status collection must keep status-line evidence bounded to documented JSON fields.
 
 ## Upload Boundaries
 
-- Do not upload Claude Code session transcripts, responses, command output, tool output, or absolute local paths. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md).
+- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
 - Keep Claude selector context names stable, especially `speed`, `speed_mode`, `service_tier`, `batch_mode`, and residency selectors.

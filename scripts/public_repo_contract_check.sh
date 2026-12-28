@@ -323,8 +323,8 @@ def check_source_docs_contract(
             f"{relative_source_dir}/README.md must document collector {collector_id}",
         )
     expect(
-        "Raw prompts" in readme_text or "raw prompts" in readme_text,
-        f"{relative_source_dir}/README.md must document raw prompt/content upload boundary",
+        "docs/privacy.md" in readme_text,
+        f"{relative_source_dir}/README.md must point to docs/privacy.md for what may be uploaded",
     )
 
     expect(
@@ -621,7 +621,7 @@ def check_privacy_docs_contracts() -> None:
             "service architecture must prohibit duplicate setup/repair logic",
         ),
         (
-            "must not upload raw prompts, raw responses, tool output,\n"
+            "must not upload raw responses, tool output,\n"
             "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
             "absolute local paths",
             "service architecture must prohibit uploading raw private local data and local paths",

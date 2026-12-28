@@ -35,7 +35,7 @@ Collectors:
   the server's collector bindings retire it. It never read prompt, instruction,
   response, or tool output, and never uploaded raw content.
 
-Session transcripts, responses, tool output, absolute local paths, tokens, and credentials must not be uploaded by these collectors. Names and text covers the first words of a prompt and the names and paths of files; see [`docs/privacy.md`](../../../docs/privacy.md). Local enriched uploads stay aggregate and metadata-only unless a later manifest version explicitly declares a different upload boundary.
+Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
 
 See [`docs/codex-accounts.md`](../../../docs/codex-accounts.md) for the additive
 default/durable connection contract and exact composite deduplication rules.

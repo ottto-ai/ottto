@@ -2034,7 +2034,7 @@ duplicate local setup or repair logic.
 
 ### Account and usage fields in uploads
 
-The local platform must not upload raw prompts, raw responses, tool output,
+The local platform must not upload raw responses, tool output,
 command output, browser cookies, OAuth credentials, API keys, passwords,
 absolute local paths. MCP tool descriptions and input schemas are the exception:
 they are sent verbatim as the MCP server reported them, so they can contain

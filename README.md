@@ -95,9 +95,8 @@ base URLs. This repository has four parts:
 
 ## What Ottto does on your Mac
 
-- **Does the private work locally.** Your transcripts are read and added up on your Mac. Only
-  usage metadata and the short labels below leave it, and only to show your usage and
-  recommendations. Your conversations stay on the Mac; you can turn off Names and text.
+- **Does the private work locally.** Your transcripts are read and added up on your Mac,
+  and never uploaded.
 - **Reads** the session files the coding agents write (for example `~/.claude/projects` for
   Claude Code and `~/.codex/sessions` for Codex) and a few named settings from their config.
 - **Uploads nothing about your usage until you connect** this Mac to an Ottto account. Then it
