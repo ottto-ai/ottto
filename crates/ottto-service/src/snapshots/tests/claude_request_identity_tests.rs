@@ -915,6 +915,86 @@ fn builder_enforces_the_declared_parts_per_item_cap() {
     assert!(identity::item_bytes(&item) <= identity::MAX_ITEM_BYTES);
 }
 
+/// A session or an hour with many different rows goes up whole and keeps its
+/// logins up to the row bound. With one row more that session is held.
+#[test]
+fn many_usage_rows_keep_their_logins_up_to_the_row_bound() {
+    for rows in [101, identity::MAX_ROWS, identity::MAX_ROWS + 1] {
+        for one_hour in [true, false] {
+            let mut item = one_row_item(&[(7, None)]);
+            let first = item.usage_buckets.remove(0);
+            item.model_usage.clear();
+            let mut requests = Vec::new();
+            for n in 0..rows {
+                let mut row = first.model_usage[0].clone();
+                row.model = format!("claude-model-{n:04}");
+                let hour = if one_hour { 0 } else { n };
+                let day = hour / 24;
+                let bucket_start = format!(
+                    "2026-{:02}-{:02}T{:02}:00:00Z",
+                    1 + day / 28,
+                    1 + day % 28,
+                    hour % 24
+                );
+                requests.push(Contribution {
+                    bucket_start: bucket_start.clone(),
+                    row_key: row_key_from_model_usage(&row),
+                    usage: holder_usage(&row, None),
+                    identity: login_key(OWNER_A),
+                });
+                if n == 0 || !one_hour {
+                    item.usage_buckets.push(SnapshotUsageBucket {
+                        bucket_start,
+                        model_usage: Vec::new(),
+                        ..first.clone()
+                    });
+                }
+                item.usage_buckets
+                    .last_mut()
+                    .unwrap()
+                    .model_usage
+                    .push(row.clone());
+                item.model_usage.push(row);
+            }
+            item.input_tokens = 7 * rows as u64;
+            item.request_count = rows as u64;
+            item.output_tokens = 0;
+            item.cache_read_tokens = 0;
+            item.cache_creation_5m_tokens = 0;
+            item.cache_creation_1h_tokens = 0;
+            item.reasoning_output_tokens = 0;
+            item.unattributed_total_tokens = 0;
+            item.cost = None;
+            let before = item.clone();
+            let result = identity::apply_with_reserved_bytes_for_test(
+                &mut item,
+                &requests,
+                &identity::AcceptedBuckets::default(),
+                0,
+                Some(identity::MAX_ADVERTISED_ITEM_BYTES as u64),
+            )
+            .unwrap();
+            let checked = crate::snapshots::validate_snapshot_item(3, &item);
+            assert_eq!(item.model_usage.len(), rows);
+            assert_usage_conserved(&item, &before);
+            if rows <= identity::MAX_ROWS {
+                assert_eq!(result, Tagged::Sent { refusals: 0 }, "{rows} {one_hour}");
+                checked.unwrap();
+                let (logins, without) = identity_shares(&item);
+                assert_eq!(logins.keys().collect::<Vec<_>>(), [OWNER_A]);
+                assert_eq!(logins[OWNER_A].0, rows as u64);
+                assert_eq!(without, (0, 0));
+            } else {
+                assert_eq!(result, Tagged::Held);
+                // The upload step reads the held item's place from these words.
+                assert!(checked
+                    .unwrap_err()
+                    .starts_with("snapshot[3] has more than 1000 model_usage rows"));
+            }
+        }
+    }
+}
+
 #[test]
 fn byte_cap_diagnostic_measures_tagged_attempt_and_preserves_full_strip() {
     let mut item = one_row_item(&[(10, None)]);

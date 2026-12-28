@@ -21,8 +21,8 @@
     "total_parts": 26214,
     "total_parts_byte_cap_ceiling": 43464,
     "money_max_usd": "1000000000",
-    "bucket_rows": 100,
-    "top_level_rows": 100,
+    "bucket_rows": 1000,
+    "top_level_rows": 1000,
     "item_bytes": 8388608,
     "cost_fraction_digits": 6
   },
@@ -36,12 +36,12 @@
       "code": "app/schemas/agent_session_snapshots.py:3265 snapshots max_length=100"
     },
     "top_level_model_usage_rows": {
-      "value": 100,
-      "code": "app/schemas/agent_session_snapshots.py:1935 model_usage max_length=100"
+      "value": 1000,
+      "code": "app/schemas/agent_session_snapshots.py:1935 model_usage max_length=MAX_MODEL_USAGE_ROWS"
     },
     "bucket_model_usage_rows": {
-      "value": 100,
-      "code": "app/schemas/agent_session_snapshots.py:865 bucket model_usage max_length=100"
+      "value": 1000,
+      "code": "app/schemas/agent_session_snapshots.py:865 bucket model_usage max_length=MAX_MODEL_USAGE_ROWS"
     },
     "usage_buckets_per_item": {
       "value": 5000,
