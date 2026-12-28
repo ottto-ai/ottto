@@ -2789,6 +2789,8 @@ pub(super) fn send(
         "units": []
     });
     let overhead = body.to_string().len();
+    let today = gate.day(&gate.current.destination);
+    let mut oldest = 0;
     for id in index.owed_windows.clone() {
         if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
             continue;
@@ -2946,8 +2948,14 @@ pub(super) fn send(
             let receipt = &delivery.ack.windows[key];
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);
+                let day = key.rsplit('/').next().and_then(|day| day.parse().ok());
+                if let (Some(day), None) = (day, &receipt.invalid_build) {
+                    oldest = oldest.max(today.saturating_sub(day));
+                }
             }
         }
+        // A send that stops here has not seen the other folders: no zero then.
+        stats.oldest_unsent_day_age = (oldest > 0).then_some(oldest as u32);
         if delivery.dirty {
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
@@ -2979,6 +2987,7 @@ pub(super) fn send(
             return None;
         }
     }
+    stats.oldest_unsent_day_age = Some(oldest as u32);
     Some(())
 }
 #[cfg(test)]
