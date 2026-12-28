@@ -1974,6 +1974,20 @@ fn a_repository_has_the_id_and_name_of_the_workspace_identity_without_git() {
     )
     .unwrap();
     assert_eq!(repository_hash(&pointer), repository_hash(&main));
+    // Git follows a link in place of the pointer. A larger file is not read.
+    let kept = scratch.join("kept-pointer");
+    std::fs::rename(pointer.join(".git"), &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, pointer.join(".git")).unwrap();
+    assert_eq!(repository_hash(&pointer), repository_hash(&main));
+    for (size, found) in [
+        (MAX_GIT_POINTER_BYTES, true),
+        (MAX_GIT_POINTER_BYTES + 1, false),
+    ] {
+        let mut text = format!("gitdir: {}\n", main_git.display());
+        text.push_str(&"\n".repeat(size as usize - text.len()));
+        std::fs::write(&kept, text).unwrap();
+        assert_eq!(repository_hash(&pointer).is_some(), found, "{size}");
+    }
 }
 
 #[test]
@@ -2044,8 +2058,7 @@ fn a_fifo_in_place_of_a_git_pointer_never_blocks() {
         .status()
         .unwrap();
     assert!(status.success());
-    // Opening a FIFO for reading blocks until a writer comes; the check
-    // for a regular file returns first.
+    // A plain open of a FIFO for reading waits until a writer comes.
     let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = done.send(repository_hash(&root));
