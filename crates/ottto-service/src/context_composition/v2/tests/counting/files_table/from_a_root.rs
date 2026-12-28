@@ -4,7 +4,7 @@ use super::*;
 
 /// A command run in `repo`, the name in the window's list and the one in the
 /// daily list. The home folder is the one that holds `repo`.
-const COMMANDS: [(&str, Option<&str>, Option<&str>); 47] = [
+const COMMANDS: [(&str, Option<&str>, Option<&str>); 70] = [
     ("git show main:src/a.rs", Some("src/a.rs"), Some("src/a.rs")),
     // From the root, whatever folder of the checkout git runs in.
     (
@@ -136,8 +136,57 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 47] = [
     ("cat ~/outside/inner/src/a.rs", None, Some("a.rs")),
     ("cat ~/repo/src/gone.rs", None, None),
     ("cat '~other/repo/src/a.rs'", None, None),
-    // Only git follows a `cd` below the home folder.
-    ("cd ~/repo/src; cat a.rs", None, None),
+    // A script that starts with `cd ~/folder` names the files read there.
+    (
+        "cd ~/repo/src; cat a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~/repo/src && cat ./a.rs a.rs | head",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~ && cat repo/src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~/repo/src\n(ls; cat a.rs)",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "bash -c 'cd ~/repo/src && cat a.rs'",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~/repo/src && bash -c 'cat a.rs'",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    ("cd ~/outside/inner/src; cat a.rs", None, Some("a.rs")),
+    // Which folder it is read in is not sure.
+    ("cd ~/repo/src | cat a.rs", None, None),
+    ("cd ~/repo/src & cat a.rs", None, None),
+    ("cd ~/repo/src && ls & cat a.rs", None, None),
+    ("cd ~/repo/src || cat a.rs", None, None),
+    ("ls && cd ~/repo/src && cat a.rs", None, None),
+    ("(cd ~/repo/src && ls); cat a.rs", None, None),
+    ("cd '~/repo/src' && cat a.rs", None, None),
+    ("cd ~other/repo/src; cat a.rs", None, None),
+    ("cd ~/repo && cat ../repo/src/a.rs", None, None),
+    ("cd ~/repo && env -C \"$X\" cat src/a.rs", None, None),
+    // Nor after the next change of folder.
+    ("cd ~/repo/src; cd \"$X\"; cat a.rs", None, None),
+    ("cd ~/repo/src; cd $(pwd); cat a.rs", None, None),
+    ("cd ~/repo/src; cd -; cat a.rs", None, None),
+    ("cd ~/repo/src; popd; cat a.rs", None, None),
+    ("cd ~/repo/src; cd lib; cat a.rs", None, None),
+    ("cd ~/repo/src; (cd lib && ls); cat a.rs", None, None),
+    ("cd ~/repo/src; cd ~/outside; cat a.rs", None, None),
 ];
 
 #[test]

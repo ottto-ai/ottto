@@ -98,8 +98,8 @@ fn shell_commands_split_into_output_segments() {
             "cd .. && cat README.md",
             vec![(Read, paths(&["/w/README.md"]))],
         ),
+        ("cd ~ && cat notes.md", vec![(Read, paths(&["~/notes.md"]))]),
         // An unknown folder keeps the path as written.
-        ("cd ~ && cat notes.md", vec![(Read, paths(&["notes.md"]))]),
         ("cd \"$DIR\" && cat a.md", vec![(Read, paths(&["a.md"]))]),
         (
             "bash -lc 'cd /x && cat y.md'",
@@ -240,6 +240,11 @@ fn shell_commands_split_into_output_segments() {
     for (script, expected) in cases {
         assert_eq!(segments(script), expected, "{script:?}");
     }
+    // The folder and the file together are held to the length of one path.
+    let folder = format!("~/{0}/{0}", "f".repeat(250));
+    let script = format!("cd {folder} && cat note1.md note10.md");
+    let read = [&format!("{folder}/note1.md"), "note10.md"];
+    assert_eq!(segments(&script), vec![(Read, paths(&read))]);
     // Without a session folder, relative paths stay as written.
     assert_eq!(
         classify_shell("cat ./a.md", None),
