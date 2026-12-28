@@ -79,8 +79,7 @@ pub(super) struct HealthEntry {
     /// an old time (`replay`). Suspects found while re-reading a file whole
     /// stay on the pass log: a re-read of old history is not a new event.
     pub(super) replay_suspect_requests: u64,
-    /// Session days held for their size, given up after refusals, or dropped
-    /// for their age without an answer.
+    /// Session days this run held for their size or gave up after a refusal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) session_days_not_sent: Option<u64>,
     /// Age in UTC days of the oldest session day still waiting.
@@ -126,7 +125,7 @@ impl HealthEntry {
             checkpoint_restarts: stats.checkpoint_restarts,
             replay_suspect_requests: stats.lines.replay_suspect_requests,
             session_days_not_sent: Some(
-                ["days_held_for_size", "days_given_up", "days_dropped_unsent"]
+                ["oversize", "days_held_for_size", "days_given_up"]
                     .iter()
                     .filter_map(|name| stats.windows.get(*name))
                     .sum::<usize>() as u64,

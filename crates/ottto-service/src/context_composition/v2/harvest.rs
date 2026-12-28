@@ -1550,8 +1550,8 @@ pub(super) struct SourceStats {
     pub(super) upload_left_no_day: u64,
     /// The first day the daily upload takes, when the account has a start.
     pub(super) upload_start: Option<Day>,
-    /// Age in UTC days of the oldest session day still waiting after this
-    /// pass's send, `None` when the pass could not send.
+    /// Age in UTC days of the oldest session day this pass's send left without
+    /// an answer, `None` when that is not known.
     pub(super) oldest_unsent_day_age: Option<u32>,
     pub(super) upload_dropped_non_v2: u64,
     pub(super) upload_dropped_unsafe: u64,

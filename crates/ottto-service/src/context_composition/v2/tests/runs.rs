@@ -24,7 +24,7 @@ fn whole_file(env: &Env, name: &str, now: OffsetDateTime) -> PathBuf {
 // -------------------------------------------------------------------------
 
 /// The server's run-health request fields (it refuses any other).
-const SERVER_FIELDS: [&str; 21] = [
+const SERVER_FIELDS: [&str; 23] = [
     "agent_source",
     "machine_id",
     "run_date",
@@ -74,9 +74,9 @@ fn sample_stats() -> SourceStats {
         replay_suspect_reread: 11,
         windows: BTreeMap::from(
             [
-                ("days_held_for_size", 1),
-                ("days_given_up", 2),
-                ("days_dropped_unsent", 4),
+                ("oversize", 1),
+                ("days_held_for_size", 2),
+                ("days_given_up", 4),
                 ("days_file_reads", 8),
             ]
             .map(|(name, days)| (name.to_string(), days)),

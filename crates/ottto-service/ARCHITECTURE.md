@@ -1315,9 +1315,16 @@ ends with the next change of folder or an `&`, and a path with `..` has no name.
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
 days old without an answer, when their shard is next committed, and
-`days_given_up`, days this build stops sending after a refusal. They are for
-the log only: a pass that cannot save can count a day again, and a
-label change after those 14 days can count an answered one.
+`days_given_up`, days this build stops sending after a refusal. A pass that
+cannot save can count a day again, and a label change after those 14 days can
+count an answered one as dropped.
+
+The run report carries two counts for each app. `session_days_not_sent` is the
+days a run held for their size or gave up. `session_days_oldest_unsent_days` is
+the age in UTC days of the oldest day its send left without an answer. It is
+left out when the run could not send, and when the send stopped before it had
+seen every folder and no day older than today was waiting until then. The count
+of dropped days stays in the log.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its

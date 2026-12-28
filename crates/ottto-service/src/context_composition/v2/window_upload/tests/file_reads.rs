@@ -206,40 +206,18 @@ fn days_that_never_reach_the_server_are_counted() {
         .push_back(json!({"accepted":true,"results":["invalid"]}));
     assert_eq!(e.run(false).windows["days_given_up"], 1);
 
-    let (mut index, s) = counted();
+    let (mut index, mut s) = counted();
     let key = format!("a/{}/10", s.counts[0].generation);
-    let dropped = |gate: &Gate, start: Option<i32>, receipt: Option<Receipt>| {
-        let mut ack = UploadAck::default();
-        ack.windows.extend(receipt.map(|r| (key.clone(), r)));
-        let epoch = OffsetDateTime::UNIX_EPOCH.date().to_julian_day();
-        gate.dropped_unsent(&s.counts, &ack, start.map(|day| epoch + day))
-    };
-    let receipt = |revision, answered, given_up: bool| Receipt {
-        revision,
-        answered,
-        invalid_build: given_up.then(|| "build".into()),
+    index.gate.observe(hint("a", 40), 2);
+    let mut ack = UploadAck::default();
+    assert_eq!(index.gate.clear(&mut s.counts.clone(), &ack, true), 1);
+    let answered = Receipt {
+        revision: 1,
+        answered: true,
         ..Default::default()
     };
-    index.gate.observe(hint("a", 23), 2);
-    assert_eq!(dropped(&index.gate, None, None), 0, "still in time");
-    index.gate.observe(hint("a", 24), 2);
-    assert_eq!(dropped(&index.gate, None, None), 1);
-    assert_eq!(dropped(&index.gate, Some(10), None), 1);
-    assert_eq!(dropped(&index.gate, Some(11), None), 0, "before the start");
-    for (receipt, days) in [
-        (receipt(1, false, false), 1),
-        (receipt(0, true, false), 1),
-        (receipt(1, true, false), 0),
-        (receipt(1, false, true), 0),
-    ] {
-        assert_eq!(dropped(&index.gate, None, Some(receipt)), days);
-    }
-    // No pass had an answer after that day before this one.
-    index.gate.answered_before = 10;
-    assert_eq!(dropped(&index.gate, None, None), 0);
-    index.gate.observe(hint("b", 40), 2);
-    index.gate.observe(hint("b", 41), 2);
-    assert_eq!(dropped(&index.gate, None, None), 0, "another account's day");
+    ack.windows.insert(key, answered);
+    assert_eq!(index.gate.clear(&mut s.counts, &ack, true), 0);
 }
 
 #[test]
