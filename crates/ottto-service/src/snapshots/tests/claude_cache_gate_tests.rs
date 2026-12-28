@@ -666,6 +666,7 @@ fn an_empty_response_after_a_tool_use_adds_no_idle_time() {
     let now = OffsetDateTime::now_utc();
     let with_tool = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
     let mut with_tool: serde_json::Value = serde_json::from_str(&with_tool).expect("fixture");
+    with_tool["message"]["role"] = json!("assistant");
     with_tool["message"]["content"] =
         json!([{"type":"tool_use","id":"tool_a1","name":"Read","input":{}}]);
     let mut parser = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);

@@ -695,14 +695,18 @@ fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
             );
             let full = page(&c, ScanIndex::default(), 100, false);
             assert_eq!(sizes(&full, ROOT)["bust_requests"], 1);
-            // The response without usage carries the compaction mark, so it
-            // stays between the two and the rebuild is no unexpected loss.
+            // The response without usage is no cache request: the rebuild
+            // follows "a", keeps the compaction and is no unexpected loss.
             let list = body(&full, ROOT).unwrap().cache_observations.as_ref();
             let rebuilt = serde_json::to_value(&list.unwrap().operations[0]).unwrap();
             assert_eq!(rebuilt["observation"]["affected_request_ref"], "b");
-            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "zero");
+            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "a");
             assert!(rebuilt["observation"]["baseline_request_ref"].is_null());
-            assert_eq!(rebuilt["observation"]["observation_kind"], "cold_start");
+            assert_eq!(
+                rebuilt["observation"]["observation_kind"],
+                "expected_rebuild"
+            );
+            assert_eq!(rebuilt["observation"]["explanation_code"], "compaction");
             let mut grown = if mode == Mode::Ram {
                 c.raw(&scanner, prior, 100, true, &[path])
             } else {
@@ -822,11 +826,8 @@ fn grown_alone(
     (session_id, grown, own_suffix): (&str, &Path, &str),
 ) -> Page {
     // The saved places live as long as the session.
-    let (session, index) = StateV2ColdSession::publish(
-        Source::Claude,
-        &ScanIndex::default(),
-        &c.base.join("state"),
-    );
+    let (session, index) =
+        StateV2ColdSession::publish(Source::Claude, &ScanIndex::default(), &c.base.join("state"));
     let prior = commit(&session, page(c, index, 100, true));
     append(outside, suffix);
     let hint = [outside.to_path_buf()];
@@ -836,7 +837,11 @@ fn grown_alone(
     let page = c.raw(&scanner, prior, 100, true, &[grown.to_path_buf()]);
     assert_eq!(page.modes.0, 0, "same cursor, no Full");
     let read = page.scan.snapshots.iter().map(|i| &i.source_session_id);
-    assert_eq!(read.collect::<Vec<_>>(), [session_id], "one file on the page");
+    assert_eq!(
+        read.collect::<Vec<_>>(),
+        [session_id],
+        "one file on the page"
+    );
     page
 }
 
@@ -850,10 +855,7 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
     census.insert_for_test(
         key,
         record
-            .with_unverified_for_test(!matches!(
-                case,
-                Outside::Verified | Outside::OlderReading
-            ))
+            .with_unverified_for_test(!matches!(case, Outside::Verified | Outside::OlderReading))
             .with_twin_for_test(case == Outside::Twin)
             .with_derivation_for_test(if case == Outside::OlderReading {
                 CLAUDE_REQUEST_CENSUS_DERIVATION + 1
@@ -893,7 +895,13 @@ fn cache_list<'a>(
 
 /// Rereads `kept` tokens from cache, or rebuilds the whole prompt with 0.
 fn cached_line(request: &str, at: &str, kept: u64) -> String {
-    usage_line(ROOT, request, at, HAIKU_5_5, [1, kept, 100_000 - kept, 0, 3])
+    usage_line(
+        ROOT,
+        request,
+        at,
+        HAIKU_5_5,
+        [1, kept, 100_000 - kept, 0, 3],
+    )
 }
 
 fn cached_agent_line(request: &str, at: &str, kept: u64) -> String {
@@ -956,7 +964,10 @@ fn a_family_file_outside_the_page_keeps_the_rows_and_counts() {
         assert_eq!(sent.len(), 1);
         let (status, sent, _) = upload(&[item], &mut progress, ack);
         assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
-        assert!(sent.is_empty(), "accepted without the counts, not sent again");
+        assert!(
+            sent.is_empty(),
+            "accepted without the counts, not sent again"
+        );
     });
 }
 
@@ -970,7 +981,13 @@ fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
     // The fork's kept tokens, then the agent's first own response: within the
     // copy slack of a cold fork, or after it and lower than a warm fork.
     for (kept, own_at, own_kept, root_rows, billed_rows) in [
-        (0, "2026-08-02T07:01:30Z", 90_000, &["fork"][..], ["fork", "a2"]),
+        (
+            0,
+            "2026-08-02T07:01:30Z",
+            90_000,
+            &["fork"][..],
+            ["fork", "a2"],
+        ),
         (90_000, "2026-08-02T07:02:30Z", 30_000, &[], ["a1", "a2"]),
     ] {
         with_e2(|| {
@@ -1162,9 +1179,7 @@ fn a_request_id_billed_once_and_set_aside_once_keeps_its_row() {
             .replace("msg-fork", "msg-fork-again");
         c.agent(
             0,
-            &(copy(fork)
-                + &copy(again)
-                + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
+            &(copy(fork) + &copy(again) + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
         );
         let cold = page(&c, ScanIndex::default(), 100, false);
         let child = format!("{ROOT}_agent-000");
