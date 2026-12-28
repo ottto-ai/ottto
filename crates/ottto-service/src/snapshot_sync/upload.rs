@@ -1491,7 +1491,7 @@ pub(crate) fn preflight_snapshot_request<R>(
         item_cap,
         |item| {
             let start = item.session_start.as_ref();
-            start.is_some_and(|start| !start.opening_files.is_empty())
+            start.is_some_and(|start| start.has_opening_files())
         },
         |item| {
             if let Some(start) = item.session_start.as_mut() {

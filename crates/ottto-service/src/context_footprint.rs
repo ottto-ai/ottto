@@ -1918,20 +1918,25 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     {
         return None;
     }
-    safe_path(&candidate, 512)
+    safe_relative_path(&candidate)
 }
 
-/// `safe_text` for a path. It may show the owner neither whole nor cut. As it
-/// goes out it is a path the server takes: it refuses a scan with one that
-/// starts elsewhere or leads to a folder above.
-pub(crate) fn safe_path(raw: &str, max_len: usize) -> Option<String> {
+/// `safe_path` for the relative path of a file. The server refuses a scan with
+/// one that starts elsewhere or leads to a folder above, so none goes out.
+pub(crate) fn safe_relative_path(raw: &str) -> Option<String> {
     let refused = |sent: &str| {
         sent.starts_with(['/', '\\', '~'])
             || sent.contains(":/")
             || sent.contains(":\\")
             || sent.split(['/', '\\']).any(|part| part == "..")
     };
-    let sent = safe_text(raw, max_len).filter(|sent| !in_path(sent) && !refused(sent))?;
+    // The cut can leave a space at the end, which the server takes away.
+    safe_path(raw, 512).filter(|sent| !refused(sent.trim_end()))
+}
+
+/// `safe_text` for a path. It may show the owner neither whole nor cut.
+pub(crate) fn safe_path(raw: &str, max_len: usize) -> Option<String> {
+    let sent = safe_text(raw, max_len).filter(|sent| !in_path(sent))?;
     (!in_path(raw)).then_some(sent)
 }
 

@@ -58,10 +58,17 @@ impl SnapshotSessionStart {
         self.bytes_left_out = bytes - wire_bytes(self);
     }
 
+    /// Whether the list of opening files adds to what the size checks count.
+    pub(crate) fn has_opening_files(&self) -> bool {
+        !self.opening_files.is_empty() || self.bytes_left_out > 0
+    }
+
     /// Counts every listed file as not listed, for a session too large with them.
     pub(crate) fn leave_out_opening_files(&mut self) {
         let listed = std::mem::take(&mut self.opening_files).len() as u64;
-        self.opening_file_overflow = Some(self.opening_file_overflow.unwrap_or(0) + listed);
+        if listed > 0 {
+            *self.opening_file_overflow.get_or_insert(0) += listed;
+        }
         self.bytes_left_out = 0;
     }
 }

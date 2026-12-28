@@ -588,7 +588,7 @@ fn a_list_of_opening_files_never_holds_a_session_back() {
         item.session_start = Some(Box::new(crate::snapshots::SnapshotSessionStart {
             opening_request_count: Some(1),
             opening_files: files.collect(),
-            opening_file_overflow: Some(0),
+            opening_file_overflow: Some(4),
             ..Default::default()
         }));
         item.snapshot_fingerprint =
@@ -608,13 +608,24 @@ fn a_list_of_opening_files_never_holds_a_session_back() {
     let sent = preflight(&counted_request(vec![&by_id]), cap, send).unwrap();
     let start = sent.session_start.as_ref().unwrap();
     assert!(start.opening_files.is_empty());
-    assert_eq!(start.opening_file_overflow, Some(3));
+    assert_eq!(start.opening_file_overflow, Some(7));
     let mut without_start = by_id.clone();
     without_start.session_start.clone_from(&sent.session_start);
     assert_eq!(
         serde_json::to_value(&sent).unwrap(),
         serde_json::to_value(&without_start).unwrap(),
         "every other byte stays"
+    );
+
+    // Bytes that count for files no longer there, with no list left.
+    let mut gone = named.clone();
+    let start = gone.session_start.as_mut().unwrap();
+    start.opening_files.clear();
+    start.bytes_left_out = cap;
+    let sent = preflight(&counted_request(vec![&gone]), cap, send).unwrap();
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::to_value(&gone).unwrap()
     );
 }
 
