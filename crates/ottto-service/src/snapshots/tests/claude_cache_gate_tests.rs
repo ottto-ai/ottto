@@ -578,12 +578,12 @@ fn empty_responses_change_no_cache_row_or_pause_count() {
     .enumerate()
     {
         let empty = |offset: i64| empty_response(model, id, &stamp(now, offset));
-        // An id-less response leaves the file's request identity unproven, so
-        // its pause counts are partial as before; the cells stay the same.
+        // An empty response is nothing to count, also without an id: the
+        // counts stay complete and the cells stay the same.
         let same = |name: &str, got: (Vec<_>, PauseCounts), want: &(Vec<_>, PauseCounts)| {
             assert_eq!(got.0, want.0, "{name}: {model} {id:?}");
             assert_eq!(got.1.cells, want.1.cells, "{name}: {model} {id:?}");
-            assert_eq!(got.1.coverage == "complete", id.is_some());
+            assert_eq!(got.1.coverage, "complete", "{name}: {model} {id:?}");
         };
         let name = format!("{index}-pause");
         let got = folded(
