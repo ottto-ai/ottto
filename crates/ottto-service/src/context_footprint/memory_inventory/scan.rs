@@ -24,6 +24,7 @@ use crate::snapshots::{
     claude_settings_chain, claude_settings_defaults_from_documents, ClaudeConfigDefaultsOutcome,
     ClaudeDefaultsView,
 };
+use crate::upload_policy::owner_names::in_path;
 use ottto_protocol::is_safe_backend_text;
 use serde_json::Value;
 use std::cell::OnceCell;
@@ -285,9 +286,8 @@ fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> 
 }
 
 /// `~` or `~/...` for a path inside `home`; None outside it or when a part
-/// of the path below it is a name of the owner or looks like an email address
-/// or a credential; Err for a path the receiver cannot take (not UTF-8, not
-/// printable, too long).
+/// of the path looks like an email address or a credential; Err for a path
+/// the receiver cannot take (not UTF-8, not printable, too long).
 fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     checked_home_label(path, home, slot_folder)
 }
@@ -315,13 +315,12 @@ pub(crate) fn checked_home_label(
     }
     let named = relative.components().any(|part| {
         let part = part.as_os_str().to_str().unwrap_or_default();
-        crate::owner_names::in_path(part)
-            || part.split(' ').any(|word| {
-                email_shaped(word)
-                    || credential_prefix(word)
-                    || crate::key_shapes::holds_key(word)
-                    || (opaque_token(word) && !is_slot(word))
-            })
+        part.split(' ').any(|word| {
+            email_shaped(word)
+                || credential_prefix(word)
+                || crate::key_shapes::holds_key(word)
+                || (opaque_token(word) && !is_slot(word))
+        })
     }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
 }
@@ -698,7 +697,10 @@ pub(super) fn for_each_note(
         {
             continue;
         }
-        let Some(name) = file_name.to_str().filter(|name| safe_file_name(name)) else {
+        let Some(name) = file_name
+            .to_str()
+            .filter(|name| safe_file_name(name) && !in_path(name))
+        else {
             dropped = true;
             continue;
         };

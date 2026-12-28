@@ -41,7 +41,6 @@ use crate::instruction_inventory::{
 };
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
-use crate::owner_names;
 use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, RelayTokenAuthorizationRejected,
     SnapshotApiClient,
@@ -51,6 +50,7 @@ use crate::snapshots::line_delivery::{
 };
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use crate::transcript_acquisition::FileObject;
+use crate::upload_policy::owner_names::in_path;
 use crate::upload_policy::{
     filter_footprint, harvest_allowed, leave_out_ids, FootprintRules, NamesWithheld,
 };
@@ -1678,10 +1678,11 @@ fn parse_memory_file_row(cells: &[String]) -> Option<ContextFootprintItemInput> 
     let relative_path = sanitize_relative_path(raw_path);
     let name = name_from_path_or_text(raw_path)?;
     // A relative path is its own name. One that shows the owner goes by its file.
-    let name = if owner_names::in_path(raw_path.trim_matches('`')) {
-        let file = name.rsplit('/').next().unwrap_or_default();
-        let file = Some(file).filter(|file| !owner_names::in_path(file));
-        file.unwrap_or("Memory file").to_string()
+    let raw = raw_path.trim_matches('`');
+    let name = if in_path(raw) || in_path(&name) {
+        let file = raw.rsplit(['/', '\\']).next();
+        file.and_then(|file| safe_path(file, 256))
+            .unwrap_or_else(|| "Memory file".to_string())
     } else {
         name
     };
@@ -1914,11 +1915,16 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
         || ottto_protocol::path_roots::contains_home_root(&candidate.to_ascii_lowercase())
         || candidate.contains(":/")
         || candidate.contains(":\\")
-        || owner_names::in_path(&candidate)
     {
         return None;
     }
-    safe_text(&candidate, 512)
+    safe_path(&candidate, 512)
+}
+
+/// `safe_text` for a path. It may show the owner neither whole nor cut.
+pub(crate) fn safe_path(raw: &str, max_len: usize) -> Option<String> {
+    let sent = safe_text(raw, max_len).filter(|sent| !in_path(sent))?;
+    (!in_path(raw)).then_some(sent)
 }
 
 /// A name, label or path as it may be sent, whitespace normalized and cut to

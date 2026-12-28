@@ -33,7 +33,9 @@ use super::{
 use crate::composition_kinds::names::{tool_holds_key, without_ids, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
+use crate::key_shapes::holds_key;
 use crate::snapshots::SnapshotUploadPolicy;
+use crate::upload_policy::owner_names::in_path;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1245,7 +1247,7 @@ fn build_files(
     dropped: &mut Dropped,
 ) -> Vec<FileRow> {
     let mut top = BTreeMap::new();
-    for (name, rank) in all_file_rows(scope, window, recent_only, dropped) {
+    for (name, rank) in all_file_rows(scope, window, recent_only, true, dropped) {
         let tokens = rank.all.tokens.max(rank.recent.tokens);
         top.insert((std::cmp::Reverse(tokens), name), rank);
         if top.len() > UPLOAD_TOP_FILES {
@@ -1283,7 +1285,7 @@ fn files_withheld(scope: &Scope, window: Window, recent_only: bool) -> TopFilesW
         events: 0,
         tokens: 0,
     };
-    for (_, rank) in all_file_rows(scope, window, recent_only, &mut Dropped::default()) {
+    for (_, rank) in all_file_rows(scope, window, recent_only, false, &mut Dropped::default()) {
         totals.files += 1;
         totals.events += rank.all.events.max(rank.recent.events);
         totals.tokens += rank.all.tokens.max(rank.recent.tokens);
@@ -1295,6 +1297,7 @@ fn all_file_rows(
     scope: &Scope,
     window: Window,
     recent_only: bool,
+    by_name: bool,
     dropped: &mut Dropped,
 ) -> impl Iterator<Item = (String, FileRank)> {
     let agg = &scope.agg;
@@ -1307,17 +1310,17 @@ fn all_file_rows(
             non_v2 += 1;
             return None;
         }
-        let shown = crate::key_shapes::holds_key(path) || crate::owner_names::in_path(path);
-        let name = safe_file_name(path).filter(|_| !shown);
+        let withheld = holds_key(path) || (by_name && in_path(path));
+        let name = safe_file_name(path).filter(|_| !withheld);
         unsafe_names += u64::from(name.is_none());
         name
     };
-    let mut by_name = BTreeMap::<String, FileRank>::new();
+    let mut ranked = BTreeMap::<String, FileRank>::new();
     for (key, totals) in agg.all_files.iter().filter(|_| !recent_only) {
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let row = by_name.entry(name).or_default();
+        let row = ranked.entry(name).or_default();
         merge_file_totals(&mut row.all, totals);
         row.add_part(key.part, totals.tokens);
     }
@@ -1328,13 +1331,13 @@ fn all_file_rows(
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let row = by_name.entry(name).or_default();
+        let row = ranked.entry(name).or_default();
         merge_file_totals(&mut row.recent, totals);
         row.add_part(key.part, if recent_only { totals.tokens } else { 0 });
     }
     dropped.non_v2 += non_v2;
     dropped.unsafe_text += unsafe_names;
-    by_name
+    ranked
         .into_iter()
         .filter(|(_, row)| row.all.events != 0 || row.recent.events != 0)
 }

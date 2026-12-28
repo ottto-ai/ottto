@@ -1,6 +1,7 @@
 //! Ordered evidence and prefix charges for one measured window start.
 
 use crate::composition_kinds::{names, split_tokens, Part};
+use crate::upload_policy::owner_names::in_path;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -129,7 +130,7 @@ impl Parts {
                     || name.as_deref().is_some_and(|name| {
                         names::tool_holds_key(name)
                             // The one kind that is a path.
-                            || (*kind == Kind::Instructions && crate::owner_names::in_path(name))
+                            || (*kind == Kind::Instructions && in_path(name))
                     }))
             {
                 *name = None;

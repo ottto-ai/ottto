@@ -33,10 +33,10 @@
 
 use crate::context_file_counts::{load_or_create_salt, measure_bytes, FileCounts, MAX_FILE_BYTES};
 use crate::context_footprint::{
-    request_content_hash_for_request, resolve_repository_identity, safe_text, saved_text,
-    sha256_hex, utc_day_of_unix, workspace_label, CodexSkillBudgetSource, CodexSkillListInput,
-    ContextFootprintCategoryInput, ContextFootprintIngestRequest, ContextFootprintItemInput,
-    PassAccount, RepositoryIdentity, UtcDay,
+    request_content_hash_for_request, resolve_repository_identity, safe_path, safe_text,
+    saved_text, sha256_hex, utc_day_of_unix, workspace_label, CodexSkillBudgetSource,
+    CodexSkillListInput, ContextFootprintCategoryInput, ContextFootprintIngestRequest,
+    ContextFootprintItemInput, PassAccount, RepositoryIdentity, UtcDay,
 };
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
@@ -984,9 +984,7 @@ fn sized_item(
         tokens: char_count(&String::from_utf8_lossy(bytes)),
         pct: None,
         source: Some(source.to_string()),
-        relative_path: relative_path
-            .filter(|path| !crate::owner_names::in_path(path))
-            .and_then(|path| safe_text(path, 512)),
+        relative_path: relative_path.and_then(|path| safe_path(path, 512)),
         loading_mode: "always_on".to_string(),
         file_counts: FileCounts {
             truncated_by_limit: Some(truncated),

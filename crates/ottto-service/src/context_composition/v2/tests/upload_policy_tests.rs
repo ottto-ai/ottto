@@ -59,7 +59,7 @@ fn source_methodology_hashes_include_rendered_additions_and_codex_surfaces() {
 fn a_file_with_a_name_of_the_owner_is_not_listed() {
     let mut scope = scope_with_file();
     let alone = super::details::payload(&scope, true, true);
-    let account = crate::owner_names::account().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     let day = day_of(base_now().date());
     for path in [
         format!("docs/{account}/a.md"),
@@ -78,6 +78,10 @@ fn a_file_with_a_name_of_the_owner_is_not_listed() {
     }
     let sent = super::details::payload(&scope, true, true);
     assert_eq!(sent, alone);
+    // Sent without names, the totals count these files too.
+    let off = withheld_payload(&scope, true, false);
+    assert_eq!(off["top_files_withheld"]["files"], 4);
+    assert!(!off.to_string().contains(account));
 }
 
 #[test]
