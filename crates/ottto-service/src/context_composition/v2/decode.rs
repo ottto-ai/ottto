@@ -424,7 +424,7 @@ pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {
 pub(super) struct Joined {
     chars: usize,
     parts: usize,
-    line_ends: usize,
+    lines: usize,
     visible: Visible,
 }
 
@@ -440,8 +440,10 @@ pub(super) enum Visible {
     Counted(u64),
 }
 
-pub(super) fn line_ends(text: &str) -> usize {
-    text.bytes().filter(|&byte| byte == b'\n').count()
+/// The lines of a text, its last one with or without an end.
+pub(super) fn line_count(text: &str) -> usize {
+    let ends = text.bytes().filter(|&byte| byte == b'\n').count();
+    ends + usize::from(!text.is_empty() && !text.ends_with('\n'))
 }
 
 /// The estimated tokens of texts, each counted alone.
@@ -463,9 +465,9 @@ impl Joined {
         }
     }
 
-    /// The lines of all the texts, the last of each with or without its end.
+    /// The lines of all the texts.
     pub(super) fn lines(&self) -> u64 {
-        (self.line_ends + self.parts) as u64
+        self.lines as u64
     }
 
     /// A length with no text behind it: the whole item keeps its length.
@@ -490,7 +492,7 @@ impl Joined {
             }
         };
         self.push_chars(text.chars().count());
-        self.line_ends += line_ends(text);
+        self.lines += line_count(text);
         self.visible = visible.unwrap_or_default();
     }
 

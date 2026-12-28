@@ -20,7 +20,7 @@ use super::decode::{
     tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, PermissionView, Raw, Rendering,
     Visible,
 };
-use super::file::{result_key, result_rows, LineSink, Source};
+use super::file::{divides, result_key, result_rows, LineSink, Source};
 use super::window_start::claude::{answered, At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
@@ -863,7 +863,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     };
                     let key = result_key(&call, labels && origin_labels, command, images.count);
                     let hidden = persisted_output(block.content, tokens);
-                    let length = tokens.saturating_add(images.tokens);
                     let weight = Weight::new(visible, RESULT_FRAME, images.tokens, search);
                     let (named, status) = if let (Some(skill), Some(id)) = (skill, id) {
                         let (named, status) = skill_result(
@@ -883,27 +882,35 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         (None, status)
                     };
                     if let Some(w) = out.counter(state, copied) {
+                        // Only the text is divided. An image stays with the call.
+                        let image = Weight(split_weight(0, None, images.tokens, false), None);
                         let whole = weight.tokens();
+                        let text = whole.saturating_sub(image.tokens());
                         // Several rows divide the step, so the text is weighed.
-                        let (weight, held) = if call.shares.iter().any(|s| s.command.is_some()) {
+                        let (weight, held) = if divides(&call) {
                             (weight.now(), None)
                         } else {
                             (weight.0, Some(weight))
                         };
-                        let mut overhead = split_weight(0, None, images.tokens, false);
-                        let sizes = [length, weight];
-                        let rows = result_rows(&call, key.clone(), lines, sizes, files);
+                        let sizes = [tokens, weight.saturating_sub(image.0), text];
+                        let mut rows = result_rows(&call, key.clone(), lines, sizes, files);
+                        rows[0].length = rows[0].length.saturating_add(images.tokens);
+                        rows[0].weight = rows[0].weight.saturating_add(image.0);
+                        rows[0].tokens = rows[0].tokens.saturating_add(image.tokens());
+                        for row in rows.iter().filter(|row| row.beside) {
+                            w.beside(&row.key);
+                        }
                         let shares = rows.into_iter().map(|row| ResultShare {
                             key: row.key,
                             length: row.length,
                             weight: row.weight,
-                            tokens: row.weight.saturating_mul(TEXT_HUNDREDTHS) / 100,
+                            tokens: row.tokens,
                             whole,
-                            ran: row.ran,
+                            main: row.main,
                             // An image is none of a file's text.
                             files: (!row.files.is_empty()).then_some(ResultFiles {
                                 weight: row.weight,
-                                overhead: std::mem::take(&mut overhead),
+                                overhead: if row.main { image.0 } else { 0 },
                                 files: row.files,
                             }),
                         });

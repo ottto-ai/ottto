@@ -787,20 +787,6 @@ struct Row {
     /// Large results, credited to the request that carries them.
     #[serde(default, skip_serializing_if = "no_large")]
     l: LargeCells,
-    /// Commands it ran in beside the main program, credited with the calls.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    x: u64,
-}
-
-/// What a row of a command's result says about its program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ran {
-    /// The main program: the call counts here.
-    Call,
-    /// It ran beside the main one.
-    Beside,
-    /// Another row of the command has the same program.
-    Counted,
 }
 
 /// One row's share of a result: its length, split weight and estimated tokens,
@@ -811,7 +797,8 @@ pub(crate) struct ResultShare {
     pub(crate) weight: u64,
     pub(crate) tokens: u64,
     pub(crate) whole: u64,
-    pub(crate) ran: Ran,
+    /// The output's main row, which counts it when it is large.
+    pub(crate) main: bool,
     pub(crate) files: Option<files::ResultFiles>,
 }
 
@@ -823,7 +810,7 @@ impl From<(Key, u64)> for ResultShare {
             weight: length,
             tokens: length,
             whole: length,
-            ran: Ran::Call,
+            main: true,
             files: None,
         }
     }
@@ -851,6 +838,19 @@ struct Apart {
     k: Key,
     held: [u64; 3],
     called: bool,
+    /// Commands its program ran in beside the main one, not yet credited.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    x: u64,
+}
+
+fn apart<'a>(calls: &'a mut Vec<Apart>, key: &Key) -> &'a mut Apart {
+    let new = || Apart {
+        k: key.clone(),
+        held: [0; 3],
+        called: false,
+        x: 0,
+    };
+    slot(calls, |entry| entry.k == *key, new)
 }
 
 fn no_large(l: &LargeCells) -> bool {
@@ -1156,7 +1156,6 @@ impl Window {
             w: [0; 2],
             t: [0; 4],
             l: [0; 2],
-            x: 0,
         });
         self.rows.len() - 1
     }
@@ -1741,10 +1740,9 @@ impl Window {
             let row = &mut self.rows[index];
             if share.whole > LARGE_OUTPUT {
                 let [count, sum] = &mut row.l;
-                bump(count, u64::from(share.ran == Ran::Call));
+                bump(count, u64::from(share.main));
                 bump(sum, share.tokens);
             }
-            bump(&mut row.x, u64::from(share.ran == Ran::Beside));
         }
         self.marks.admit(waiting);
         if let Some(index) = call.map(|key| self.index(key)).or(first) {
@@ -1765,17 +1763,17 @@ impl Window {
 
     /// One call of `key`, whatever result its text is in.
     pub(crate) fn call(&mut self, key: Key, status: CallStatus) {
-        let new = || Apart {
-            k: key.clone(),
-            held: [0; 3],
-            called: false,
-        };
-        let entry = slot(&mut self.calls, |entry| entry.k == key, new);
+        let entry = apart(&mut self.calls, &key);
         let failed = u64::from(status == CallStatus::Failed);
         let unknown = u64::from(status == CallStatus::Unknown);
         for (held, by) in entry.held.iter_mut().zip([1, failed, unknown]) {
             bump(held, by);
         }
+    }
+
+    /// One command in which the program of `key` ran beside the main one.
+    pub(crate) fn beside(&mut self, key: &Key) {
+        bump(&mut apart(&mut self.calls, key).x, 1);
     }
 
     /// Keep each raw definition until compaction. A checkpoint without hashes
@@ -1812,14 +1810,9 @@ impl Window {
             row.k = key(&row.k);
         }
         for entry in take(&mut self.calls) {
-            let k = key(&entry.k);
-            let new = || Apart {
-                k: k.clone(),
-                held: [0; 3],
-                called: false,
-            };
-            let kept = slot(&mut self.calls, |kept| kept.k == k, new);
+            let kept = apart(&mut self.calls, &key(&entry.k));
             kept.called |= entry.called;
+            bump(&mut kept.x, entry.x);
             for (held, by) in kept.held.iter_mut().zip(entry.held) {
                 bump(held, by);
             }
@@ -1837,6 +1830,10 @@ impl Window {
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
         for entry in &mut self.calls {
+            if entry.x > 0 {
+                let today = day_sums(&mut self.out, self.day);
+                today.add_extra_calls(self.start, &entry.k, &self.model, take(&mut entry.x));
+            }
             let [calls, failed, unknown] = take(&mut entry.held);
             if calls == 0 {
                 continue;
@@ -1858,10 +1855,6 @@ impl Window {
             if carried && !no_large(&row.l) {
                 let today = day_sums(&mut self.out, self.day);
                 today.add_large(self.start, &row.k, &self.model, &take(&mut row.l));
-            }
-            if row.x > 0 {
-                let today = day_sums(&mut self.out, self.day);
-                today.add_extra_calls(self.start, &row.k, &self.model, take(&mut row.x));
             }
             if row.held == [0; 6] {
                 continue;

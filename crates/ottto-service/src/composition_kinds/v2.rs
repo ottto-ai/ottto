@@ -180,22 +180,26 @@ pub(super) fn shell_shares(output: &ShellOutput) -> Vec<CallShare> {
             shares.push((CallShare { lines, ..share }, shown));
         }
     }
-    let named = |part: Part, shown: Shown| {
-        if !output.uneven {
-            return shown.name.unwrap_or("other").into();
+    // Each kind's programs, with one name where the amounts are not known.
+    let mut kinds: Vec<(Part, Vec<Shown>)> = Vec::new();
+    for (share, shown) in shares.iter().filter(|_| output.uneven) {
+        match kinds.iter_mut().find(|(part, _)| *part == share.part) {
+            Some((_, programs)) => programs.push(*shown),
+            None => kinds.push((share.part, vec![*shown])),
         }
-        let same = shares.iter().filter(|(share, _)| share.part == part);
-        one_command(&same.map(|(_, shown)| *shown).collect::<Vec<_>>())
-    };
-    let names: Vec<Box<str>> = (shares.iter())
-        .map(|(share, shown)| named(share.part, *shown))
+    }
+    let joined: Vec<(Part, Box<str>)> = (kinds.iter())
+        .map(|(part, programs)| (*part, one_command(programs)))
         .collect();
     let mut shares: Vec<CallShare> = shares
         .into_iter()
-        .zip(names)
-        .map(|((share, _), name)| CallShare {
-            command: Some(name),
-            ..share
+        .map(|(share, shown)| {
+            let joined = joined.iter().find(|(part, _)| *part == share.part);
+            let own = || shown.name.unwrap_or("other").into();
+            CallShare {
+                command: Some(joined.map_or_else(own, |(_, name)| name.clone())),
+                ..share
+            }
         })
         .collect();
     // The call counts beside the skill its main program read.
@@ -213,14 +217,17 @@ pub(crate) fn line_weights(shares: &[CallShare], lines: Option<u64>) -> Vec<u64>
         let lines = share.lines?;
         Some(u64::from(share.weight) * u64::from(lines))
     };
-    let rest = lines.map_or(USUAL_LINES, |lines| {
+    let open = shares.iter().filter(|share| share.lines.is_none());
+    let open: u64 = open.map(|share| u64::from(share.weight)).sum();
+    // The lines the parts without a limit share, at least one for each.
+    let rest = lines.map_or(open * USUAL_LINES, |lines| {
         let known: u64 = shares.iter().filter_map(limited).sum();
-        let open = shares.iter().filter(|share| share.lines.is_none());
-        let open: u64 = open.map(|share| u64::from(share.weight)).sum();
-        let left = lines.saturating_mul(SEGMENT_WEIGHT.into());
-        (left.saturating_sub(known) / open.max(1)).max(1)
+        let all = lines.saturating_mul(SEGMENT_WEIGHT.into());
+        all.saturating_sub(known).max(open)
     });
-    let weigh = |share| limited(share).unwrap_or(u64::from(share.weight) * rest);
+    let part = |weight: u32| u128::from(weight) * u128::from(rest) / u128::from(open.max(1));
+    // No part of `rest` is larger than it.
+    let weigh = |share| limited(share).unwrap_or_else(|| part(share.weight) as u64);
     shares.iter().map(weigh).collect()
 }
 

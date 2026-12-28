@@ -51,6 +51,7 @@ fn a_filter_behind_a_group_never_names_and_a_line_end_ends_no_pipe() {
         ("cat f |\n  grep x", "grep"),
         ("cat f |\n\n  # why\n  head -50\nls", "cat"),
         ("ls\ncat f |\n  grep x |\n  head -50", "grep"),
+        ("ls; rg x | \\\n  head -100", "rg"),
     ]);
 }
 

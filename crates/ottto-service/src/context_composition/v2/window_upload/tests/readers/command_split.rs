@@ -33,7 +33,12 @@ fn claude(script: &str, output: &str, failed: bool) -> DaySums {
     if failed {
         result["message"]["content"][0]["is_error"] = json!(true);
     }
-    finish_claude([call, result, reply("second", 1060)])
+    let mut next = reply("second", 1060);
+    // Input has its types only with a model.
+    for reply in [&mut call, &mut next] {
+        reply["message"]["model"] = json!("claude-opus-5-6");
+    }
+    finish_claude([call, result, next])
 }
 
 fn codex(script: &str, output: &str, failed: bool) -> DaySums {
@@ -43,6 +48,7 @@ fn codex(script: &str, output: &str, failed: bool) -> DaySums {
         item["exit_code"] = json!(1);
     }
     codex_days([
+        json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}).to_string(),
         cell(1, "c1"),
         usage(2, 1, 100, 10, 0),
         inner(3, item),
@@ -113,6 +119,26 @@ fn a_program_without_a_limit_has_the_rest_of_the_lines() {
     }
 }
 
+/// [money] Programs without a limit share what is left also when it is no
+/// whole number of lines, and the end of the last line begins no new one.
+#[test]
+fn the_rest_of_the_lines_is_shared_exactly() {
+    let script = "rg x | head -2; git status; cat a.rs";
+    let long = text(5).replace("forty", &"forty".repeat(200));
+    for (read, output) in [(READERS[0], long.clone()), (READERS[1], long + "\n")] {
+        let day = read(script, &output, false);
+        let rows = split(&day);
+        let [("git", _, git), ("search", _, rg), ("shell_read", _, cat)] = rows[..] else {
+            panic!("{rows:?}");
+        };
+        // 2 lines, 1.5 and 1.5 of 5.
+        let all = total(&day);
+        assert!(rg[2].abs_diff(all * 4 / 10) <= 1, "{rows:?}");
+        assert!(git[2].abs_diff(all * 3 / 10) <= 1, "{rows:?}");
+        assert!(cat[2].abs_diff(git[2]) <= 1, "{rows:?}");
+    }
+}
+
 /// [behaviour] A program that ran for two kinds of work ran in one command.
 #[test]
 fn a_program_with_two_rows_is_counted_once() {
@@ -130,6 +156,53 @@ fn a_program_with_two_rows_is_counted_once() {
             ("skill_file", "cat", 1, 0),
         ];
         assert_eq!(rows, expected);
+    }
+}
+
+/// [behaviour] The same beside another main program: one extra command, on one
+/// of its rows.
+#[test]
+fn a_program_with_two_rows_beside_the_main_one_ran_in_one_more_command() {
+    for read in READERS {
+        let script = "sed -n '1,90p' a.rs; cat b.rs skills/x/SKILL.md | head -20";
+        let day = read(script, &text(110), false);
+        let mut cat: Vec<_> = split(&day).into_iter().filter(|r| r.1 == "cat").collect();
+        cat.sort_by_key(|row| row.2[3]);
+        let [(_, _, none), (_, _, one)] = cat[..] else {
+            panic!("{cat:?}");
+        };
+        assert_eq!(([none[0], none[3]], [one[0], one[3]]), ([0, 0], [0, 1]));
+        assert_eq!(sum(&day, 0), 1);
+    }
+}
+
+/// [money] A part that shows one line has no row. The parts beside it have its
+/// tokens, so the command has all of them, by type too, and one call.
+#[test]
+fn a_part_of_one_line_leaves_its_tokens_to_the_others() {
+    // Only the first one's sample has input types.
+    for (read, typed) in READERS.into_iter().zip([true, false]) {
+        let types = |day: &DaySums| {
+            let rows = day.types.iter().flat_map(|(_, rows)| rows);
+            rows.fold([0; 5], |mut all: [u64; 5], row| {
+                all.iter_mut().zip(row.2).for_each(|(all, by)| *all += by);
+                all
+            })
+        };
+        let others = "rg x | head -20; sed -n '1,60p' a.rs";
+        let day = read(&format!("pwd; date; {others}"), &text(82), false);
+        let without = read(others, &text(80), false);
+        let rows = split(&day);
+        let [("search", "rg", rg), ("shell_read", "sed", sed)] = rows[..] else {
+            panic!("{rows:?}");
+        };
+        assert!(sed[2].abs_diff(3 * rg[2]) <= 3, "{rows:?}");
+        assert_eq!(
+            [0, 1, 4].map(|c| sum(&day, c)),
+            [0, 1, 4].map(|c| sum(&without, c))
+        );
+        assert_eq!(types(&day), types(&without));
+        assert_eq!(types(&day) != [0; 5], typed);
     }
 }
 
@@ -169,6 +242,120 @@ fn a_large_output_is_the_whole_commands() {
         let day = read("rg x | head -10; cat a.rs | head -90", &text(100), false);
         assert!(day.large.iter().flatten().all(|(_, rows)| rows.is_empty()));
     }
+}
+
+/// [behaviour] An image stays with the main program and none of it is a file's
+/// text. Whether the output is large, its image included, holds for all rows.
+#[test]
+fn an_image_stays_with_the_main_program() {
+    let image = json!({"type":"image","source":{"type":"base64",
+        "media_type":"image/png","data":PNG}});
+    for (script, main) in [
+        ("git status; cat /work/a.rs", "git"),
+        ("cat /work/a.rs; git status", "shell_read"),
+    ] {
+        let days = [false, true].map(|with_image| {
+            let mut call = bash();
+            call["message"]["content"][0]["input"]["command"] = json!(script);
+            let mut result = result("");
+            let mut content = vec![json!({"type":"text","text":text(20)})];
+            content.extend(with_image.then(|| image.clone()));
+            result["message"]["content"][0]["content"] = json!(content);
+            // All of the result is paid for, so each length is a whole one.
+            finish_claude([call, result, reply("second", 9000)])
+        });
+        let other = if main == "git" { "shell_read" } else { "git" };
+        let [none, one] = days.each_ref().map(|day| row(day, other).2[2]);
+        assert_eq!(none, one, "{script}");
+        let [none, one] = days.each_ref().map(|day| row(day, main).2);
+        assert!(one[2] > none[2] && one[10] == 1, "{script}");
+        // The file has no more than its text.
+        let costs = days.each_ref().map(|day| {
+            let reads = day.file_costs.as_ref().unwrap().reads();
+            reads.iter().map(|file| file.3).collect::<Vec<_>>()
+        });
+        assert_eq!(costs[0], costs[1], "{script}");
+    }
+    let text = text(500);
+    let day = codex_days([
+        json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}).to_string(),
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, command("git status; rg x", &text[..19_896])),
+        item(
+            4,
+            json!({"type":"custom_tool_call_output","call_id":"c1","output":[
+                {"type":"input_text","text":&text[..19_896]},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")}]}),
+        ),
+        usage(5, 2, 9000, 0, 0),
+    ]);
+    let large = day.large.iter().flatten().flat_map(|(_, rows)| rows);
+    let mut large: Vec<_> = large.map(|row| (row.0 .2.as_deref(), row.2)).collect();
+    large.sort();
+    let [(Some("git status"), [1, git]), (Some("rg"), [0, rg])] = large[..] else {
+        panic!("{large:?}");
+    };
+    assert_eq!((git - rg, git + rg), (59, 4_974 + 59));
+}
+
+/// [money] The rows of a large output have its tokens, none more or less, also
+/// where the text is counted for the split.
+#[test]
+fn the_rows_of_a_large_output_add_up_to_it() {
+    let sum = |script: &str| {
+        let words: Vec<_> = (0..3031)
+            .map(|_| json!({"type":"text","text":"one"}))
+            .collect();
+        let mut call = bash();
+        call["message"]["model"] = json!("claude-opus-5-6");
+        call["message"]["content"][0]["input"]["command"] = json!(script);
+        let mut result = result("");
+        result["message"]["content"][0]["content"] = json!(words);
+        let day = finish_claude([call, result, reply("second", 9000)]);
+        let rows = day.large.iter().flatten().flat_map(|(_, rows)| rows);
+        rows.fold([0; 2], |all, row| [all[0] + row.2[0], all[1] + row.2[1]])
+    };
+    crate::start_token_meter::with_test_lend(|| {
+        for script in [
+            "rg x",
+            "git status; rg x",
+            "git status; rg x; cat f | head -7",
+        ] {
+            assert_eq!(sum(script), [1, 5001], "{script}");
+        }
+    });
+}
+
+/// [behaviour] A Codex command that ends after its cell returned counts then,
+/// for all its programs, and not before.
+#[test]
+fn programs_count_when_their_codex_command_ends() {
+    let script = "git status | head -30; rg x";
+    let named = json!({"type":"custom_tool_call","name":"exec","call_id":"c1","input":
+        format!("const r = await tools.exec_command({{cmd: \"{script}\"}});")});
+    let day = |late: bool| {
+        let mut call: Value = serde_json::from_str(&item(1, named.clone())).unwrap();
+        call["ordinal"] = json!(1);
+        let mut output: Value =
+            serde_json::from_str(&cell_output(3, "c1", &["Script running"])).unwrap();
+        output["ordinal"] = json!(3);
+        let mut lines = vec![
+            call.to_string(),
+            usage(2, 1, 100, 10, 0),
+            output.to_string(),
+        ];
+        lines.extend(late.then(|| inner(4, with(command(script, "clean"), "id", json!("exec-1")))));
+        lines.push(usage(5, 2, 200, 0, 0));
+        codex_days(lines)
+    };
+    let extra = |day: &DaySums| {
+        let rows = day.extra_calls.iter().flatten().flat_map(|(_, rows)| rows);
+        rows.map(|row| (row.0 .2.as_deref().unwrap().to_owned(), row.2))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(extra(&day(false)), []);
+    assert_eq!(extra(&day(true)), [("rg".to_owned(), 1)]);
 }
 
 /// [money] The files a program shows are in its own row, with its tokens.

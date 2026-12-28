@@ -892,6 +892,7 @@ impl ParseState {
                 .map(|c| {
                     216 + c.skill.as_deref().map_or(0, str::len)
                         + c.command.as_deref().map_or(0, str::len)
+                        + c.class.shares.len() * 96
                         + c.items.len() * 192
                 })
                 .sum::<usize>()
@@ -1046,7 +1047,7 @@ impl StoredParse {
                 .iter()
                 .map(|call| {
                     248 + call.skill.as_deref().map_or(0, str::len)
-                        + call.shares.len() * 96
+                        + (call.shares.len() + call.programs.len()) * 96
                         + call.items.len() * 192
                         + call
                             .items

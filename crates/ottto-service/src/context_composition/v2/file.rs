@@ -16,7 +16,7 @@ use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::files::{count, Limit, Name, Place as FilePlace};
-use crate::context_counter::{Key, Ran, Window};
+use crate::context_counter::{Key, Window};
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
@@ -493,12 +493,16 @@ pub(super) fn result_key(
     key
 }
 
-/// One row of a call's result: its share of the length and of the split weight.
+/// One row of a call's result: its share of the length, of the split weight
+/// and of the estimated tokens.
 pub(super) struct ResultRow {
     pub(super) key: Key,
     pub(super) length: u64,
     pub(super) weight: u64,
-    pub(super) ran: Ran,
+    pub(super) tokens: u64,
+    pub(super) main: bool,
+    /// Its program ran beside the main one, and no row before says so.
+    pub(super) beside: bool,
     pub(super) files: Vec<(Name, u64, u64)>,
 }
 
@@ -506,29 +510,32 @@ pub(super) struct ResultRow {
 /// tokens and whether the result has not shown it before.
 pub(super) type SharedFile = (kinds::Part, Option<Box<str>>, (Name, u64, u64));
 
+/// Whether a call's result has a row for each kind of work and program.
+pub(super) fn divides(class: &CallClass) -> bool {
+    let row = |share: &kinds::CallShare| (share.part, share.command.clone());
+    let first = class.shares.first().map(row);
+    (class.shares.iter()).all(|share| share.command.is_some())
+        && (class.shares.iter()).any(|share| Some(row(share)) != first)
+}
+
 /// The rows of one call's result, the call's own first: one for each kind of
 /// work and program of a shell command, else one.
 pub(super) fn result_rows(
     class: &CallClass,
     key: Key,
     lines: Option<u64>,
-    [length, weight]: [u64; 2],
+    [length, weight, tokens]: [u64; 3],
     files: Vec<SharedFile>,
 ) -> Vec<ResultRow> {
-    let row = |key, ran| ResultRow {
-        key,
-        length: 0,
-        weight: 0,
-        ran,
-        files: Vec::new(),
-    };
-    let named = |share: &kinds::CallShare| share.command.is_some();
-    if key.2.is_none() || class.shares.is_empty() || !class.shares.iter().all(named) {
+    if key.2.is_none() || !divides(class) {
         return vec![ResultRow {
+            key,
             length,
             weight,
+            tokens,
+            main: true,
+            beside: false,
             files: files.into_iter().map(|(.., file)| file).collect(),
-            ..row(key, Ran::Call)
         }];
     }
     let mut rows: Vec<ResultRow> = Vec::new();
@@ -536,22 +543,27 @@ pub(super) fn result_rows(
         (rows.iter()).position(|row| *row.key.0 == *part.as_str() && row.key.2 == *command)
     };
     let weights = kinds::line_weights(&class.shares, lines);
-    let sizes = kinds::split_tokens(length, &weights).into_iter();
-    let sizes = sizes.zip(kinds::split_tokens(weight, &weights));
-    for (share, (length, weight)) in class.shares.iter().zip(sizes) {
+    let [lengths, sizes, large] =
+        [length, weight, tokens].map(|total| kinds::split_tokens(total, &weights));
+    for (i, share) in class.shares.iter().enumerate() {
         let at = place(&rows, share.part, &share.command).unwrap_or_else(|| {
-            let ran = match rows.iter().any(|row| row.key.2 == share.command) {
-                _ if rows.is_empty() => Ran::Call,
-                true => Ran::Counted,
-                false => Ran::Beside,
-            };
+            let main = rows.is_empty();
             let Key(_, tool, _, file_type) = key.clone();
             let part = share.part.as_str().into();
-            rows.push(row(Key(part, tool, share.command.clone(), file_type), ran));
+            rows.push(ResultRow {
+                key: Key(part, tool, share.command.clone(), file_type),
+                length: 0,
+                weight: 0,
+                tokens: 0,
+                main,
+                beside: !main && rows.iter().all(|row| row.key.2 != share.command),
+                files: Vec::new(),
+            });
             rows.len() - 1
         });
-        rows[at].length += length;
-        rows[at].weight += weight;
+        rows[at].length += lengths[i];
+        rows[at].weight += sizes[i];
+        rows[at].tokens += large[i];
     }
     for (part, command, file) in files {
         let at = place(&rows, part, &command).unwrap_or(0);

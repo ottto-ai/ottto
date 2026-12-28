@@ -609,6 +609,8 @@ impl<'a> Lexer<'a> {
                 ' ' | '\t' | '\r' => {
                     self.bump();
                 }
+                // The line goes on: no word, and no end of one.
+                '\\' if self.starts_with("\\\n") => self.pos += 2,
                 '\n' => {
                     self.bump();
                     self.skip_heredoc_bodies();
