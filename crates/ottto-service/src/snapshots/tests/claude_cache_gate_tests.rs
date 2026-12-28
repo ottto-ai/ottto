@@ -684,3 +684,103 @@ fn claude_cache_reasons_follow_the_reply_through_completion() {
         snapshot_upload_body_witness(&offer(None, true, usize::MAX))
     );
 }
+
+/// [money] The same transcript with and without the reason step: the whole
+/// body differs only by the added condition, for a plain rebuild and for one
+/// after a compaction or a model change.
+#[test]
+fn claude_cache_reason_is_the_only_difference_in_the_body() {
+    let now = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    let plain = cached(ROOT, "cold", &stamp(now, -20), 0);
+    let other_model = plain.replace("claude-haiku-4-5", "claude-sonnet-4-6");
+    let compacted = boundary(ROOT, &stamp(now, -25), 100_000, 20_000);
+    for (between, cold, kind, reason, explanation) in [
+        (
+            "",
+            &plain,
+            "tools_changed",
+            "claude_tools_changed",
+            "unclear",
+        ),
+        (
+            "",
+            &plain,
+            "system_changed",
+            "claude_system_changed",
+            "unclear",
+        ),
+        (
+            "",
+            &plain,
+            "messages_changed",
+            "claude_messages_changed",
+            "unclear",
+        ),
+        (
+            compacted.as_str(),
+            &plain,
+            "messages_changed",
+            "claude_messages_changed",
+            "compaction",
+        ),
+        (
+            "",
+            &other_model,
+            "system_changed",
+            "claude_system_changed",
+            "model_change",
+        ),
+    ] {
+        let dir = crate::test_scratch::ScratchDir::new("cache-reason-body");
+        let root = dir.as_ref().canonicalize().unwrap();
+        let mut line: Value = serde_json::from_str(cold).unwrap();
+        line["message"]["diagnostics"] = json!({"cache_miss_reason":{"type":kind}});
+        write(
+            &root.join(format!("{ROOT}.jsonl")),
+            &[
+                cached(ROOT, "warm", &stamp(now, -30), 90_000),
+                between.to_string(),
+                format!("{line}\n"),
+                cached(ROOT, "later", &stamp(now, -10), 90_000),
+            ],
+        );
+        let roots = std::slice::from_ref(&root);
+        let body = |with_reason: bool| {
+            let mut index = ScanIndex::default();
+            let mut scan = scan_source_roots_with_test_limit(
+                SnapshotSource::ClaudeCode,
+                roots,
+                &mut index,
+                &stamp(now, 0),
+                BACKFILL_WINDOW_DAYS,
+                4,
+            )
+            .unwrap();
+            fold(&mut scan.snapshots, &no_reports(), &mut index);
+            if with_reason {
+                scan.prepare_claude_cache_rows(&index, roots, &BTreeMap::new(), |item| {
+                    prepare_cache_observations(item, None);
+                    usize::MAX
+                });
+            }
+            let mut item = scan.snapshots.remove(0);
+            prepare_cache_observations(&mut item, None);
+            assert_eq!(item.request_count, 3);
+            (rows(&item), serde_json::to_string(&item).unwrap())
+        };
+        let ((before, without), (after, with)) = (body(false), body(true));
+        assert_eq!((before.len(), after.len()), (1, 1));
+        assert_eq!(before[0].explanation_code, explanation);
+        let mut conditions = before[0].supporting_conditions.clone();
+        assert!(!without.contains(reason));
+        conditions.push(reason.into());
+        assert_eq!(after[0].supporting_conditions, conditions);
+        let added = if conditions.len() == 1 {
+            format!("\"{reason}\"")
+        } else {
+            format!(",\"{reason}\"")
+        };
+        assert!(with.contains(&added));
+        assert_eq!(with.replace(&added, ""), without, "{kind} {explanation}");
+    }
+}
