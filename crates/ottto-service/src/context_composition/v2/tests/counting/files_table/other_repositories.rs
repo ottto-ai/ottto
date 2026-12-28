@@ -156,10 +156,17 @@ fn a_name_in_another_repository_asks_the_disk_about_no_further_path() {
         ])
     );
 
-    // A session without a repository names none, by the same questions.
+    // A session without a repository names none, and opens no git folder.
     let (name, all) = asked(&root, "other/src/a.rs", None, true);
     assert!(name.0 == Some(Place::Outside) && name.1.is_none());
-    assert_eq!(all, checkout);
+    assert_eq!(
+        all,
+        checkout
+            .into_iter()
+            .filter(|p| !p.starts_with(root.join("other/.git/")))
+            .chain(paths(&["other/.git"]))
+            .collect()
+    );
     // Without names, nothing is asked and nothing is kept.
     let (name, all) = asked(&root, "other/src/a.rs", Some(&own), false);
     assert!(!name.listed() && all.is_empty());

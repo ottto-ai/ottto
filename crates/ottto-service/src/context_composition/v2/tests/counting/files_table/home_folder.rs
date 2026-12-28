@@ -65,7 +65,7 @@ fn a_file_in_no_repository_has_its_path_below_the_home_folder() {
 }
 
 /// [safety] The file, each folder above it and its `.git`: what is asked for a
-/// file of a repository too.
+/// file of a repository too. A path that may not go out is only looked for.
 #[test]
 fn a_home_path_asks_the_disk_about_no_further_path() {
     let root = repositories();
@@ -82,4 +82,7 @@ fn a_home_path_asks_the_disk_about_no_further_path() {
         assert!(name.in_home().is_some());
         assert_eq!(all, expected);
     }
+    write(&root, "Library/a.md");
+    let (_, all) = asked(&root, "Library/a.md", None, true);
+    assert_eq!(all, BTreeSet::from([root.join("Library/a.md")]));
 }

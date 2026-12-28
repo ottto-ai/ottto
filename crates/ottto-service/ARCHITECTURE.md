@@ -1269,9 +1269,10 @@ with the three texts in the path's cell, colons between: a version without this
 place refuses that text as a path and counts the file by type.
 A file in no repository has its path from the home folder on, in a session with
 or without a repository. It is a real file, every folder above it is a real
-folder, none of them a checkout, and it is on the home folder's disk: the walk
-that looks for a repository proves this, and no further path is asked. It stays
-`outside` when the first folder is `Library`, when the name of the home folder
+folder, none of them a checkout, and it has the home folder's disk and owner: the
+walk that looks for a repository proves this. In a session without a repository
+the walk is made for such a path only, and opens nothing. It stays `outside` when
+the first folder is `Library`, when the name of the home folder or of the account
 stands anywhere in the path, and when the path may not go out. A day keeps the
 path after a colon, which a version without this place refuses too. It is sent
 as `home` when the hint's `session_days_home_files_ok` is true, else in the

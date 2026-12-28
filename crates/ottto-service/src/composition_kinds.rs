@@ -791,8 +791,8 @@ fn asked<P: AsRef<Path>>(path: P) -> P {
 enum Plain {
     /// The root of the checkout, and the path in it.
     Checkout(String, String),
-    /// In no checkout: the path below the home folder.
-    Home(String),
+    /// In the home folder and no checkout.
+    Home,
 }
 
 /// The repository of a checkout.
@@ -1015,20 +1015,22 @@ impl GitRootCache {
     /// The disk is asked once a scan for each path.
     pub(crate) fn file_in_checkout(&mut self, raw: &str) -> Option<(&Repository, &str)> {
         self.look_up(raw);
-        let Plain::Checkout(root, relative) = self.plain_paths.get(raw)?.as_ref()? else {
+        let Plain::Checkout(root, _) = self.plain_paths.get(raw)?.as_ref()? else {
             return None;
         };
-        Some((self.hashes.get(root)?.as_ref()?, relative))
+        let root = root.clone();
+        self.root_repository(&root)?;
+        let Plain::Checkout(_, relative) = self.plain_paths.get(raw)?.as_ref()? else {
+            return None;
+        };
+        Some((self.hashes.get(&root)?.as_ref()?, relative))
     }
 
-    /// The path below the home folder of a file in no checkout. By the same
-    /// questions to the disk as `file_in_checkout`.
-    pub(crate) fn file_in_home(&mut self, raw: &str) -> Option<&str> {
+    /// Whether a file lies in the home folder and in no checkout. Asks what
+    /// `file_in_checkout` asks, and opens nothing.
+    pub(crate) fn is_home_file(&mut self, raw: &str) -> bool {
         self.look_up(raw);
-        match self.plain_paths.get(raw)?.as_ref()? {
-            Plain::Home(relative) => Some(relative),
-            Plain::Checkout(..) => None,
-        }
+        matches!(self.plain_paths.get(raw), Some(Some(Plain::Home)))
     }
 
     fn look_up(&mut self, raw: &str) {
@@ -1038,14 +1040,9 @@ impl GitRootCache {
         if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
             self.plain_paths.clear();
         }
-        let plain = plain_path(raw, self.home.as_deref());
-        // A checkout without an identity is no checkout and not the home folder.
-        let plain = plain.filter(|plain| match plain {
-            Plain::Checkout(root, _) => self.root_repository(root).is_some(),
-            Plain::Home(_) => true,
-        });
         self.checked += 1;
-        self.plain_paths.insert(raw.to_string(), plain);
+        self.plain_paths
+            .insert(raw.to_string(), plain_path(raw, self.home.as_deref()));
     }
 
     /// Whether something is at this full path. The disk is asked once a scan,
@@ -1066,9 +1063,9 @@ impl GitRootCache {
 
 /// Where a file lies whose path is plain: a real file at the end, real folders
 /// from the root down to it, no link at any step, no `..`, and no other
-/// checkout on the way. In no checkout it is below the home folder and on the
-/// home folder's disk. This proves the good cases and lists no bad ones:
-/// whatever is not proven, also by an error, is `None`.
+/// checkout on the way. In no checkout it is below the home folder, on the home
+/// folder's disk and of the same owner. This proves the good cases and lists no
+/// bad ones: whatever is not proven, also by an error, is `None`.
 fn plain_path(raw: &str, home: Option<&Path>) -> Option<Plain> {
     use std::os::unix::fs::MetadataExt;
     let normal = |part: &str| !matches!(part, "" | "." | "..");
@@ -1080,29 +1077,24 @@ fn plain_path(raw: &str, home: Option<&Path>) -> Option<Plain> {
     if !found.is_file() {
         return None;
     }
-    let below = |folder: &Path| Some(file.strip_prefix(folder).ok()?.to_str()?.to_string());
-    let mut in_home = None;
+    let mut in_home = false;
     // The first folder with a `.git` is the root, so none lies below it.
     for folder in file.ancestors().skip(1) {
         let real = asked(folder).symlink_metadata().ok()?;
         if !real.is_dir() {
             return None;
         }
-        if Some(folder) == home && real.dev() == found.dev() {
-            in_home = below(folder);
-        }
+        in_home |= Some(folder) == home && (real.dev(), real.uid()) == (found.dev(), found.uid());
         match asked(folder.join(".git")).symlink_metadata() {
             Ok(_) => {
-                return Some(Plain::Checkout(
-                    folder.to_str()?.to_string(),
-                    below(folder)?,
-                ))
+                let path = file.strip_prefix(folder).ok()?.to_str()?;
+                return Some(Plain::Checkout(folder.to_str()?.into(), path.into()));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
-    in_home.map(Plain::Home)
+    in_home.then_some(Plain::Home)
 }
 
 // -------------------------------------------------------------------------
