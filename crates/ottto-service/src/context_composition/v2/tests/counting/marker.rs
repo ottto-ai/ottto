@@ -336,6 +336,20 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
 }
 
 #[test]
+fn damaged_first_marker_ack_does_not_hold_the_folder() {
+    let (env, mut receiver, now, _) = setup("damaged-first-ack");
+    fs::remove_file(marker(&env)).unwrap();
+    fs::write(ack_file(&env), b"{").unwrap();
+    let first = env.run(SOURCE, now, Some(&mut receiver));
+    assert!(!first.windows.contains_key("marker_ack_failed"));
+    assert_eq!(first.windows["markers_created"], 1);
+    assert_eq!(receiver.unit(0)["requests"], 1);
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 1);
+    env.cleanup();
+}
+
+#[test]
 fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones() {
     let (env, mut receiver, now, path) = setup("partial-enumeration");
     env.run(SOURCE, now, Some(&mut receiver));

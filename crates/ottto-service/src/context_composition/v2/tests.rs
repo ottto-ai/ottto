@@ -1654,6 +1654,30 @@ fn damage_scope_state(manifest: &Path, damage: &str) {
 }
 
 #[test]
+fn a_bad_folder_file_is_set_aside_without_new_lines() {
+    for damage in ["bad_manifest", "missing_manifest", "inline_manifest"] {
+        let env = Env::new(&format!("composition-idle-{damage}"));
+        let now = base_now();
+        let path = env.root.join("p/a.jsonl");
+        write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+        env.run(Source::Claude, now, None);
+        damage_scope_state(&manifest_of(&env, &env.cwd()), damage);
+        let stats = env.run(Source::Claude, now, None);
+        assert_eq!(
+            (
+                stats.bad_state,
+                stats.scopes_quarantined,
+                stats.files_quarantined
+            ),
+            (1, 1, 1),
+            "{damage}"
+        );
+        assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
+        env.cleanup();
+    }
+}
+
+#[test]
 fn file_created_after_install_is_read_in_full_and_once_after_a_crash() {
     let env = Env::new("composition-v2-new-after-install");
     let now = base_now();

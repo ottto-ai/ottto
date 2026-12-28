@@ -83,11 +83,7 @@ fn reconcile_pins(
     for scope_id in scopes {
         let path = scope_path(state_dir, source, &scope_id);
         let marker = path.with_extension("committed");
-        #[derive(Deserialize)]
-        struct Generation {
-            generation: u64,
-        }
-        let saved = read_json::<Generation>(&path);
+        let saved = load_scope(&path, source, &scope_id);
         if matches!(&saved, Ok(None))
             && !index.scope_generations.contains_key(&scope_id)
             && !marker.exists()
@@ -96,22 +92,7 @@ fn reconcile_pins(
             // installation pins still authorize their unfinished first read.
             continue;
         }
-        if let Ok(Some(saved)) = saved {
-            let indexed = index.scope_generations.get(&scope_id) == Some(&saved.generation);
-            if marker.is_file() {
-                index.initializing_windows.remove(&scope_id);
-                if indexed {
-                    continue;
-                }
-            } else if indexed && index.initializing_windows.contains(&scope_id) {
-                // The pins already match. Retry just the history check and marker.
-                initialize_marker(run, source, index, &scope_id, saved.generation, stats);
-                continue;
-            } else if indexed && index.owed_windows.contains(&scope_id) {
-                // Unexplained marker loss. Only restoration can authorize a retry.
-                continue;
-            }
-        } else {
+        let Ok(Some(mut scope)) = saved else {
             // A pending reset deliberately has no active manifest.
             if index.quarantined_scopes.contains_key(&scope_id) {
                 continue;
@@ -119,13 +100,21 @@ fn reconcile_pins(
             stats.bad_state += 1;
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
-        }
-        let loaded = load_scope(&path, source, &scope_id).ok().flatten();
-        let Some(mut scope) = loaded else {
-            stats.bad_state += 1;
-            quarantine_scope(run, source, &scope_id, &path, index, today, stats);
-            continue;
         };
+        let indexed = index.scope_generations.get(&scope_id) == Some(&scope.generation);
+        if marker.is_file() {
+            index.initializing_windows.remove(&scope_id);
+            if indexed {
+                continue;
+            }
+        } else if indexed && index.initializing_windows.contains(&scope_id) {
+            // The pins already match. Retry just the history check and marker.
+            initialize_marker(run, source, index, &scope_id, scope.generation, stats);
+            continue;
+        } else if indexed && index.owed_windows.contains(&scope_id) {
+            // Unexplained marker loss. Only restoration can authorize a retry.
+            continue;
+        }
         if scope.load_all_shards(&path).is_err() {
             stats.bad_state += 1;
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
@@ -225,8 +214,8 @@ fn initialize_marker(
 ) {
     let ack = ack_path(&run.state_dir, source, id);
     let path = scope_path(&run.state_dir, source, id);
-    match read_json::<UploadAck>(&ack) {
-        Err(()) => {
+    match UploadAck::load(&ack) {
+        Err(_) => {
             stats.count("marker_ack_failed", 1);
             index.initializing_windows.insert(id.to_owned());
             index.owed_windows.insert(id.to_owned());

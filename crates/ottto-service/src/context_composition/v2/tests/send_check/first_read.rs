@@ -3,7 +3,7 @@ use super::*;
 
 /// One measured request that calls the tool `word`, with its window closed.
 /// The call has no time unless it is `timed`.
-fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Value> {
+pub(super) fn request(source: Source, cwd: &str, n: i64, word: &str, timed: bool) -> Vec<Value> {
     let mut lines = work(source, cwd, n, word);
     if !timed {
         lines[1].as_object_mut().unwrap().remove("timestamp");

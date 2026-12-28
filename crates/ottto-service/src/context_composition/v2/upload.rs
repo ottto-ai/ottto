@@ -45,9 +45,8 @@ pub(super) struct UploadTarget<'a> {
 /// totals needs the other fields to read the file, so they are written back
 /// as they were found.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub(super) struct UploadAck {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     generation: u64,
     state_sha: String,

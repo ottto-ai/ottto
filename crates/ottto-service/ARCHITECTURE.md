@@ -1043,11 +1043,7 @@ takes the slot's initial clock write. Each source takes its own hint and
 gate samples. If no source takes the initial sample, the worker logs any
 pending clock bytes and errors once under `source=none`, outside product ratios.
 
-A result names its tool and file only when the times on its line and on its
-call's line fall on the same UTC day, and an open call keeps its day in the
-checkpoint. The line that named the working folder must be from that day too,
-because a path can hang on it, so its day is kept as well. Without a settings
-answer at the start of a pass nothing is sent in it, also when a later request
+Without a settings answer at the start of a pass nothing is sent in it, also when a later request
 is answered.
 
 For Codex, incoming text shares measured growth by estimated token count

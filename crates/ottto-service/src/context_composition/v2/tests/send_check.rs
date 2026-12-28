@@ -165,12 +165,17 @@ fn change_during_a_pass(source: Source) {
         transcript(&env, source, "first"),
         transcript(&env, source, "second"),
     );
-    write_records(&second, &work(source, &other, 0, BEFORE));
-    write_records(&first, &work(source, &env.cwd(), 0, BEFORE));
+    let turn = |cwd: &str, n, word| first_read::request(source, cwd, n, word, true);
+    write_records(&second, &turn(&other, 0, BEFORE));
+    write_records(&first, &turn(&env.cwd(), 0, BEFORE));
     let signed_in = Rc::new(Cell::new("a"));
-    run_pass(&env, source, 0, &mut pass_for("a", &signed_in));
-    append_records(&second, &work(source, &other, 1, BEFORE));
-    append_records(&first, &work(source, &env.cwd(), 1, BEFORE));
+    let mut unchanged = pass_for("a", &signed_in);
+    for n in 0..3 {
+        run_pass(&env, source, n, &mut unchanged);
+        append_records(&second, &turn(&other, n + 1, BEFORE));
+        append_records(&first, &turn(&env.cwd(), n + 1, BEFORE));
+    }
+    assert!(!unchanged.days_sent.is_empty());
     // The newest folder is read first.
     fs::File::options()
         .write(true)
@@ -185,20 +190,24 @@ fn change_during_a_pass(source: Source) {
     harvest::tests::set_after_first_scope(Box::new(move || {
         window_upload::tests::change_account(&state);
         account.set("b");
-        append_records(&second, &work(source, &late_folder, 2, AFTER));
+        let late = first_read::request(source, &late_folder, 3, AFTER, true);
+        append_records(&second, &late);
     }));
-    run_pass(&env, source, 2, &mut pass);
+    run_pass(&env, source, 3, &mut pass);
 
     assert!(pass.session_days.is_empty(), "the account is read again");
 
     // The next account's own pass goes on from its first day.
-    save_start(&env, "b", Some(2));
-    append_records(&grown, &work(source, &other, 3, AFTER));
+    save_start(&env, "b", Some(3));
     let mut pass = pass_for("b", &signed_in);
-    run_pass(&env, source, 3, &mut pass);
-    let own = day(3).date().to_string();
+    for n in 4..=6 {
+        append_records(&grown, &turn(&other, n, AFTER));
+        run_pass(&env, source, n, &mut pass);
+    }
+    let own: Vec<_> = (4..=6).map(|n| day(n).date().to_string()).collect();
+    assert!(!pass.days_sent.is_empty());
     assert!(
-        pass.days_sent.iter().all(|sent| *sent == own),
+        pass.days_sent.iter().all(|sent| own.contains(sent)),
         "{:?}",
         pass.days_sent
     );
