@@ -900,9 +900,9 @@ pub(crate) fn user() -> u32 {
 /// disk, the agents' own folders, and the top folder of a disk or a cloud
 /// drive. Compared without case, as the disk does.
 fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
-    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let (folder, on_disk) = crate::upload_policy::owner_names::places(folder);
-    let home = home.map(lower);
+    use crate::upload_policy::owner_names::{folded, places};
+    let (folder, on_disk) = places(folder);
+    let home = home.map(|home| PathBuf::from(folded(&home.to_string_lossy())));
     if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
         return true;
     }

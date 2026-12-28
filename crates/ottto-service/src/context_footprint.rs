@@ -260,7 +260,7 @@ impl RepositoryIdentity {
     /// A saved identity as it goes out.
     pub(crate) fn with_home_label(mut self) -> Self {
         let hash = self.repository_hash.as_deref();
-        self.repository_label = owner_names::repository_name(self.repository_label.take(), hash);
+        self.repository_label = owner_names::saved_name(self.repository_label.take(), None, hash);
         self
     }
 }

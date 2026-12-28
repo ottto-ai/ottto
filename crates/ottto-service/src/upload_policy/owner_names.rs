@@ -2,11 +2,12 @@
 //! home folder's. The two can differ.
 
 use crate::key_shapes::holds_key;
-use ottto_core::session_launch::{launch_user, LaunchUser};
+use ottto_core::session_launch::launch_user;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
 /// Whether a path may not go out: it holds the shape of a key or shows the
 /// owner.
@@ -14,33 +15,53 @@ pub(crate) fn stays_local(path: &str) -> bool {
     holds_key(path) || in_path(path)
 }
 
-/// Whether a path shows the owner. Also true while the account is not known.
+/// Whether a path shows the owner. Also true while the owner is not known.
 pub(crate) fn in_path(path: &str) -> bool {
-    owner().is_none_or(|owner| {
-        let home = crate::snapshot_sync::home_dir();
-        let home = home.as_ref().unwrap_or(&owner.user.home);
-        shows(path, &owner.user.name, home)
+    homes().is_none_or(|(account, homes)| {
+        let path = folded(path);
+        homes.iter().any(|home| shows(&path, account, home))
     })
+}
+
+/// Whether a name of the owner stands anywhere in a path, also inside a longer
+/// word. Also true while one of them is not known.
+pub(crate) fn inside_path(path: &str) -> bool {
+    crate::snapshot_sync::home_dir().is_err()
+        || homes().is_none_or(|(account, homes)| inside(path, account, &homes))
+}
+
+fn inside(path: &str, account: &str, homes: &[PathBuf]) -> bool {
+    let path = folded(path);
+    let holds = |name: &str| path.contains(&folded(name));
+    holds(account)
+        || homes.iter().any(|home| {
+            let name = home.file_name().and_then(|name| name.to_str());
+            name.is_none_or(holds)
+        })
 }
 
 /// One whole part of the path is one of the two names, or it holds the path of
 /// the home folder, as it is or as an app writes a path into the name of a
-/// folder. Compared without regard to case, as the disk does, and without the
-/// spaces around a name, which it loses on its way out.
+/// folder. A name also counts without the spaces around it, which it loses on
+/// its way out.
 fn shows(path: &str, account: &str, home: &Path) -> bool {
-    let path = path.to_lowercase();
-    let account = account.to_lowercase();
-    let folder = home
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase());
-    let is_name =
-        |part: &str| part == account.trim() || folder.as_deref().map(str::trim) == Some(part);
-    let home = home.to_string_lossy().to_lowercase();
-    let dashes = |kept: fn(char) -> bool| home.replace(|c: char| !kept(c), "-");
-    let written = [dashes(|c| c != '/'), dashes(|c| c.is_ascii_alphanumeric())];
-    path.split(['/', '\\']).map(str::trim).any(is_name)
+    let folder = home.file_name().map(|name| name.to_string_lossy());
+    let names = [Some(folded(account)), folder.as_deref().map(folded)];
+    let is_name = |part: &str| {
+        let same =
+            |name: &String| part == name || (!part.trim().is_empty() && part.trim() == name.trim());
+        names.iter().flatten().any(same)
+    };
+    let home = home.to_string_lossy();
+    // An accent is one dash or two, by how the folder's name has it.
+    let written = [home.to_string(), home.nfc().collect(), home.nfd().collect()]
+        .map(|home: String| home.replace(|c: char| !c.is_ascii_alphanumeric(), "-"))
+        .map(|form| form.to_lowercase());
+    let home = folded(&home);
+    let slashes = home.replace('/', "-");
+    path.split(['/', '\\']).any(is_name)
         || (home.len() > 1
-            && (path.contains(&home) || written.iter().any(|form| path.contains(form))))
+            && ([&home, &slashes].into_iter().chain(&written)).any(|form| path.contains(form)))
 }
 
 /// What a home folder is called where the name of a folder or of a repository
@@ -48,11 +69,18 @@ fn shows(path: &str, account: &str, home: &Path) -> bool {
 pub(crate) const HOME_LABEL: Option<&str> = Some("Home folder");
 
 /// The name a folder goes by. One inside a home folder keeps its own. The disk
-/// is asked only about a folder with a name of the owner: it can be a link.
+/// is asked only about a folder with a name of the owner, which can be a link.
+/// Such a one has no name when the disk doesn't tell, and none has one while
+/// the owner is not known.
 pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
+    let (account, homes) = homes()?;
     let name = folder.file_name()?.to_str()?;
-    let at_home = is_home(folder)
-        || (names_owner(name) && folder.canonicalize().is_ok_and(|real| is_home(&real)));
+    let shown = || {
+        let name = folded(name);
+        homes.iter().any(|home| shows(&name, account, home))
+    };
+    let at_home =
+        is_home(folder, &homes) || (shown() && is_home(&folder.canonicalize().ok()?, &homes));
     if at_home {
         HOME_LABEL
     } else {
@@ -60,20 +88,34 @@ pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
     }
 }
 
-/// Whether a name is the account's or a home folder's. Also true while the
-/// account is not known.
-fn names_owner(name: &str) -> bool {
-    owner().is_none_or(|owner| {
-        shows(name, &owner.user.name, &owner.user.home)
-            || own_homes().any(|home| shows(name, &owner.user.name, &home))
-    })
+/// A saved name of a folder or of the repository with this id, as it goes out.
+/// A repository in a home folder is known by its id when it is no longer there.
+/// No name goes while the owner is not known.
+pub(crate) fn saved_name(
+    saved: Option<String>,
+    folder: Option<&Path>,
+    repository: Option<&str>,
+) -> Option<String> {
+    let (_, homes) = homes()?;
+    let of_home = |hash: &str| {
+        homes.iter().any(|home| {
+            let git = home.join(".git");
+            crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
+        })
+    };
+    if folder.is_some_and(|folder| is_home(folder, &homes)) || repository.is_some_and(of_home) {
+        saved.and(HOME_LABEL.map(str::to_string))
+    } else {
+        saved
+    }
 }
 
-/// Whether a folder is the home folder of this process or of any account, by
-/// its path alone.
-pub(crate) fn is_home(folder: &Path) -> bool {
+/// Whether a folder is one of these home folders or that of any account, by its
+/// path alone.
+fn is_home(folder: &Path, homes: &[PathBuf]) -> bool {
     use ottto_protocol::path_roots::{home, users};
-    let (folder, on_disk) = places(folder);
+    let plain = crate::composition_kinds::shell::normalize_lexically(&folder.to_string_lossy());
+    let (folder, on_disk) = places(Path::new(&plain));
     let of_account = |place: &Path| {
         let root = place.parent();
         let in_users = [users(), home()]
@@ -81,47 +123,14 @@ pub(crate) fn is_home(folder: &Path) -> bool {
             .any(|top| root == Some(Path::new(top)));
         in_users && place.file_name().is_some_and(|name| name != "shared")
     };
-    of_account(&folder)
-        || on_disk.as_deref().is_some_and(of_account)
-        || own_homes().any(|own| places(&own).0 == folder)
+    let own = |home: &PathBuf| home.parent().is_some() && places(home).0 == folder;
+    of_account(&folder) || on_disk.as_deref().is_some_and(of_account) || homes.iter().any(own)
 }
 
-/// The home folder this process was given and those of its account.
-fn own_homes() -> impl Iterator<Item = PathBuf> {
-    let given = crate::snapshot_sync::home_dir().ok();
-    let homes = owner().map_or(&[][..], |owner| &owner.homes);
-    let homes = given.into_iter().chain(homes.iter().cloned());
-    homes.filter(|home| home.parent().is_some())
-}
-
-/// A saved name of a folder as it goes out. None goes while the account is not
-/// known.
-pub(crate) fn saved_name(saved: Option<String>, home: bool) -> Option<String> {
-    owner()?;
-    if home {
-        saved.and(HOME_LABEL.map(str::to_string))
-    } else {
-        saved
-    }
-}
-
-/// `saved_name` for a repository's. One in a home folder is known by its id, also
-/// when it is no longer there.
-pub(crate) fn repository_name(saved: Option<String>, hash: Option<&str>) -> Option<String> {
-    let of_home = |hash: &str| {
-        own_homes().any(|home| {
-            let git = home.join(".git");
-            crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
-        })
-    };
-    let home = saved.is_some() && hash.is_some_and(of_home);
-    saved_name(saved, home)
-}
-
-/// A folder in lower case, as the disk compares it, without the system's own
-/// prefix, and what it is below the top folder of another disk.
+/// A folder as names are compared, without the system's own prefix, and what it
+/// is below the top folder of another disk.
 pub(crate) fn places(folder: &Path) -> (PathBuf, Option<PathBuf>) {
-    let folder = PathBuf::from(folder.to_string_lossy().to_lowercase());
+    let folder = PathBuf::from(folded(&folder.to_string_lossy()));
     let folder = match folder.strip_prefix("/system/volumes/data") {
         Ok(rest) => Path::new("/").join(rest),
         Err(_) => folder,
@@ -133,30 +142,62 @@ pub(crate) fn places(folder: &Path) -> (PathBuf, Option<PathBuf>) {
     (folder, on_disk)
 }
 
+/// A text as names are compared: without regard to case and to how an accent is
+/// written.
+pub(crate) fn folded(text: &str) -> String {
+    text.nfc().collect::<String>().to_lowercase()
+}
+
 /// The name of the account this process runs under, when the system tells it.
 pub(crate) fn account() -> Option<&'static str> {
-    owner().map(|owner| owner.user.name.as_str())
+    owner().map(|owner| owner.account.as_str())
+}
+
+/// The account, and its home folders with the one this process was given.
+fn homes() -> Option<(&'static str, Vec<PathBuf>)> {
+    let owner = owner()?;
+    let mut homes = owner.homes.clone();
+    let given = crate::snapshot_sync::home_dir().ok();
+    let known = |given: &PathBuf| {
+        homes
+            .iter()
+            .any(|home| home.as_os_str() == given.as_os_str())
+    };
+    let given = given.filter(|given| !known(given));
+    homes.extend(given);
+    Some((&owner.account, homes))
 }
 
 struct Owner {
-    user: LaunchUser,
-    /// The account's home folder as it is written, and it and the one this
-    /// process was given as they are on the disk.
+    account: String,
+    /// The account's home folder as the system names it, and it and the one
+    /// this process was given as they are on the disk.
     homes: Vec<PathBuf>,
 }
 
 impl Owner {
+    /// `None` when the system or the disk gives no answer.
     fn ask() -> Option<Self> {
         let user = launch_user()?;
         let given = crate::snapshot_sync::home_dir().ok();
         let mut homes = vec![user.home.clone()];
-        homes.extend(user.home.canonicalize().ok());
-        homes.extend(given.and_then(|given| given.canonicalize().ok()));
-        Some(Self { user, homes })
+        for home in given.iter().chain([&user.home]) {
+            match home.canonicalize() {
+                Ok(real) if !homes.contains(&real) => homes.push(real),
+                Ok(_) => {}
+                // No folder, and not a link to one that is away.
+                Err(_) if home.symlink_metadata().is_err() => {}
+                Err(_) => return None,
+            }
+        }
+        Some(Self {
+            account: user.name,
+            homes,
+        })
     }
 }
 
-/// The account by the system and not by `USER`, which can be missing or another
+/// The owner by the system and not by `USER`, which can be missing or another
 /// one's. The system and the disk, which can be slow, are asked in a thread of
 /// its own, once at a time. Nobody waits longer than a moment, and without an
 /// answer they are asked again after a while.
@@ -188,13 +229,14 @@ fn owner() -> Option<&'static Owner> {
 
 #[cfg(test)]
 mod tests {
-    use super::{account, folder_name, in_path, is_home, shows, HOME_LABEL};
+    use super::{account, folded, folder_name, in_path, inside, is_home, shows, HOME_LABEL};
     use std::path::Path;
 
     /// [safety] Either name as a whole part, and the path of the home folder.
     #[test]
     fn a_path_with_either_name_or_the_home_folder_shows_the_owner() {
-        let shown = |path: &str| shows(path, "Amy", Path::new("/nowhere/Home.Of_Work"));
+        let shows = |path: &str, account, home| shows(&folded(path), account, Path::new(home));
+        let shown = |path: &str| shows(path, "Amy", "/nowhere/Home.Of_Work");
         for path in [
             "amy",
             "AMY/src/a.rs",
@@ -222,11 +264,49 @@ mod tests {
         }
         // A name with a space of its own, as the disk has it and as it goes out.
         for path in ["docs/ Amy/a.md", "docs/Amy/a.md"] {
-            assert!(shows(path, "zoe", Path::new("/nowhere/ Amy")), "{path}");
+            assert!(shows(path, "zoe", "/nowhere/ Amy"), "{path}");
+        }
+        // A name of nothing but a space is only itself.
+        assert!(shows("docs/ /a.md", "zoe", "/nowhere/ "));
+        assert!(!shows("/docs/a.md", "zoe", "/nowhere/ "));
+        // An accent as one letter or as two.
+        for (name, path) in [
+            ("Zo\u{e9}", "docs/ZOE\u{301}/a.md"),
+            ("Zoe\u{301}", "docs/zo\u{e9}"),
+        ] {
+            assert!(shows(path, name, "/nowhere/home"), "{path}");
+        }
+        for (home, path) in [
+            ("/nowhere/Zo\u{e9}", "a/-nowhere-Zo--app/b.md"),
+            ("/nowhere/Zo\u{e9}", "a/-nowhere-Zoe--app/b.md"),
+            ("/nowhere/E\u{301}lo\u{eb}", "a/-nowhere-E-lo--app/b.md"),
+            ("/nowhere/Wei\u{df}", "a/-nowhere-Wei--app/b.md"),
+            ("/nowhere/Wei\u{df}", "docs/WEI\u{1e9e}/a.md"),
+        ] {
+            assert!(shows(path, "amy", home), "{path}");
         }
         // Without a folder of its own, only the account has a name.
-        assert!(shows("docs/amy/a.md", "amy", Path::new("/")));
-        assert!(!shows("docs/a.md", "amy", Path::new("/")));
+        assert!(shows("docs/amy/a.md", "amy", "/"));
+        assert!(!shows("docs/a.md", "amy", "/"));
+    }
+
+    /// [safety] The name of the account can differ from that of its home folder,
+    /// and the home folder can have more than one.
+    #[test]
+    fn a_name_inside_a_word_is_found_for_a_file_of_the_home_folder() {
+        let homes = ["/nowhere/Work", "/elsewhere/Zo\u{e9}"].map(Into::into);
+        for path in [
+            "notes/alex.md",
+            "myAlexList/a.md",
+            "WORK/a.md",
+            "homework.md",
+            "notes/deep/down/alex/plan.md",
+            "notes/zoe\u{301}.md",
+        ] {
+            assert!(inside(path, "alex", &homes), "{path}");
+        }
+        assert!(!inside("notes/plan.md", "alex", &homes));
+        assert!(inside("notes/plan.md", "alex", &["/".into()]));
     }
 
     /// [safety] The home folder of any account goes by one name, a folder inside
@@ -252,8 +332,14 @@ mod tests {
             assert_eq!(folder_name(Path::new(&folder)), Some(name), "{folder}");
         }
         for folder in ["", "/", &format!("{users}..")] {
-            assert!(!is_home(Path::new(folder)), "{folder}");
+            assert!(!is_home(Path::new(folder), &["/".into()]), "{folder}");
         }
+        // Written another way, and one that isn't with the others.
+        let homes = ["/nowhere/Zo\u{e9}".into()];
+        for home in ["/nowhere/a/../zoe\u{301}", "/nowhere/ZO\u{c9}/"] {
+            assert!(is_home(Path::new(home), &homes), "{home}");
+        }
+        assert!(!is_home(Path::new("/nowhere/Zo\u{e9}/project"), &homes));
     }
 
     /// [safety] `USER` is not asked, and a missing `HOME` hides nothing else.
