@@ -1396,7 +1396,8 @@ pub(super) fn send_named(
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in
 /// this order and only while still refused: the whole instruction list,
-/// then the MCP roster, then counted request positions. These are display
+/// then the MCP roster, then counted request positions, then the list of
+/// opening files, which count as not listed. These are display
 /// leaves outside every digest. Each step preserves every other byte. A
 /// body still refused is held. The session-start token group or reason is
 /// never shed: start cost relies on it. A request that passes adds no
@@ -1477,10 +1478,31 @@ pub(crate) fn preflight_snapshot_request<R>(
             crate::snapshots::clear_counted_request_positions(item);
         },
     );
-    if omitted.is_empty() {
+    let trimmed = request_with_replacements(&trimmed, &omitted);
+    if !omitted.is_empty() {
+        refused = match preflight(&trimmed) {
+            Ok(()) => return send(&trimmed, omitted.len()),
+            Err(refused) => refused,
+        };
+    }
+
+    let unlisted = shed_refused_items(
+        &trimmed,
+        item_cap,
+        |item| {
+            let start = item.session_start.as_ref();
+            start.is_some_and(|start| start.has_opening_files())
+        },
+        |item| {
+            if let Some(start) = item.session_start.as_mut() {
+                start.leave_out_opening_files();
+            }
+        },
+    );
+    if unlisted.is_empty() {
         return Err(refused.into());
     }
-    let trimmed = request_with_replacements(&trimmed, &omitted);
+    let trimmed = request_with_replacements(&trimmed, &unlisted);
     preflight(&trimmed)?;
     send(&trimmed, omitted.len())
 }
