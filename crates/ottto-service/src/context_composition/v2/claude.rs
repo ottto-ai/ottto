@@ -1070,31 +1070,14 @@ fn attachment(
     } else {
         Value::Object(Default::default())
     };
-    let att_type = att.get("type").and_then(Value::as_str).unwrap_or("");
+    let facts = ClaudeAttachment::of(&att);
+    let att_type = facts.att_type;
     if claude_never_counted_type(att_type) {
         out.stats.prefix_skipped += 1;
         return;
     }
     let filename = att.get("filename").and_then(Value::as_str);
-    let has_rendered = att.get("rendered").is_some();
-    if has_rendered {
-        state.has_rendered = true;
-    }
-    // An instructions attachment's first `files[]` type, or a queued
-    // command's `commandMode` (a typed prompt or a background report).
-    let file_type = att
-        .get("files")
-        .and_then(Value::as_array)
-        .and_then(|files| files.first())
-        .and_then(|file| file.get("type"))
-        .or_else(|| att.get("commandMode"))
-        .and_then(Value::as_str);
-    let facts = ClaudeAttachment {
-        att_type,
-        file_type,
-        has_rendered,
-        from_session: att["origin"]["kind"] == kinds::CLAUDE_FROM_SESSION,
-    };
+    state.has_rendered |= facts.has_rendered;
     // A measured opening can establish the file format even when it owns the weight.
     let outer = serde_json::from_str::<Rendering>(line).ok();
     if labels

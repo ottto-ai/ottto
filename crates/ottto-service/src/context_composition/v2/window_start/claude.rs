@@ -524,19 +524,13 @@ impl Waiting {
     }
 
     fn attachment(&mut self, at: At, line: &LogLine, att: &Value, ctx: &LineCtx) {
-        let att_type = att["type"].as_str().unwrap_or("");
-        let facts = ClaudeAttachment {
-            att_type,
-            file_type: att["files"][0]["type"]
-                .as_str()
-                .or_else(|| att["commandMode"].as_str()),
-            has_rendered: att.get("rendered").is_some(),
-            from_session: att["origin"]["kind"] == kinds::CLAUDE_FROM_SESSION,
-        };
+        let facts = ClaudeAttachment::of(att);
         let Verdict::Count { part, .. } = kinds::claude_attachment(&later(ctx), &facts) else {
             return;
         };
-        let fields = ATTACHMENTS.iter().position(|(name, _)| *name == att_type);
+        let fields = ATTACHMENTS
+            .iter()
+            .position(|(name, _)| *name == facts.att_type);
         if let Some(index) = fields {
             self.latest[index] = Some(at);
         }
