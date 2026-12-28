@@ -513,3 +513,108 @@ fn missing_effort_never_adds_an_unexpected_loss() {
         )
     );
 }
+
+/// A response with no tokens. Claude Code writes one as `<synthetic>` after a
+/// stopped or failed turn; a provider response can also report none.
+fn empty_response(model: &str, id: Option<&str>, timestamp: &str) -> String {
+    let mut row = json!({"type":"assistant","version":"2.1.226","sessionId":ROOT,
+        "timestamp":timestamp,
+        "message":{"id":format!("msg_empty_{timestamp}"),"role":"assistant","model":model,
+        "content":[{"type":"text","text":"stopped"}],
+        "usage":{"input_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation_input_tokens":0,"output_tokens":0}}});
+    if let Some(id) = id {
+        row["requestId"] = json!(id);
+    }
+    format!("{row}\n")
+}
+
+/// [money] An empty response changes no cache row and no pause count, with or
+/// without a request id, wherever it sits: the next request keeps its real
+/// previous request, pause, idle time and compaction.
+#[test]
+fn empty_responses_change_no_cache_row_or_pause_count() {
+    use crate::snapshots::usage::cache_pause_counts::CachePauseCounts as PauseCounts;
+    let now = OffsetDateTime::now_utc();
+    let warm = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let compact = boundary(ROOT, &stamp(now, -20), 100_000, 10_000);
+    let asked = prompt(ROOT, &stamp(now, -12));
+    let cold = cached(ROOT, "req_a2", &stamp(now, -10), 0);
+    let folded = |name: &str, lines: &[String]| {
+        let dir = temp_dir(&format!("claude-cache-gate-empty-{name}"));
+        let (path, parsed) = root_session(&dir, ROOT, lines);
+        let mut items = vec![parsed];
+        let mut index = indexed(&[&path]);
+        fold(&mut items, &no_reports(), &mut index);
+        let _ = fs::remove_dir_all(dir);
+        let item = items.remove(0);
+        let counts = item.cache_pause_counts.clone().expect("pause counts");
+        (rows(&item), counts)
+    };
+    let paused = folded("paused", &[warm.clone(), asked.clone(), cold.clone()]);
+    let compacted = folded(
+        "compacted",
+        &[warm.clone(), compact.clone(), asked.clone(), cold.clone()],
+    );
+    let only = |(rows, _): &(Vec<cache_observations::Observation>, _)| {
+        assert_eq!(rows.len(), 1);
+        rows[0].clone()
+    };
+    let row = only(&paused);
+    assert_eq!(row.previous.expect("previous").request_ref, "req_a1");
+    assert_eq!(row.explanation_code, "unclear");
+    assert_eq!(
+        (row.report_gap_seconds, row.idle_seconds),
+        (Some(20), Some(18))
+    );
+    assert_eq!(only(&compacted).explanation_code, "compaction");
+
+    for (index, (model, id)) in [
+        ("<synthetic>", Some("req_empty")),
+        ("<synthetic>", None),
+        ("claude", Some("req_empty")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let empty = |offset: i64| empty_response(model, id, &stamp(now, offset));
+        // An id-less response leaves the file's request identity unproven, so
+        // its pause counts are partial as before; the cells stay the same.
+        let same = |name: &str, got: (Vec<_>, PauseCounts), want: &(Vec<_>, PauseCounts)| {
+            assert_eq!(got.0, want.0, "{name}: {model} {id:?}");
+            assert_eq!(got.1.cells, want.1.cells, "{name}: {model} {id:?}");
+            assert_eq!(got.1.coverage == "complete", id.is_some());
+        };
+        let name = format!("{index}-pause");
+        let got = folded(
+            &name,
+            &[warm.clone(), empty(-25), asked.clone(), cold.clone()],
+        );
+        same(&name, got, &paused);
+        for (place, lines) in [
+            (
+                "before",
+                [
+                    warm.clone(),
+                    empty(-21),
+                    compact.clone(),
+                    asked.clone(),
+                    cold.clone(),
+                ],
+            ),
+            (
+                "after",
+                [
+                    warm.clone(),
+                    compact.clone(),
+                    empty(-19),
+                    asked.clone(),
+                    cold.clone(),
+                ],
+            ),
+        ] {
+            let name = format!("{index}-{place}");
+            same(&name, folded(&name, &lines), &compacted);
+        }
+    }
+}

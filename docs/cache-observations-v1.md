@@ -11,6 +11,9 @@ Each affected request has a stable identity, actual previous and immediate-next
 request slots, and separate baseline and episode-anchor references. Codex uses
 canonical `token_usage_record` reports; legacy accounting echoes are excluded.
 Claude uses resolved completed response reports after existing ownership proof.
+A Claude response with no tokens, such as the local message after a stopped or
+failed turn, is not a request: the next request is compared with the one before
+it, and a compaction next to the empty response stays recorded.
 Copied prefixes and uncertain ownership cannot create cache evidence.
 
 Prompt tokens include cache reads, cache creation, and uncached input. Counters
