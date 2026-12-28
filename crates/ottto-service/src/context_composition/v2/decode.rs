@@ -394,6 +394,7 @@ pub(super) struct ItemView<'a> {
     #[serde(rename = "kind")]
     pub(super) extension_kind: Raw<'a>,
     pub(super) results: Raw<'a>,
+    pub(super) source: Raw<'a>,
 }
 
 // -------------------------------------------------------------------------
@@ -499,6 +500,8 @@ impl Joined {
 /// distinct from a missing field for cancellation eligibility.
 #[derive(Deserialize)]
 pub(super) struct Rendering<'a> {
+    #[serde(default, borrow)]
+    pub(super) version: Raw<'a>,
     #[serde(default, borrow)]
     pub(super) rendered: Raw<'a>,
 }

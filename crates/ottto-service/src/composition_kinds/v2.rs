@@ -552,7 +552,7 @@ fn codex_function(name: &str, input: &str, cwd: Option<&Path>, depth: u8) -> Vec
     if namespace.is_empty() && base == "exec" && depth == 0 {
         return codex_code_cell(input, cwd);
     }
-    if base == "exec_command" || CODEX_SHELLS.contains(&base) {
+    if super::names::is_codex_shell(base) {
         return codex_shell_call(input, cwd);
     }
     if CODEX_COMMAND_POLLS.contains(&base) {

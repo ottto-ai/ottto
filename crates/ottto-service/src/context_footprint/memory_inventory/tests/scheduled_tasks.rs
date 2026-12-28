@@ -482,6 +482,11 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
         hint_with(
             Some(TASKS_SCHEMA),
             true,
+            json!({"local_usage_reconciliation_enabled": false}),
+        ),
+        hint_with(
+            Some(TASKS_SCHEMA),
+            true,
             json!({"mcp_inventory_harvest_enabled": false}),
         ),
     ] {
@@ -569,6 +574,64 @@ fn posts_on_change_and_saves_only_an_accepted_list() {
     assert_eq!(record.tasks_destination, sha256_hex(&["other-destination"]));
 }
 
+/// [regress] A lost response after a change must not suppress the old list.
+#[test]
+fn quiet_tasks_lost_reply() {
+    let tree = Tree::new("tasks-lost");
+    let dir = list_dir(&tree, "Claude", "claude-code-sessions");
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(T0_SECS);
+    let path = record_path(&tree.support);
+    let dest = sha256_hex(&["synthetic-destination"]);
+    let original = json!([{"id":"example-task", "cronExpression":"@daily"}]);
+    let post = |step: u32, epoch: i64, lost: bool| {
+        let now = at + step * 7 * HOUR;
+        let body = read(&tree.home, true, Some(&KEY), "machine-a", &rfc3339(now));
+        let send = |bytes: &[u8]| {
+            assert!(Record::read(&path).unwrap().tasks_posted_at.is_none());
+            assert_eq!(
+                serde_json::from_slice::<Value>(bytes).unwrap()["task_epoch"],
+                epoch
+            );
+            anyhow::ensure!(!lost, "lost reply");
+            Ok("uploaded")
+        };
+        let outcome = super::super::scheduled_tasks::send_list(
+            (body, Some(epoch)),
+            &mut Record::load(&path),
+            &path,
+            &dest,
+            &send,
+            &|| None,
+            now,
+        );
+        assert_eq!(outcome.status, if lost { "failed" } else { "uploaded" });
+    };
+    write_list(&dir, original.clone());
+    post(0, 8, false);
+    write_list(
+        &dir,
+        json!([{"id":"example-task", "cronExpression":"@hourly"}]),
+    );
+    post(1, 8, true);
+    assert!(Record::load(&path).tasks_posted_at.is_none());
+    write_list(&dir, original);
+    post(2, 8, false);
+    post(3, 9, false);
+    let blocked = tree.support.join("not-a-directory");
+    fs::write(&blocked, b"").unwrap();
+    let body = read(&tree.home, true, Some(&KEY), "machine-a", &rfc3339(at));
+    let outcome = super::super::scheduled_tasks::send_list(
+        (body, Some(10)),
+        &mut Record::load(&path),
+        &blocked.join("record"),
+        &dest,
+        &|_| panic!("cannot post without retiring the previous success"),
+        &|| None,
+        at,
+    );
+    assert_eq!(outcome.status, "unsettled");
+}
+
 /// [behaviour] A throttled or unavailable task route never defers the
 /// Claude source's snapshot uploads.
 #[test]
@@ -589,6 +652,25 @@ fn a_throttled_task_post_leaves_the_source_upload_deadline_unset() {
         assert!(!crate::snapshot_sync::source_upload_deferred_for_test(
             SnapshotSource::ClaudeCode
         ));
+        for source in SnapshotSource::ALL {
+            let (client, _, server) = stub_status(status, "{}", Box::new(nothing));
+            let refused = super::super::scheduled_tasks::post(
+                &client,
+                &|| Ok("synthetic-relay".to_owned()),
+                b"{}",
+                &|| None,
+                Some(source),
+            );
+            assert!(refused.is_err());
+            assert!(server
+                .join()
+                .unwrap()
+                .unwrap()
+                .starts_with("POST /api/v1/scheduled-tasks/launchd-observations "));
+            assert!(!crate::snapshot_sync::source_upload_deferred_for_test(
+                source
+            ));
+        }
     }
 }
 
@@ -679,6 +761,7 @@ fn fixture_body(names_on: bool) -> Body {
         ..fixture_task(names_on, false, None, "Example: id not valid")
     };
     Body {
+        task_epoch: None,
         schema: TASKS_SCHEMA,
         scanned_at: "2026-12-11T10:35:00Z".to_string(),
         collector_version: "0.1.290".to_string(),

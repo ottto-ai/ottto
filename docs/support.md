@@ -49,6 +49,23 @@ raw prompts, raw model output, or private repository links.
    `verify --repair` may repair only WriteConfig config drift and returns
    `patch_disabled` without writing when patching is disabled by environment.
 
+## Repair Boundaries
+
+`ottto fix --json` returns repair authority metadata. Terminal repair is allowed
+only for setup-safe actions tied to an active setup-run binding. Credential,
+auth-adjacent, stale-account, or disconnected cases require browser approval.
+`ottto verify --repair --json` is narrower: it can repair only Codex or Claude
+Code WriteConfig drift after a read-only config check, then re-read config before
+source verification. `OTTTO_PATCH_CODEX_DISABLED` and
+`OTTTO_PATCH_CLAUDE_CODE_DISABLED` block repair writes and return
+`patch_disabled`.
+
+## Reporting Guidance
+
+Support and agents should summarize status and next actions. Do not paste full
+diagnostics payloads or raw JSON containing local identifiers unless the user
+explicitly asks and the payload has been reviewed for redaction.
+
 ## Diagnostics
 
 Collect local diagnostics first:

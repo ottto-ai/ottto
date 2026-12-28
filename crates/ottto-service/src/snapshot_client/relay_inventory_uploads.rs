@@ -29,4 +29,10 @@ impl SnapshotApiClient {
         );
         relay_token_upload_response(sent, "scheduled task list")
     }
+
+    pub(crate) fn upload_launchd(&self, token: &str, body: &[u8]) -> Result<Value> {
+        let request = self.relay_token_post("/api/v1/scheduled-tasks/launchd-observations", token);
+        let sent = compressed_post::send_json_bytes(token, request, body);
+        relay_token_upload_response(sent, "launchd settings")
+    }
 }

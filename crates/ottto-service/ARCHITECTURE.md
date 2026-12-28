@@ -1310,7 +1310,10 @@ For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
 version never goes into a name. There is no name when that folder is not known,
 or when the command leaves open which folder applies: a `cd` after `||`, in a
-branch or a loop, or in brackets that ended before git.
+branch or a loop, or in brackets that ended before git. Other commands
+have a name for a relative path below the home folder only when the command line
+starts with a plain `cd ~` or `cd ~/folder` and `&&`, `;` or a new line. That
+ends with the next change of folder or an `&`, and a path with `..` has no name.
 
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
@@ -1425,15 +1428,28 @@ A tool call kept after a compaction goes by its tool's name. Its result takes
 the name of the call with its id in the same request, when both lines allow
 names. The walk holds the ids only until it ends.
 
-The Claude app logs a claude.ai connector by id. Its listed tools, its
-instructions and its loaded tools take the server name a terminal session
-gives it (`claude_ai_<Name>`, one `_` for each run of other characters). The
-name is the one the app wrote beside that id in an instruction update the
-request shows (`names::connector_server`). An update from a client older
-than that sentence names nothing, because there the same words would be the
-connector's own, and an id with two names has none. The id is neither saved
-nor sent: the parts hold it only until the walk ends, where every one takes
-its name or none (`Walk::name_parts`).
+The Claude app logs a claude.ai connector by id and writes the connector's name
+beside that id in an instruction update (`names::connector_server`). The name
+takes the form a terminal session gives that server (`claude_ai_<Name>`, one `_`
+for each run of other characters). An update from a client older than that
+sentence names nothing, because there the same words would be the connector's
+own. An id with two names has none.
+
+Names come from two places. A start takes those of the instruction updates its
+request shows, then those of the file. The file's own updates, on lines that may
+give a name, fill a table in its counting record (`v2/connectors.rs`). A call
+logged under an id is read as the same tool of that named server, so its call,
+its result and its daily totals count like those of a terminal session, and a
+loaded definition goes by the same name. The name is fixed at the call. A
+definition keeps its first name until a compaction. Two ids with one name are
+one server. Without a name, with one that cannot be sent, or with a tool whose
+name reads as a public product's, the row keeps the words it has for an id. The
+table stays on this Mac. The next sweep of the folder empties it after labels
+are turned off or the first day that may be named moves past a line that gave a
+name, also when the folder has no session day (`Index::window_masks`). A new
+count starts without one. No id is sent: a start holds it only until the walk
+ends, where every part takes its name or none (`Walk::name_parts`). A skill
+that a connector serves has no name.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
@@ -1555,7 +1571,17 @@ when masked. Each open window keeps a local 64-bit hash of each raw tool
 name alongside its displayed name, latest definition size and load flag.
 Only displayed names and their summed sizes and loads enter daily counts.
 A request credits each new definition once. Compaction clears the hashes.
-Completions attach to the last open call. The item ID only determines
+Completions attach to the last open call and share its result's tokens. The
+item ID does not change that. An item with an ID of its own (`exec-`) ran inside
+a code cell. Its call counts when its line is read, on its own row, with or
+without an open call or a result. Such calls are kept apart from the window's
+rows, whose order decides where a rounded token lands. A command a person ran
+and input to a running command (`user_shell`, `unified_exec_interaction`) are no
+calls. The result adds one call for a direct call, and for a cell in which no
+item counted. What was cut or hidden and the images stay with the first share. An
+image opened inside a cell has the result's call. A
+cell that returns before the command in its text ended is a call without a
+command name. The item ID also determines
 whether to read a surface tag. It must match that call unless the call
 is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.
@@ -1774,10 +1800,12 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
   which resolves auto-compact and runtime defaults together for each Claude
-  config folder when requested and also posts the Claude desktop scheduled task lists,
-  with inventory upload limits described in [privacy](../../docs/privacy.md)),
+  config folder when requested, subject to [Folder inventory limits](#folder-inventory-limits)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
+  The footprint worker reads and sends Claude Desktop scheduled task lists and
+  matched launchd schedules only when both “Usage check from your Mac” and
+  “Context scan” are on. Launchd schedules also require “Names and text”.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
   `control_plane_health`, `session_launch/`, `launch_events`, `agent_configs/`.
 - **Process host and install**: `main.rs`, `lib.rs`, `daemon/`, `macos_service/`,
@@ -1996,6 +2024,75 @@ server capability or the replay directive; the upload filter applies them at sen
 keep the full upload context. A setting or capability flip therefore reads and sends nothing for a
 file whose delivery is fully proven: it owes delivery, paid on the file's next ordinary read, and
 applies to bodies from then on, never retroactively.
+
+### Local ownership
+
+`ottto-service` owns:
+
+- account binding metadata;
+- setup-run binding metadata;
+- source/app health;
+- local control token storage;
+- repair planning and backups;
+- diagnostics redaction;
+- update and uninstall state.
+
+Agents, the CLI, the macOS app, and the web app are clients. They should not
+duplicate local setup or repair logic.
+
+### Account and usage fields in uploads
+
+The local platform must not upload raw prompts, raw responses, tool output,
+command output, browser cookies, OAuth credentials, API keys, passwords,
+absolute local paths. MCP tool descriptions and input schemas are the exception:
+they are sent verbatim as the MCP server reported them, so they can contain
+whatever text the server put there, including paths. Ottto does not add paths to
+them.
+
+Raw provider account and organization ids are identifiers, not credentials.
+Agent status uploads carry them on the account block and on plan observations,
+next to their domain-separated hashes, so the backend can recompute those
+hashes from the original roles:
+
+- Claude: the provider account UUID and the selected organization UUID.
+- Codex: the ChatGPT user id and the selected ChatGPT workspace (account) id.
+
+Only plain ids (ASCII letters, digits and `-`, at most 128 characters) are
+sent; anything else is dropped.
+
+The same agent-status carrier sends already-acquired account email and account
+and organization/workspace display labels for account cards. Each field belongs
+to its own account or plan observation; missing text stays missing. Safe text is
+sent unmasked and unchanged, bounded to 320 characters for the account email and
+255 for display labels. Unsafe or longer values are dropped, never truncated.
+Paths, secret-shaped values and control characters remain excluded. Display text
+does not establish account identity, payer, subscription selection, or historical
+session ownership. This changes no collection permissions or provider calls.
+
+The backend's existing accepted status fact retains these fields for replay into
+its SOURCE account display read model. This forward path does not copy labels
+into historical sessions or create a historical backfill. Other upload fields,
+credit-balance labels, diagnostics, logs and support receipts retain their
+existing redaction rules; email is permitted only in the named status display
+fields. Tokens and credentials stay local.
+
+Local usage snapshots use derived and redacted fields such as session ids,
+timestamps, usage totals, model usage, hashed workspace identity, and
+display-safe account or plan evidence.
+
+### Folder inventory limits
+
+The folder inventory reads up to 256 KiB per settings file. Agent status reads
+up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot
+be read, the folder omits both groups of settings but can still report the day.
+The inventory includes all eligible per-model efforts and up to 16 per-model
+windows per folder. If the summaries alone exceed the 1 MiB upload budget,
+the daemon skips the entire inventory upload for that pass.
+
+### Turning live telemetry off
+
+Opt-out must remove fenced
+local config or Keychain state before backend setup-key revocation completes.
 
 ## Collector approval continuity
 

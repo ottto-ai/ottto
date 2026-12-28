@@ -5,6 +5,7 @@
 use super::super::image_size::Images;
 use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
+use super::connectors::{self, Connectors};
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
@@ -329,6 +330,7 @@ pub(super) fn tool_list<'a>(
     records: impl IntoIterator<Item = Raw<'a>>,
     labels: bool,
     source: Source,
+    known: &Connectors,
 ) {
     let mut list = Vec::new();
     for record in records {
@@ -349,7 +351,13 @@ pub(super) fn tool_list<'a>(
         });
     }
     for (raw, size) in list {
-        w.listed(stable_hash(raw.as_bytes()), loaded_name(&raw, labels), size);
+        let named = labels.then(|| connectors::tool(&[known], &raw)).flatten();
+        w.listed(
+            stable_hash(raw.as_bytes()),
+            loaded_name(&raw, labels),
+            named.map(|named| loaded_name(&named, true)),
+            size,
+        );
     }
 }
 

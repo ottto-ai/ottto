@@ -1784,6 +1784,7 @@ pub(super) fn prepare_continuation_source(
         scan
     };
     Ok(Ok(SourcePreparation {
+        task_grant: None,
         source,
         walk_idle_pass: None,
         claude_scan_roots: None,

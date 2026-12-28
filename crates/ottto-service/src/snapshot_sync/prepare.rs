@@ -361,6 +361,7 @@ pub(super) fn exclude_held_effective_body_witness_revision(
 // Preparation stays owned by the existing cycle. No partially finalized body
 // crosses a collection step.
 pub(super) struct SourcePreparation {
+    pub(super) task_grant: Option<crate::context_footprint::task_worker::Grant>,
     pub(super) source: SnapshotSource,
     /// Walk-gate inputs, and the cycle's own work that needs a walk.
     pub(super) walk_idle_pass: Option<(crate::snapshots::walk_idle::Pass, Vec<&'static str>)>,
@@ -785,6 +786,15 @@ pub(super) fn prepare_sync_source_inner(
     // out-of-contract widths fail here before any scan or receipt can
     // manufacture a fallback policy. Zero is an explicit tombstone control.
     let receipt_window_days = validated_receipt_window_days(activity_hint.backfill_window_days)?;
+    let task_grant = crate::context_footprint::task_worker::observe(
+        &daemon.footprint_cwds.inputs(),
+        support_dir,
+        source,
+        &activity_hint,
+        (machine_id, account_witness),
+        hint_requested_at,
+        || client.relay_auth_binding(device, device_secret, source),
+    );
     let cache_observations_enabled = cache_observations_negotiated(source, &activity_hint);
     // Contract 5 is always on: every Claude cycle captures markers and keeps
     // the Desktop census witness; the hint's identity token is never read.
@@ -1296,6 +1306,7 @@ pub(super) fn prepare_sync_source_inner(
         scan
     };
     Ok(Some(SourcePreparation {
+        task_grant: task_grant.filter(|_| !backfill_pending),
         source,
         walk_idle_pass: Some((walk_idle_pass, cycle_owes)),
         claude_scan_roots: mode.map(|_| roots),

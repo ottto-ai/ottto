@@ -989,6 +989,7 @@ pub(super) fn finish_sync_source(
         preparation.source == SnapshotSource::ClaudeCode,
     );
     let SourcePreparation {
+        task_grant,
         source,
         walk_idle_pass,
         claude_scan_roots,
@@ -1128,6 +1129,10 @@ pub(super) fn finish_sync_source(
         mut backfill_succeeded,
         claude_authority_disposition,
     } = fold_local_evidence(&env, &mut index, &mut scan_result, &mut upload_progress)?;
+    if let Some(grant) = task_grant {
+        let inputs = daemon.footprint_cwds.inputs();
+        grant.offer(&inputs, support_dir, &scan_result.snapshots);
+    }
     backfill_succeeded &= scan_result.census_complete;
     exclude_held_effective_body_witness_revision(
         &mut index,
