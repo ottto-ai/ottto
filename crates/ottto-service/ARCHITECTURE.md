@@ -371,8 +371,8 @@ compaction, which can stop the sync of other sessions too.
 
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
-time the item is built, from the requests the cache detector already reads, less those the money
-fold does not count (a set-aside copy or zero usage); each request is keyed by its money hour,
+time the item is built, from the requests the cache detector already reads (a response with no
+tokens is never one), less a copy the money fold set aside; each request is keyed by its money hour,
 model and context bucket. A cell sums the requests and tokens of one hour, model, context bucket,
 cache lifetime (from the request's own cache writes, carried forward when it wrote none, unknown
 before the first write or when it wrote both buckets), pause since the previous counted request
