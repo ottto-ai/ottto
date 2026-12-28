@@ -695,14 +695,15 @@ fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
             );
             let full = page(&c, ScanIndex::default(), 100, false);
             assert_eq!(sizes(&full, ROOT)["bust_requests"], 1);
-            // The response without usage carries the compaction mark, so it
-            // stays between the two and the rebuild is no unexpected loss.
+            // The response without usage is no cache request: the rebuild
+            // follows "a", keeps the compaction and is no unexpected loss.
             let list = body(&full, ROOT).unwrap().cache_observations.as_ref();
             let rebuilt = serde_json::to_value(&list.unwrap().operations[0]).unwrap();
             assert_eq!(rebuilt["observation"]["affected_request_ref"], "b");
-            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "zero");
+            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "a");
             assert!(rebuilt["observation"]["baseline_request_ref"].is_null());
-            assert_eq!(rebuilt["observation"]["observation_kind"], "cold_start");
+            assert_eq!(rebuilt["observation"]["observation_kind"], "expected_rebuild");
+            assert_eq!(rebuilt["observation"]["explanation_code"], "compaction");
             let mut grown = if mode == Mode::Ram {
                 c.raw(&scanner, prior, 100, true, &[path])
             } else {

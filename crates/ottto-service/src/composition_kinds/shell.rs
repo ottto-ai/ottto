@@ -187,6 +187,16 @@ pub(crate) struct ShellSegment {
     /// the text can show (standard input, unknown variables, globs). Only
     /// reads carry paths.
     pub(crate) paths: Vec<String>,
+    pub(crate) shown: Shown,
+}
+
+/// What a shell command prints, one segment for each pipeline that does.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ShellOutput {
+    pub(crate) segments: Vec<ShellSegment>,
+    /// A loop, a group or a `$( )` is in it: the line limits do not tell how
+    /// much each segment printed.
+    pub(crate) uneven: bool,
 }
 
 /// Stands between a folder and a path git reads from the root of the checkout
@@ -204,67 +214,108 @@ const MAX_VARS: usize = 32;
 
 /// The output-producing pipelines of a shell command run in `cwd`, in order.
 /// A `cd` changes the folder later relative paths join to.
-pub(crate) fn classify_shell(script: &str, cwd: Option<&Path>) -> Vec<ShellSegment> {
-    let mut state = EvalState::new(cwd, None);
-    let mut out = Vec::new();
-    eval_script(script, &mut state, &mut out, 0);
-    out
+pub(crate) fn shell_output(script: &str, cwd: Option<&Path>) -> ShellOutput {
+    let mut state = EvalState::new(cwd);
+    let mut segments = Vec::new();
+    eval_script(script, &mut state, &mut segments, 0);
+    ShellOutput {
+        segments,
+        uneven: state.naming.uneven,
+    }
 }
 
-/// Only the naming pass unwraps additional commands. Classification keeps
-/// its own wrapper rules and does no name lookup.
-#[derive(Default)]
+/// How the programs of a script are named and limited.
+#[derive(Default, Clone)]
 struct Naming {
-    /// The program this stage of a pipe runs, below its wrappers.
-    stage: Option<Shown>,
+    /// What this stage of a pipe shows, below its wrappers.
+    stage: Shown,
     /// `xargs` runs it, possibly many times.
     xargs: bool,
     /// Loops open here: a limit inside one holds for one round of many.
     loops: usize,
-    /// The program that names each pipe so far.
-    shown: Vec<Shown>,
-    /// The line ended in a pipe, so what follows only filters.
-    open_pipe: bool,
-    /// Strip a leading `rtk` (the naming pass). Without it the names ride on
-    /// the classification pass, which keeps `rtk` and notes that it saw one.
-    strip_rtk: bool,
-    saw_rtk: bool,
+    uneven: bool,
 }
 
-/// A program by its name on the closed list, and the most lines it shows:
-/// one for a one-line program, else where the line sets a limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The program that decides what a pipeline shows and the most lines it
+/// shows: one for a one-line program, else where the line sets a limit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shown {
-    pub(super) name: &'static str,
+    /// On the closed list. None for text the line itself types.
+    pub(super) name: Option<&'static str>,
     pub(super) lines: Option<u64>,
 }
 
 impl Naming {
-    /// The program of this stage, or none when it shows nothing of its own.
-    /// Behind `xargs` or in a loop it may run many times, so no limit holds.
+    /// The program of this stage. Behind `xargs` or in a loop it may run many
+    /// times, so no limit holds.
     fn runs(&mut self, name: Option<&'static str>, lines: Option<u64>) {
         let lines = lines.filter(|_| !self.xargs && self.loops == 0);
-        self.stage = name.map(|name| Shown { name, lines });
+        self.stage = Shown { name, lines };
     }
+}
 
-    /// Notes one stage of a pipe. The pipe's names begin at `pipe_start`,
-    /// those of a script nested in the stage at `stage_start`. The first
-    /// program that prints names the pipe, and a later one can only limit it.
-    fn note_stage(&mut self, pipe_start: usize, stage_start: usize, prints: bool) {
-        let stage = self.stage.take().filter(|_| prints);
-        if std::mem::take(&mut self.xargs) && prints {
-            // It prints in place of what fed it.
-            self.shown.drain(pipe_start..stage_start);
-        } else if stage_start > pipe_start {
-            self.shown.truncate(stage_start);
-            let limit = stage.and_then(|stage| stage.lines);
-            for shown in &mut self.shown[pipe_start..] {
-                shown.lines = shown.lines.into_iter().chain(limit).min();
-            }
+/// Programs that pass on or cut what a pipe brings them.
+const TRIMS: [&str; 20] = [
+    "head", "tail", "sed", "sort", "uniq", "cut", "tr", "nl", "cat", "tac", "column", "fold",
+    "rev", "paste", "comm", "wc", "less", "more", "bat", "tee",
+];
+/// Programs that choose what they pass on.
+const SELECTS: [&str; 7] = ["grep", "rg", "ag", "ack", "awk", "jq", "yq"];
+/// Searches: a second one only trims what the first one found.
+const FINDS: [&str; 5] = ["grep", "rg", "ag", "ack", "git grep"];
+
+impl Shown {
+    /// A later stage of the pipe. The program that decides what comes out
+    /// names it; an unknown one never takes the place of a known one. The
+    /// program behind `xargs` prints in place of what fed it.
+    fn then(&mut self, next: Shown, xargs: bool) {
+        let Some(name) = next.name else {
             return;
+        };
+        let Some(first) = self.name else {
+            *self = next;
+            return;
+        };
+        let least = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+        let trims = TRIMS.contains(&name) || FINDS.contains(&first) && FINDS.contains(&name);
+        if trims && !xargs {
+            self.lines = least(self.lines, next.lines);
+        } else if SELECTS.contains(&name) && !xargs {
+            *self = Shown {
+                name: Some(name),
+                lines: least(self.lines, next.lines),
+            };
+        } else {
+            *self = Shown {
+                name: Some(if name == "other" { first } else { name }),
+                lines: next.lines,
+            };
         }
-        self.shown.extend(stage);
     }
+}
+
+/// The one line of a count or a checksum, else the limit the arguments set.
+fn own_lines(name: &str, program: &str, args: &[Word], piped: bool) -> Option<u64> {
+    if super::names::ONE_LINE.contains(&name) {
+        return Some(1);
+    }
+    let flag = |short: &[char], long: &str| {
+        args.iter().any(|word| {
+            word.text == long
+                || word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && word.text.contains(short)
+        })
+    };
+    let operands = args.iter().filter(|word| !word.text.starts_with('-'));
+    let files = operands.clone().count();
+    let one = match name {
+        "grep" => flag(&['c'], "--count") && files < 3 && !flag(&['r', 'R'], "--recursive"),
+        "rg" | "ag" | "ack" => flag(&['c'], "--count") && files < 2 && piped,
+        "shasum" | "sha256sum" | "md5" | "md5sum" => files < 2,
+        _ => return line_limit(program, args),
+    };
+    (one && !operands.clone().any(|word| word.glob)).then_some(1)
 }
 
 /// The most lines `head`, `tail` or `sed -n 'a,bp'` shows, with its limit
@@ -290,37 +341,9 @@ fn line_limit(program: &str, args: &[Word]) -> Option<u64> {
     lines.filter(|_| files.len() < 2 && files.iter().all(|file| !file.glob))
 }
 
-pub(super) fn shown_programs(script: &str) -> Vec<Shown> {
-    let naming = Naming {
-        strip_rtk: true,
-        ..Naming::default()
-    };
-    let mut state = EvalState::new(None, Some(naming));
-    eval_script(script, &mut state, &mut Vec::new(), 0);
-    state.naming.unwrap().shown
-}
-
-/// `classify_shell(script, cwd)` and `shown_programs(script)` from one pass.
-/// The two passes differ only where the naming pass strips `rtk` (the folder
-/// changes paths, never names), so a script with one is named in its own pass.
-pub(crate) fn classify_and_name(
-    script: &str,
-    cwd: Option<&Path>,
-) -> (Vec<ShellSegment>, Vec<Shown>) {
-    let mut state = EvalState::new(cwd, Some(Naming::default()));
-    let mut out = Vec::new();
-    eval_script(script, &mut state, &mut out, 0);
-    let naming = state.naming.unwrap();
-    let shown = if naming.saw_rtk {
-        shown_programs(script)
-    } else {
-        naming.shown
-    };
-    (out, shown)
-}
-
+#[derive(Clone)]
 struct EvalState {
-    naming: Option<Naming>,
+    naming: Naming,
     /// The folder relative paths join to; `None` when unknown.
     base: Option<String>,
     /// The folder git runs in, also below `~`; `None` when unknown or left
@@ -336,10 +359,10 @@ struct EvalState {
 }
 
 impl EvalState {
-    fn new(cwd: Option<&Path>, naming: Option<Naming>) -> Self {
+    fn new(cwd: Option<&Path>) -> Self {
         let base = cwd.map(|cwd| normalize_lexically(&cwd.to_string_lossy()));
         Self {
-            naming,
+            naming: Naming::default(),
             git_dir: base.clone(),
             base,
             home: None,
@@ -586,6 +609,8 @@ impl<'a> Lexer<'a> {
                 ' ' | '\t' | '\r' => {
                     self.bump();
                 }
+                // The line goes on: no word, and no end of one.
+                '\\' if self.starts_with("\\\n") => self.pos += 2,
                 '\n' => {
                     self.bump();
                     self.skip_heredoc_bodies();
@@ -725,6 +750,12 @@ struct SimpleCommand {
     inputs: Vec<Word>,
 }
 
+impl SimpleCommand {
+    fn empty(&self) -> bool {
+        self.words.is_empty() && !self.heredoc && self.inputs.is_empty()
+    }
+}
+
 fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>, depth: u8) {
     let tokens = Lexer {
         src: script,
@@ -736,8 +767,13 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
     let mut after_or = false;
     let mut groups = Vec::new();
     let mut home = leading_home(script);
-    for token in tokens.into_iter().chain([Tok::Separator]) {
+    let end = tokens.len();
+    for (at, token) in tokens.into_iter().chain([Tok::Separator]).enumerate() {
         match token {
+            // A line that ends in a pipe goes on in the next one.
+            Tok::Separator
+                if at < end && pipeline.len() > 1 && pipeline.last().is_some_and(|c| c.empty()) => {
+            }
             Tok::Word(word) => pipeline.last_mut().expect("never empty").words.push(word),
             Tok::Redirect(kind, target) => {
                 let command = pipeline.last_mut().expect("never empty");
@@ -757,7 +793,10 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
                 eval_pipeline(stages, state, out, depth);
                 let mut open = (branch || state.blocks > 0) && state.git_dir != before;
                 match token {
-                    Tok::Open => groups.push(state.git_dir.clone()),
+                    Tok::Open => {
+                        state.naming.uneven = true;
+                        groups.push(state.git_dir.clone());
+                    }
                     Tok::Close => open |= groups.pop().is_some_and(|dir| dir != state.git_dir),
                     _ => {}
                 }
@@ -790,27 +829,23 @@ enum Stage {
     Nested(Vec<ShellSegment>),
 }
 
+fn first_shown(segments: &[ShellSegment]) -> Shown {
+    segments
+        .first()
+        .map_or_else(Shown::default, |segment| segment.shown)
+}
+
 fn eval_pipeline(
     stages: Vec<SimpleCommand>,
     state: &mut EvalState,
     out: &mut Vec<ShellSegment>,
     depth: u8,
 ) {
-    let mut filters = false;
-    // An empty line or a comment changes nothing.
-    let empty = matches!(&stages[..], [only] if only.words.is_empty());
-    if let Some(naming) = state.naming.as_mut().filter(|_| !empty) {
-        // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
-        // Such a filter never names the line, and its limit does not count.
-        let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
-        let piped = stages.len() > 1;
-        filters = naming.open_pipe || piped && stages[0].words.first().is_none_or(closes);
-        naming.open_pipe = piped && stages.last().is_some_and(|last| last.words.is_empty());
-    }
-    let stages: Vec<SimpleCommand> = stages
-        .into_iter()
-        .filter(|stage| !stage.words.is_empty() || stage.heredoc || !stage.inputs.is_empty())
-        .collect();
+    // `(a; b) | tail`, `done | tail`: the group before the pipe prints, and
+    // what follows only filters.
+    let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
+    let filters = stages.len() > 1 && stages[0].words.first().is_none_or(closes);
+    let stages: Vec<SimpleCommand> = stages.into_iter().filter(|stage| !stage.empty()).collect();
     let Some(last) = stages.last() else {
         return;
     };
@@ -819,23 +854,27 @@ fn eval_pipeline(
     let mut result: Option<(ShellClass, Vec<String>)> = None;
     let mut extra_reads: Vec<String> = Vec::new();
     let mut prints = false;
-    let pipe_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
+    let mut shown = Shown::default();
     for (index, stage) in stages.into_iter().enumerate() {
-        let stage_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
+        state.naming.stage = Shown::default();
+        state.naming.xargs = false;
         let stage = eval_command(stage, index, state, depth);
         let printed = !matches!(stage, Stage::Silent);
-        if let Some(naming) = &mut state.naming {
-            naming.note_stage(pipe_start, stage_start, printed);
-            if filters || !reaches_model {
-                naming.shown.truncate(pipe_start);
-            }
+        if let Stage::Nested(segments) = &stage {
+            state.naming.uneven |= !single && segments.len() > 1;
+            state.naming.stage = first_shown(segments);
+        }
+        if printed && prints {
+            shown.then(state.naming.stage, state.naming.xargs);
+        } else if printed {
+            shown = state.naming.stage;
         }
         prints |= printed;
         match stage {
             Stage::Silent | Stage::Filter => {}
             Stage::Nested(segments) => {
                 if single {
-                    if reaches_model {
+                    if reaches_model && !filters {
                         out.extend(segments);
                     }
                     return;
@@ -856,7 +895,7 @@ fn eval_pipeline(
             },
         }
     }
-    if !reaches_model || !prints {
+    if !reaches_model || !prints || filters {
         return;
     }
     let (class, mut paths) = result.unwrap_or((ShellClass::Other, Vec::new()));
@@ -868,7 +907,11 @@ fn eval_pipeline(
     } else {
         paths.clear();
     }
-    out.push(ShellSegment { class, paths });
+    out.push(ShellSegment {
+        class,
+        paths,
+        shown,
+    });
 }
 
 /// Replace `$NAME` and `${NAME}` from the command's own assignments; `None`
@@ -1057,21 +1100,27 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
         }
     }
     for word in words.iter().take(start + 1) {
+        let naming = &mut state.naming;
         match word.text.as_str() {
-            "if" | "for" | "while" | "until" | "case" => state.blocks += 1,
+            "if" | "for" | "while" | "until" | "case" => {
+                state.blocks += 1;
+                naming.uneven = true;
+            }
             "fi" | "done" | "esac" => state.blocks = state.blocks.saturating_sub(1),
+            "{" => naming.uneven = true,
+            _ => {}
+        }
+        match word.text.as_str() {
+            "for" | "while" | "until" => naming.loops += 1,
+            "done" => naming.loops = naming.loops.saturating_sub(1),
             _ => {}
         }
     }
-    if let Some(naming) = &mut state.naming {
-        for word in words.iter().take(start + 1) {
-            match word.text.as_str() {
-                "for" | "while" | "until" => naming.loops += 1,
-                "done" => naming.loops = naming.loops.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
+    let runs = |word: &Word| {
+        // `$((1 + 2))` runs nothing.
+        word.dynamic && (word.text.replace("$((", "").contains("$(") || word.text.contains('`'))
+    };
+    state.naming.uneven |= words.iter().chain(&inputs).any(runs);
     let words = &words[start..];
     let Some(first) = words.first() else {
         // An assignment-only command sets shell variables.
@@ -1093,6 +1142,27 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
     eval_words(words, heredoc, &inputs, index, state, depth)
 }
 
+/// The folder `env -C dir` or `sudo -D dir` runs its command in, and how many
+/// words the flag takes. `words` begins at the flag.
+fn folder_flag(program: &str, words: &[Word]) -> Option<(Word, usize)> {
+    let short = match program {
+        "env" => "-C",
+        "sudo" => "-D",
+        _ => return None,
+    };
+    let word = &words[0];
+    if word.text == short || word.text == "--chdir" {
+        return Some((words.get(1)?.clone(), 2));
+    }
+    let text = word.text.strip_prefix("--chdir=");
+    let text = text.or_else(|| word.text.strip_prefix(short))?.to_string();
+    let word = Word {
+        text,
+        ..word.clone()
+    };
+    Some((word, 1))
+}
+
 fn eval_words(
     words: &[Word],
     heredoc: bool,
@@ -1101,23 +1171,23 @@ fn eval_words(
     state: &mut EvalState,
     depth: u8,
 ) -> Stage {
-    let mut words = words;
-    while let Some(naming) = &mut state.naming
-        && words.len() > 1
-        && program_name(&words[0].text) == "rtk"
-    {
-        if !naming.strip_rtk {
-            naming.saw_rtk = true;
-            break;
-        }
-        words = &words[1..];
-    }
     let Some(first) = words.first() else {
         return Stage::Silent;
     };
     let program = program_name(&first.text);
     let args = &words[1..];
-    if let Some(naming) = &mut state.naming {
+    if program == "rtk" && !args.is_empty() {
+        // Classified by its own name, and named by the program it runs.
+        let mut inner = state.clone();
+        match eval_words(args, heredoc, inputs, index, &mut inner, depth) {
+            Stage::Nested(segments) => inner.naming.stage = first_shown(&segments),
+            Stage::Silent => inner.naming.stage = Shown::default(),
+            _ => {}
+        }
+        state.naming = inner.naming;
+        return Stage::Class(class_by_name(program), Vec::new());
+    }
+    {
         let name = match args {
             // `python -m X` is `X` when the closed list has it.
             [flag, module, ..] if program.starts_with("python") && flag.text == "-m" => {
@@ -1128,13 +1198,17 @@ fn eval_words(
             }
             _ => super::names::fixed_command(program, None),
         };
-        let one = super::names::ONE_LINE.contains(&name).then_some(1);
         // What the line itself types is not a program's output.
-        let typed =
-            heredoc && program == "cat" && !naming.xargs || matches!(program, "echo" | "printf");
-        let lines = one.or_else(|| line_limit(program, args));
-        naming.runs((!typed).then_some(name), lines);
-        naming.xargs |= program == "xargs";
+        let here = heredoc && program == "cat" && !state.naming.xargs;
+        let lines = if matches!(program, "echo" | "printf") {
+            let breaks = args.iter().map(|word| word.text.matches('\n').count());
+            Some(1 + breaks.sum::<usize>() as u64)
+        } else {
+            own_lines(name, program, args, index > 0)
+        };
+        let typed = here || matches!(program, "echo" | "printf");
+        state.naming.runs((!typed).then_some(name), lines);
+        state.naming.xargs |= program == "xargs";
     }
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
     match program {
@@ -1181,20 +1255,22 @@ fn eval_words(
         "sudo" | "doas" | "nohup" | "command" | "builtin" | "exec" | "unbuffer" | "caffeinate"
         | "stdbuf" | "nice" | "ionice" | "timeout" | "gtimeout" | "xargs" | "env" | "time" => {
             let mut skip = 1;
+            let mut folder = None;
             while let Some(word) = words.get(skip) {
                 let text = word.text.as_str();
                 if program == "env" && is_assignment(text).is_some() {
                     skip += 1;
-                } else if program == "env" && (text == "-C" || text == "--chdir") {
-                    let dir = words.get(skip + 1).and_then(|word| resolve(word, state));
+                } else if let Some((dir, taken)) = folder_flag(program, &words[skip..]) {
+                    folder.get_or_insert_with(|| state.clone());
+                    let dir = resolve(&dir, state);
                     state.home = None;
                     state.git_dir = None;
                     state.base = dir.and_then(|dir| join(state.base.as_deref(), &dir));
-                    skip += 2;
+                    skip += taken;
                 } else if text.starts_with('-') {
                     let takes_value = matches!(
                         (program, text),
-                        ("sudo", "-u" | "-g" | "-C" | "-D" | "-h" | "-p")
+                        ("sudo", "-u" | "-g" | "-C" | "-h" | "-p")
                             | ("nice", "-n")
                             | ("ionice", "-c" | "-n")
                             | (
@@ -1219,7 +1295,18 @@ fn eval_words(
                     break;
                 }
             }
-            return eval_words(rest_after(skip), heredoc, inputs, index, state, depth);
+            let stage = eval_words(rest_after(skip), heredoc, inputs, index, state, depth);
+            // Only the command it runs starts there.
+            if let Some(EvalState {
+                base,
+                git_dir,
+                home,
+                ..
+            }) = folder
+            {
+                (state.base, state.git_dir, state.home) = (base, git_dir, home);
+            }
+            return stage;
         }
         "uv" | "poetry" | "pipenv" | "pdm" | "rye" | "hatch" | "bundle" | "pixi"
             if args
@@ -1289,26 +1376,14 @@ fn eval_words(
                     .collect::<Vec<_>>()
                     .join(" "),
             };
-            let mut nested = EvalState {
-                base: state.base.clone(),
-                git_dir: state.git_dir.clone(),
-                home: state.home.clone(),
-                blocks: state.blocks,
-                vars: state.vars.clone(),
-                naming: state.naming.as_ref().map(|naming| Naming {
-                    strip_rtk: naming.strip_rtk,
-                    loops: naming.loops + usize::from(naming.xargs),
-                    ..Naming::default()
-                }),
+            let mut nested = state.clone();
+            nested.naming = Naming {
+                loops: state.naming.loops + usize::from(state.naming.xargs),
+                ..Naming::default()
             };
             let mut segments = Vec::new();
             eval_script(&script, &mut nested, &mut segments, depth + 1);
-            if let Some(naming) = &mut state.naming {
-                let nested = nested.naming.unwrap();
-                naming.stage = None;
-                naming.saw_rtk |= nested.saw_rtk;
-                naming.shown.extend(nested.shown);
-            }
+            state.naming.uneven |= nested.naming.uneven;
             return Stage::Nested(segments);
         }
         return Stage::Class(class_by_name(program), Vec::new());
@@ -1320,11 +1395,9 @@ fn eval_words(
         return eval_git(args, state);
     }
     if program == "gh" {
-        if let Some(naming) = &mut state.naming {
-            let sub = args.iter().find(|word| !word.text.starts_with('-'));
-            let name = super::names::fixed_command("gh", sub.map(|w| w.text.as_str()));
-            naming.runs(Some(name), None);
-        }
+        let sub = args.iter().find(|word| !word.text.starts_with('-'));
+        let name = super::names::fixed_command("gh", sub.map(|w| w.text.as_str()));
+        state.naming.runs(Some(name), None);
         return Stage::Class(ShellClass::Git, Vec::new());
     }
     if SEARCH.contains(&program) {
@@ -1427,12 +1500,13 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     let Some(subcommand) = args.get(index).map(|word| word.text.as_str()) else {
         return Stage::Class(ShellClass::Git, Vec::new());
     };
-    if let Some(naming) = &mut state.naming {
-        let short = super::names::ONE_LINE_GIT.contains(&subcommand);
-        let name = super::names::fixed_command("git", Some(subcommand));
-        // `git add` shows nothing.
-        naming.runs((subcommand != "add").then_some(name), short.then_some(1));
-    }
+    let short = super::names::ONE_LINE_GIT.contains(&subcommand);
+    let name = super::names::fixed_command("git", Some(subcommand));
+    // `git add` shows nothing.
+    let one = short || subcommand == "add";
+    state
+        .naming
+        .runs((subcommand != "add").then_some(name), one.then_some(1));
     let rest = &args[index + 1..];
     match subcommand {
         "grep" | "ls-files" | "ls-tree" => Stage::Class(ShellClass::Search, Vec::new()),

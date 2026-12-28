@@ -38,31 +38,38 @@ const PAIRS: &str = "cat + grep|cat + ls|cat + sed|git grep + git show|git grep 
     grep + ls|grep + python3|grep + sed|ls + python3|ls + sed|rg + sed";
 
 /// How a program without a line limit ranks: the usual limit where one is set.
-const USUAL_LINES: u64 = 20;
+pub(super) const USUAL_LINES: u64 = 20;
 
-/// The one name of a command line, from what its pipes show: the program,
-/// one of the fixed pairs, or the program with the largest line limit and
-/// `other`. A part that shows one line counts only when nothing else does.
-/// Names are joined sorted, as the server expects them.
+/// The one name of parts whose amounts are not known: the program, one of the
+/// fixed pairs, or the program with the largest line limit and `other`. A part
+/// that shows one line counts only when nothing else does. Names are joined
+/// sorted, as the server expects them.
 pub(super) fn one_command(shown: &[Shown]) -> Box<str> {
-    let long = shown.iter().filter(|s| s.lines.is_none_or(|n| n > 1));
-    let names = sorted(long.clone().map(|shown| shown.name));
+    let shown: Vec<_> = shown
+        .iter()
+        .filter_map(|shown| Some((shown.name?, shown.lines)))
+        .collect();
+    let long = shown.iter().filter(|s| s.1.is_none_or(|n| n > 1));
+    let names = sorted(long.clone().map(|shown| shown.0));
     let joined = names.join(" + ");
     match names.len() {
-        0 => shown.first().map_or("other", |shown| shown.name).into(),
+        0 => shown.first().map_or("other", |shown| shown.0).into(),
         1 => joined.into(),
         2 if PAIRS.split('|').any(|pair| pair == joined) => joined.into(),
         _ => {
             // The first of those with the largest limit.
-            let known = long.filter(|shown| shown.name != "other");
-            let main = known.min_by_key(|shown| Reverse(shown.lines.unwrap_or(USUAL_LINES)));
-            combined([main.map_or("other", |shown| shown.name), "other"], "other")
+            let known = long.filter(|shown| shown.0 != "other");
+            let main = known.min_by_key(|shown| Reverse(shown.1.unwrap_or(USUAL_LINES)));
+            combined([main.map_or("other", |shown| shown.0), "other"], "other")
         }
     }
 }
 
+/// The name of a command line's main part, which its call counts under.
 pub(crate) fn command_name(script: &str) -> Box<str> {
-    one_command(&shell::shown_programs(script))
+    let shares = super::v2::shell_shares(&shell::shell_output(script, None));
+    let main = shares.into_iter().next().and_then(|share| share.command);
+    main.unwrap_or_else(|| "other".into())
 }
 
 /// A Codex tool that runs a shell command.

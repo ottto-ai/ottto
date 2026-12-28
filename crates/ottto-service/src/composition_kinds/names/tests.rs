@@ -14,17 +14,14 @@ fn command_rows_carry_names_only() {
         ("/bin/private --flag", "other"),
         ("cd dir", "other"),
         ("rg 'ls && cat' | sort | sort", "rg"),
-        ("cat a; rg b; ls; git diff", "cat + other"),
-        (
-            "cat a; rg b; ls; git diff; head c; sed d; tail e | wc -l",
-            "cat + other",
-        ),
+        ("cat a; rg b; ls; git diff", "cat"),
+        ("head c; rg b; ls; git diff; sed d; tail e | wc -l", "rg"),
         ("timeout 1 private --arg | head", "other"),
     ] {
         assert_eq!(&*command_name(input), expected, "{input}");
     }
     assert_eq!(
-        shell::classify_shell("rtk cat f", None)[0].class,
+        shell::shell_output("rtk cat f", None).segments[0].class,
         shell::ShellClass::Other
     );
 }

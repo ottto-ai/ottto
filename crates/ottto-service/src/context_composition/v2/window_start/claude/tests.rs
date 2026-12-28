@@ -852,23 +852,84 @@ fn unproven_evidence_names_and_divides_nothing() {
     });
 }
 
-/// [behaviour] A hook consumes a coincident first header, and every hook
-/// starts a new count even when the preceding section is also a hook.
+/// [behaviour] A text with two lists of a kind counts both as that kind, also
+/// when the second one follows a section of another kind.
+#[test]
+fn a_header_that_comes_again() {
+    start_token_meter::with_test_lend(|| {
+        let skills = "The following skills are available:\n";
+        let agents = "Available agent types:\n";
+        let tools = "The following deferred tools are now available:\n";
+        let rows = [
+            "- late: Does it.\n",
+            "- helper: Helps.\n",
+            "Read\n",
+            "- pack: Does more.\n",
+            "Write\n",
+        ];
+        let system: String = ([skills, agents, tools, skills, tools].iter().zip(rows))
+            .map(|(header, row)| format!("{header}{row}"))
+            .collect();
+        let mut file = File::default();
+        file.starts.open(true);
+        file.feed(&[
+            attachment(
+                json!({"type":"skill_listing","names":["late", "pack"]}),
+                "Skills.",
+            ),
+            attachment(
+                json!({"type":"agent_listing_delta","addedTypes":["helper"]}),
+                "Agents.",
+            ),
+            attachment(
+                json!({"type":"deferred_tools_delta","addedNames":["Read", "Write"]}),
+                "Tools.",
+            ),
+            shape("s", &system, json!([])),
+            request("r", "s", &[]),
+        ]);
+        let expected = Expected::default()
+            .text(OTHER, skills)
+            .text(named(YourSetup, Kind::Skill, "late"), rows[0])
+            .text(OTHER, agents)
+            .text(named(YourSetup, Kind::Agent, "helper"), rows[1])
+            .text(OTHER, tools)
+            .text(named(FixedFront, Kind::ToolListed, "Read"), rows[2])
+            .text(OTHER, skills)
+            .text(named(YourSetup, Kind::Skill, "pack"), rows[3])
+            .text(OTHER, tools)
+            .text(named(FixedFront, Kind::ToolListed, "Write"), rows[4])
+            .add(SYSTEM, BLOCK_TOKENS);
+        assert_eq!(
+            sizes(&file.reply("r", expected.total(), true).unwrap()),
+            expected.sizes()
+        );
+    });
+}
+
+/// [behaviour] A hook wins on a header's line, the next header ends it, and
+/// every hook starts a new count even when the preceding section is also a hook.
 #[test]
 fn hooks_at_headers() {
     start_token_meter::with_test_lend(|| {
-        let first = "# Environment hook additional context\n# Environment\n";
+        let first = "# Environment hook additional context\nA note.\n";
         let second = "hook additional context\n";
+        let environment = "# Environment\n";
         let last = "<total_tokens>\n";
         let mut file = File::default();
         file.starts.open(false);
         file.feed(&[
-            shape("s", &format!("{first}{second}{last}"), json!([])),
+            shape(
+                "s",
+                &format!("{first}{second}{environment}{last}"),
+                json!([]),
+            ),
             request("r", "s", &[]),
         ]);
         let expected = Expected::default()
             .text(HOOKS, first)
             .text(HOOKS, second)
+            .text(SYSTEM, environment)
             .text(SYSTEM, last)
             .add(SYSTEM, BLOCK_TOKENS);
         assert_eq!(

@@ -123,7 +123,7 @@ fn a_result_without_a_request_sends_its_day_again() {
             };
             w.tool_result_weighted(
                 None,
-                [(key, 10, 10, 10, Some(result))],
+                [(key, 10, 10, 10, Some(result)).into()],
                 crate::context_counter::CallStatus::Unknown,
                 None,
                 false,
