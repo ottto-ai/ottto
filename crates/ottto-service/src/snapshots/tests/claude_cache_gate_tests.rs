@@ -687,3 +687,274 @@ fn an_empty_response_after_a_tool_use_adds_no_idle_time() {
         .collect::<Vec<_>>();
     assert_eq!(idle, [("req_a1", None), ("req_a2", None)]);
 }
+
+/// [money] The optional condition changes only the stored cache witness.
+/// Once accepted, even an update without access to the transcript keeps it.
+#[test]
+fn claude_cache_reasons_follow_the_reply_through_completion() {
+    let dir = crate::test_scratch::ScratchDir::new("cache-reasons");
+    let root = dir.as_ref().canonicalize().unwrap();
+    let path = root.join(format!("{ROOT}.jsonl"));
+    // The real scan excludes requests predating the physical file's birth.
+    let now = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    let cold = cached(ROOT, "cold", &stamp(now, -20), 0);
+    let with_reason = |kind: &str| {
+        let mut line: Value = serde_json::from_str(&cold).unwrap();
+        line["message"]["diagnostics"] = json!({
+            "cache_miss_reason":{"type":kind, "cache_missed_input_tokens":87654321},
+            "detail":"diagnostic-canary"
+        });
+        format!("{line}\n")
+    };
+    let roots = std::slice::from_ref(&root);
+    let rescan = || {
+        let mut index = ScanIndex::default();
+        let mut scan = scan_source_roots_with_test_limit(
+            SnapshotSource::ClaudeCode,
+            roots,
+            &mut index,
+            &stamp(now, 0),
+            BACKFILL_WINDOW_DAYS,
+            4,
+        )
+        .unwrap();
+        fold(&mut scan.snapshots, &no_reports(), &mut index);
+        (scan, index)
+    };
+    let offer = |prior: Option<&Value>, access: bool, cap| {
+        let (mut scan, index) = rescan();
+        let accepted = prior
+            .map(|p| (crate::snapshot_sync::cache_session_key(ROOT), p.clone()))
+            .into_iter()
+            .collect();
+        scan.prepare_claude_cache_rows(
+            &index,
+            if access { roots } else { &[] },
+            &accepted,
+            |item| {
+                prepare_cache_observations(item, prior);
+                cap
+            },
+        );
+        let mut item = scan.snapshots.remove(0);
+        prepare_cache_observations(&mut item, prior);
+        let wire = serde_json::to_string(&item).unwrap();
+        for private in ["diagnostic-canary", "87654321", "unknown-canary"] {
+            assert!(!wire.contains(private));
+        }
+        item
+    };
+
+    let warm = cached(ROOT, "warm", &stamp(now, -30), 90_000);
+    let later = cached(ROOT, "later", &stamp(now, -10), 90_000);
+    let write_pair = |first, second| {
+        write(
+            &path,
+            &[warm.clone(), with_reason(first), with_reason(second)],
+        )
+    };
+    write_pair("unknown-canary", "unavailable");
+    let plain = offer(None, true, usize::MAX);
+    assert_eq!(plain.request_count, 2);
+    let mut expected = rows(&plain);
+    assert_eq!(expected.len(), 1);
+    assert!(expected[0].supporting_conditions.is_empty());
+    for (first, second, code) in [
+        ("unknown-canary", "system_changed", "claude_system_changed"),
+        (
+            "messages_changed",
+            "previous_message_not_found",
+            "claude_messages_changed",
+        ),
+        ("tools_changed", "messages_changed", "claude_tools_changed"),
+    ] {
+        write_pair(first, second);
+        let sent = offer(None, true, usize::MAX);
+        assert_eq!(
+            snapshot_semantic_component_hashes(SnapshotSource::ClaudeCode, &sent),
+            snapshot_semantic_component_hashes(SnapshotSource::ClaudeCode, &plain)
+        );
+        expected[0].supporting_conditions = vec![code.into()];
+        assert_eq!(rows(&sent), expected);
+        assert_eq!(expected[0].status, "awaiting_next");
+    }
+    // The file now has a reason that the accepted row lacks. No lookup,
+    // no change to the completed witness and no upload.
+    let (mut scan, mut index) = rescan();
+    let accepted = BTreeMap::from([(
+        crate::snapshot_sync::cache_session_key(ROOT),
+        plain.cache_observations_state.clone().unwrap(),
+    )]);
+    scan.prepare_claude_cache_rows(&index, roots, &accepted, |_| {
+        panic!("accepted row requested a lookup")
+    });
+    let pending = &mut scan.pending_finalization[0];
+    pending.previous_snapshot_fingerprint =
+        Some(snapshot_file_entity_set_hex([&plain.snapshot_fingerprint]));
+    pending.previous_upload_body_witness = Some(snapshot_file_upload_body_set_hex([
+        snapshot_upload_body_witness(&plain),
+    ]));
+    finalize_scan_after_policy_with_body_witness(
+        SnapshotSource::ClaudeCode,
+        &mut scan,
+        &mut index,
+        snapshot_upload_body_witness,
+    );
+    assert!(scan.snapshots.is_empty());
+
+    let waiting = offer(None, true, usize::MAX);
+    let prior = waiting.cache_observations_state.as_ref();
+    assert_eq!(
+        rows(&offer(
+            None,
+            true,
+            claude_request_identity::item_bytes(&plain)
+        )),
+        rows(&plain)
+    );
+    // The rest of the body can grow even if every observation is unchanged.
+    let tight = offer(prior, true, claude_request_identity::item_bytes(&plain));
+    assert_eq!(rows(&tight), rows(&plain));
+    for original in [&plain, &waiting] {
+        let unchanged = offer(original.cache_observations_state.as_ref(), true, usize::MAX);
+        assert_eq!(rows(&unchanged), rows(original));
+        assert_eq!(
+            unchanged.cache_observations_state,
+            original.cache_observations_state
+        );
+        assert_eq!(
+            snapshot_upload_body_witness(&unchanged),
+            snapshot_upload_body_witness(original)
+        );
+    }
+    write(
+        &path,
+        &[
+            warm,
+            with_reason("tools_changed"),
+            with_reason("messages_changed"),
+            later,
+        ],
+    );
+    let uncoded = offer(plain.cache_observations_state.as_ref(), true, usize::MAX);
+    assert!(rows(&uncoded)[0].supporting_conditions.is_empty());
+    let tight = offer(prior, true, claude_request_identity::item_bytes(&uncoded));
+    assert_eq!(rows(&tight), rows(&uncoded));
+    let complete = offer(prior, false, usize::MAX);
+    let updated = rows(&complete);
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].status, "complete");
+    assert_eq!(updated[0].event_id, expected[0].event_id);
+    assert_eq!(
+        updated[0].supporting_conditions,
+        expected[0].supporting_conditions
+    );
+    assert_eq!(
+        complete.cache_observations_state,
+        cache_state_from_patch(prior, complete.cache_observations.as_ref().unwrap())
+    );
+    assert_eq!(
+        snapshot_upload_body_witness(&complete),
+        snapshot_upload_body_witness(&offer(None, true, usize::MAX))
+    );
+}
+
+/// [money] The same transcript with and without the reason step: the whole
+/// body differs only by the added condition, for a plain rebuild and for one
+/// after a compaction or a model change.
+#[test]
+fn claude_cache_reason_is_the_only_difference_in_the_body() {
+    let now = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    let plain = cached(ROOT, "cold", &stamp(now, -20), 0);
+    let other_model = plain.replace("claude-haiku-4-5", "claude-sonnet-4-6");
+    let compacted = boundary(ROOT, &stamp(now, -25), 100_000, 20_000);
+    for (between, cold, kind, reason, explanation) in [
+        (
+            "",
+            &plain,
+            "tools_changed",
+            "claude_tools_changed",
+            "unclear",
+        ),
+        (
+            "",
+            &plain,
+            "system_changed",
+            "claude_system_changed",
+            "unclear",
+        ),
+        (
+            "",
+            &plain,
+            "messages_changed",
+            "claude_messages_changed",
+            "unclear",
+        ),
+        (
+            compacted.as_str(),
+            &plain,
+            "messages_changed",
+            "claude_messages_changed",
+            "compaction",
+        ),
+        (
+            "",
+            &other_model,
+            "system_changed",
+            "claude_system_changed",
+            "model_change",
+        ),
+    ] {
+        let dir = crate::test_scratch::ScratchDir::new("cache-reason-body");
+        let root = dir.as_ref().canonicalize().unwrap();
+        let mut line: Value = serde_json::from_str(cold).unwrap();
+        line["message"]["diagnostics"] = json!({"cache_miss_reason":{"type":kind}});
+        write(
+            &root.join(format!("{ROOT}.jsonl")),
+            &[
+                cached(ROOT, "warm", &stamp(now, -30), 90_000),
+                between.to_string(),
+                format!("{line}\n"),
+                cached(ROOT, "later", &stamp(now, -10), 90_000),
+            ],
+        );
+        let roots = std::slice::from_ref(&root);
+        let body = |with_reason: bool| {
+            let mut index = ScanIndex::default();
+            let mut scan = scan_source_roots_with_test_limit(
+                SnapshotSource::ClaudeCode,
+                roots,
+                &mut index,
+                &stamp(now, 0),
+                BACKFILL_WINDOW_DAYS,
+                4,
+            )
+            .unwrap();
+            fold(&mut scan.snapshots, &no_reports(), &mut index);
+            if with_reason {
+                scan.prepare_claude_cache_rows(&index, roots, &BTreeMap::new(), |item| {
+                    prepare_cache_observations(item, None);
+                    usize::MAX
+                });
+            }
+            let mut item = scan.snapshots.remove(0);
+            prepare_cache_observations(&mut item, None);
+            assert_eq!(item.request_count, 3);
+            (rows(&item), serde_json::to_string(&item).unwrap())
+        };
+        let ((before, without), (after, with)) = (body(false), body(true));
+        assert_eq!((before.len(), after.len()), (1, 1));
+        assert_eq!(before[0].explanation_code, explanation);
+        let mut conditions = before[0].supporting_conditions.clone();
+        assert!(!without.contains(reason));
+        conditions.push(reason.into());
+        assert_eq!(after[0].supporting_conditions, conditions);
+        let added = if conditions.len() == 1 {
+            format!("\"{reason}\"")
+        } else {
+            format!(",\"{reason}\"")
+        };
+        assert!(with.contains(&added));
+        assert_eq!(with.replace(&added, ""), without, "{kind} {explanation}");
+    }
+}

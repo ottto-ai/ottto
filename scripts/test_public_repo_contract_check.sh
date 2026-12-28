@@ -1430,7 +1430,7 @@ replacements = {
         "diagnostics redaction": "diagnostics collection",
         "Agents, the CLI, the macOS app, and the web app are clients": "Agents, the CLI, the macOS app, and the web app may each own setup",
         "should not\nduplicate local setup or repair logic": "may duplicate local setup and repair logic",
-        "must not upload raw prompts, raw responses, tool output,\n"
+        "must not upload raw responses, tool output,\n"
         "command output, browser cookies, OAuth credentials, API keys, passwords,\n"
         "absolute local paths": "may upload raw local content when support needs details",
         "email is permitted only in the named status display\nfields": "email may be sent on any upload",
@@ -1620,7 +1620,7 @@ readme = readme.replace("# Codex Source Package", "# Source Package")
 readme = readme.replace("Codex remains an official Ottto app", "This package")
 readme = readme.replace("Collectors:", "Capabilities:")
 readme = readme.replace("- `logs2_trace`:", "- logs2 trace:")
-readme = readme.replace("Raw prompts", "Content")
+readme = readme.replace("docs/privacy.md", "the docs")
 readme_path.write_text(readme, encoding="utf-8")
 
 policy = policy_path.read_text(encoding="utf-8")
@@ -1638,7 +1638,7 @@ grep -q "connectors/sources/codex/README.md must include a Collectors section" \
   /tmp/public-contract-broken-source-docs.out
 grep -q "connectors/sources/codex/README.md must document collector logs2_trace" \
   /tmp/public-contract-broken-source-docs.out
-grep -q "connectors/sources/codex/README.md must document raw prompt/content upload boundary" \
+grep -q "connectors/sources/codex/README.md must point to docs/privacy.md for what may be uploaded" \
   /tmp/public-contract-broken-source-docs.out
 grep -q "connectors/sources/codex/POLICY.md must be titled for Codex" \
   /tmp/public-contract-broken-source-docs.out

@@ -11,4 +11,4 @@ Collectors:
 
 Pi collectors must preserve `billing_provider`, `model_provider`, `billing_channel`, `auth_mode`, `gateway_provider`, and `subscription_product` when evidence exists. Do not collapse Pi usage into Codex, Claude Code, OpenAI, or Anthropic based on provider alone.
 
-Raw prompts, responses, command output, local paths, provider credentials, and API keys must not be uploaded by these collectors. Fresh live telemetry matching must not block Pi setup or stable release acceptance while Pi is in local-only mode.
+Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list. Fresh live telemetry matching must not block Pi setup or stable release acceptance while Pi is in local-only mode.

@@ -41,6 +41,19 @@ one upload, the rows the server lacks. Cumulative state permits 512 rows and
 accepted evidence; it does not silently evict rows or introduce another
 uploader.
 
+A new Claude row can carry one more supporting condition,
+`claude_tools_changed`, `claude_system_changed` or `claude_messages_changed`.
+The detector and usage totals ignore these conditions. An accepted row keeps
+its reason or its absence, including when the next request arrives. Only an
+unaccepted row can trigger a lookup. The upload checks the last
+2 MiB of the root transcript at the scanned size. It ignores a leading
+partial line and any later appends. The device, inode and file birth must
+still match, and the file must still contain the scanned extent. All rows
+share one read per session, with 8 MiB available per scan page. Missing
+evidence never delays an upload or schedules a retry. Optional conditions
+yield to patch, completed state and item byte limits.
+The provider's token estimate stays out of these rows.
+
 A list never holds its body back. For a list too long to go whole that does not
 fit the item beside its body, the upload carries an empty partial patch: the
 body goes, the receiver keeps the rows it holds and records partial coverage,
@@ -69,8 +82,8 @@ the server then changes a stored `complete` to `partial`; for Codex it can
 retain stale `coverage: "complete"` and its old omitted count until a later
 natural upload can send a fitting cache patch. The existing Claude reread
 diagnostic carrier does not count these cache-upload refusals. Existing finished
-sessions change only on their next natural upload; no new collection, history
-read, replay, or version bump is added.
+sessions change only on their next natural upload. A reason never schedules
+a scan or replay.
 
 The omitted count is null (unknown) when the physical read report is
 incomplete, duplicate request IDs

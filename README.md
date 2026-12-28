@@ -78,7 +78,7 @@ less without compromise: not only where you can save, but where the biggest savi
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/how-it-works-dark.svg">
-    <img alt="Claude Code, Codex and other coding agents write session files and telemetry on your Macs; the Ottto service on each Mac reads them and sends only usage metadata and optional labels to your Ottto account, while prompts, code, transcripts and sign-in tokens never leave the Mac; the same service also runs on your servers, for coding agents or any AI agent in production, and your org admin can connect Amazon Bedrock or Google Vertex AI billing and usage directly to the account, which prices your usage and shows it in the web app (costs, plan limits, session optimizations, families, graphs and automations), recommendations to save money and improve agent quality, and a plugin for Claude and any AI agent." src="docs/assets/readme/how-it-works-light.svg" width="860">
+    <img alt="Claude Code, Codex and other coding agents write session files and telemetry on your Macs; the Ottto service on each Mac reads them and sends usage metadata, names and text to your Ottto account, while transcripts, code, tool output and sign-in tokens are never uploaded; the same service also runs on your servers, for coding agents or any AI agent in production, and your org admin can connect Amazon Bedrock or Google Vertex AI billing and usage directly to the account, which prices your usage and shows it in the web app (costs, plan limits, session optimizations, families, graphs and automations), recommendations to save money and improve agent quality, and a plugin for Claude and any AI agent." src="docs/assets/readme/how-it-works-light.svg" width="860">
   </picture>
 </p>
 
@@ -95,9 +95,8 @@ base URLs. This repository has four parts:
 
 ## What Ottto does on your Mac
 
-- **Does the private work locally.** Your transcripts are read and added up on your Mac. Only
-  usage metadata and the short labels below leave it, and only to show your usage and
-  recommendations. Your conversations stay on the Mac; you can turn the labels off.
+- **Does the private work locally.** Your transcripts are read and added up on your Mac,
+  and never uploaded.
 - **Reads** the session files the coding agents write (for example `~/.claude/projects` for
   Claude Code and `~/.codex/sessions` for Codex) and a few named settings from their config.
 - **Uploads nothing about your usage until you connect** this Mac to an Ottto account. Then it
