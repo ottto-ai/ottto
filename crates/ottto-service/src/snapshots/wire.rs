@@ -1231,7 +1231,7 @@ pub(super) const CLAUDE_ATTRIBUTION_SELECTOR_KEYS: [&str; 5] = [
     "attribution_mcp_tool",
 ];
 /// The backend's admission bound on `model_usage` rows per item and per bucket.
-pub(super) const MAX_MODEL_USAGE_ROWS: usize = 100;
+pub(super) const MAX_MODEL_USAGE_ROWS: usize = 1_000;
 
 /// Hash epoch of the policy-neutral `content_hash`.
 ///
