@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
 /// Only native records, each admitted in full. The only allowed UI
-/// receipts are echoes suppressed in a native turn.
+/// receipts are echoes suppressed in a native turn and totals lines written
+/// again with nothing new; neither adds usage.
 pub(in crate::snapshots) fn native_count(acc: &SnapshotAccumulator) -> Option<u64> {
     if !acc.codex_counting_v2()
         || acc.dropped_usage_record_count != 0
@@ -33,6 +34,8 @@ pub(in crate::snapshots) fn native_count(acc: &SnapshotAccumulator) -> Option<u6
                 native_counted: count,
                 ui_in_native_turn_not_counted: counters.ui_in_native_turn_not_counted,
                 ui_in_native_turn_not_counted_usage: counters.ui_in_native_turn_not_counted_usage,
+                ui_equal_total_repeat: counters.ui_equal_total_repeat,
+                ui_equal_total_repeat_usage: counters.ui_equal_total_repeat_usage,
                 ..Default::default()
             })
     .then_some(count)

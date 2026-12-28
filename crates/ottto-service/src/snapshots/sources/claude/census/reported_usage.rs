@@ -306,8 +306,7 @@ fn claude_request_counts(
             None,
         ));
     };
-    let mut complete =
-        item.claude_context_curve_identity_complete && fold.entity.resolver_conflicts == 0;
+    let mut complete = !fold.has_identity_gap() && fold.entity.resolver_conflicts == 0;
     let mut rows = Vec::new();
     let mut previous: Option<&OwnedRequest> = None;
     let mut previous_sequence = None;

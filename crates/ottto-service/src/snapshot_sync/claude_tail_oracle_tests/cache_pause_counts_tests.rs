@@ -1173,3 +1173,85 @@ fn a_request_id_billed_once_and_set_aside_once_keeps_its_row() {
         assert_eq!(cache_list(&cold, &child).1, ["fork"]);
     });
 }
+
+/// [regress] Claude Code's own message has no request id and no tokens: the
+/// session keeps complete counts, read cold or on from its saved place. One
+/// token, a missing or unreadable counter, or an advisor part does not.
+#[test]
+fn a_message_without_id_and_tokens_keeps_the_counts_complete() {
+    let own = {
+        let line = usage_line(ROOT, "x", "2026-08-02T07:01:00Z", "<synthetic>", [0; 5]);
+        let mut line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        line.as_object_mut().unwrap().remove("requestId");
+        line["message"]["usage"]["iterations"] = serde_json::Value::Null;
+        line
+    };
+    let with = |field: &str, value: serde_json::Value| {
+        let mut line = own.clone();
+        line["message"]["usage"][field] = value;
+        Some(line)
+    };
+    let missing = {
+        let mut line = own.clone();
+        let usage = line["message"]["usage"].as_object_mut().unwrap();
+        usage.remove("cache_read_input_tokens");
+        Some(line)
+    };
+    let call = |kind: &str, input: serde_json::Value| {
+        json!([{"type":kind, "model":HAIKU_5_5, "input_tokens":input, "output_tokens":0}])
+    };
+    // The same message twice: the second line reads as empty, the first not.
+    let twice = with("iterations", call("message", json!("bad")))
+        .map(|bad| json!([bad, own.clone()]));
+    let cases = [
+        ("none", None, true),
+        ("twice", twice, false),
+        (
+            "other-name",
+            with("cacheCreation", json!({"ephemeral1hInputTokens":"bad"})),
+            false,
+        ),
+        ("empty", Some(own.clone()), true),
+        ("token", with("output_tokens", json!(1)), false),
+        ("missing", missing, false),
+        ("call", with("iterations", call("message", json!("bad"))), false),
+        ("advisor", with("iterations", call("advisor_message", json!(7))), false),
+        (
+            "split",
+            with("cache_creation", json!({"ephemeral_1h_input_tokens":"bad"})),
+            false,
+        ),
+    ];
+    with_e2(|| {
+        let mut plain = None;
+        for (name, own, complete) in cases {
+            let mut c = corpus(&format!("counts-own-message-{name}"));
+            let own = own.map_or_else(String::new, |own| match own.as_array() {
+                Some(lines) => lines.iter().map(|line| format!("{line}\n")).collect(),
+                None => format!("{own}\n"),
+            });
+            let path = c.root(ROOT, &(cached_line("r1", AT, 90_000) + &own));
+            let (session, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &c.base.join("state"),
+            );
+            let prior = commit(&session, page(&c, index, 100, true));
+            append(&path, &cached_line("r2", "2026-08-02T07:02:00Z", 0));
+            let cold = page(&c, ScanIndex::default(), 100, false);
+            let on = hinted(&c, prior, 100, true, &[path]);
+            assert!(on.modes.0 == 0 && on.modes.1 > 0, "{name}: read on");
+            for page in [cold, on] {
+                let coverage = &counts(&page, ROOT)["coverage"];
+                if !complete {
+                    assert_eq!(coverage, "partial", "{name}");
+                    assert!(body(&page, ROOT).unwrap().context_size_counts.is_none());
+                    continue;
+                }
+                assert_eq!(coverage, "complete", "{name}");
+                let read = (counts(&page, ROOT), sizes(&page, ROOT));
+                assert_eq!(plain.get_or_insert(read.clone()), &read, "{name}");
+            }
+        }
+    });
+}

@@ -1053,6 +1053,31 @@ fn context_sizes_require_native_admission_for_every_slot_and_row() {
         check(&[first.clone(), ui(POST, S2_FIRST, S2_FIRST), second.clone()]),
         expected
     );
+    // The same totals line again carries nothing new, also after the turn's end.
+    let again = "2026-10-18T10:00:05Z";
+    let echo = |at: &str| ui(at, S2_FIRST, S2_FIRST);
+    assert_eq!(
+        check(&[first.clone(), echo(POST), echo(again), second.clone()]),
+        expected
+    );
+    let last = |at: &str| ui(at, S2_SECOND, sum(S2_FIRST, S2_SECOND));
+    let closed = [
+        first.clone(),
+        second.clone(),
+        last(POST),
+        completed(POST, "turn"),
+        started(POST, "other"),
+    ];
+    assert_eq!(
+        check(&[closed.as_slice(), &[last(again)]].concat()),
+        expected
+    );
+    // Other numbers in a turn without a native record are usage of their own.
+    let mut more = sum(S2_FIRST, S2_SECOND);
+    more[0] += 1;
+    more[5] += 1;
+    let new = ui(again, [1, 0, 0, 0, 0, 1], more);
+    assert_eq!(check(&[closed.as_slice(), &[new]].concat()), Value::Null);
     let mut no_write = first.clone();
     no_write["payload"]["usage"]
         .as_object_mut()
