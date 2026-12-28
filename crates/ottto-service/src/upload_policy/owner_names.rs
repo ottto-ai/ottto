@@ -52,21 +52,22 @@ fn shows(path: &str, account: &str, home: &Path) -> bool {
             |name: &String| part == name || (!part.trim().is_empty() && part.trim() == name.trim());
         names.iter().flatten().any(same)
     };
-    let home = folded(&home.to_string_lossy());
-    let plain = |text: &str| text.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-    // An accent of its own is one more dash.
-    let apart: String = home.nfd().collect();
-    let written = [home.replace('/', "-"), plain(&home), plain(&apart)];
+    let home = home.to_string_lossy();
+    // An accent is one dash or two, by how the folder's name has it.
+    let written = [home.to_string(), home.nfc().collect(), home.nfd().collect()]
+        .map(|home: String| home.replace(|c: char| !c.is_ascii_alphanumeric(), "-"))
+        .map(|form| form.to_lowercase());
+    let home = folded(&home);
+    let slashes = home.replace('/', "-");
     path.split(['/', '\\']).any(is_name)
         || (home.len() > 1
-            && (path.contains(&home) || written.iter().any(|form| path.contains(form))))
+            && ([&home, &slashes].into_iter().chain(&written)).any(|form| path.contains(form)))
 }
 
-/// A text as names are compared, as the disk does: without regard to case and
-/// to how an accent is written.
+/// A text as names are compared: without regard to case and to how an accent is
+/// written.
 fn folded(text: &str) -> String {
-    let text: String = text.nfc().collect();
-    text.to_uppercase().to_lowercase()
+    text.nfc().collect::<String>().to_lowercase()
 }
 
 /// The name of the account this process runs under, when the system tells it.
@@ -79,7 +80,13 @@ fn homes() -> Option<(&'static str, Vec<PathBuf>)> {
     let owner = owner()?;
     let mut homes = owner.homes.clone();
     let given = crate::snapshot_sync::home_dir().ok();
-    homes.extend(given.filter(|given| !owner.homes.contains(given)));
+    let known = |given: &PathBuf| {
+        homes
+            .iter()
+            .any(|home| home.as_os_str() == given.as_os_str())
+    };
+    let given = given.filter(|given| !known(given));
+    homes.extend(given);
     Some((&owner.account, homes))
 }
 
@@ -100,7 +107,8 @@ impl Owner {
             match home.canonicalize() {
                 Ok(real) if !homes.contains(&real) => homes.push(real),
                 Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // No folder, and not a link to one that is away.
+                Err(_) if home.symlink_metadata().is_err() => {}
                 Err(_) => return None,
             }
         }
@@ -190,8 +198,14 @@ mod tests {
         ] {
             assert!(shows(path, name, "/nowhere/home"), "{path}");
         }
-        for path in ["a/-nowhere-Zo--app/b.md", "a/-nowhere-Zoe--app/b.md"] {
-            assert!(shows(path, "amy", "/nowhere/Zo\u{e9}"), "{path}");
+        for (home, path) in [
+            ("/nowhere/Zo\u{e9}", "a/-nowhere-Zo--app/b.md"),
+            ("/nowhere/Zo\u{e9}", "a/-nowhere-Zoe--app/b.md"),
+            ("/nowhere/E\u{301}lo\u{eb}", "a/-nowhere-E-lo--app/b.md"),
+            ("/nowhere/Wei\u{df}", "a/-nowhere-Wei--app/b.md"),
+            ("/nowhere/Wei\u{df}", "docs/WEI\u{1e9e}/a.md"),
+        ] {
+            assert!(shows(path, "amy", home), "{path}");
         }
         // Without a folder of its own, only the account has a name.
         assert!(shows("docs/amy/a.md", "amy", "/"));
