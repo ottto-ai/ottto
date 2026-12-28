@@ -1307,7 +1307,10 @@ For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
 version never goes into a name. There is no name when that folder is not known,
 or when the command leaves open which folder applies: a `cd` after `||`, in a
-branch or a loop, or in brackets that ended before git.
+branch or a loop, or in brackets that ended before git. Other commands
+have a name for a relative path below the home folder only when the command line
+starts with a plain `cd ~` or `cd ~/folder` and `&&`, `;` or a new line. That
+ends with the next change of folder or an `&`, and a path with `..` has no name.
 
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
@@ -1794,10 +1797,12 @@ placement and the three flat lists; it does not measure visibility or imports.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
   which resolves auto-compact and runtime defaults together for each Claude
-  config folder when requested and also posts the Claude desktop scheduled task lists,
-  with the limits under [Folder inventory limits](#folder-inventory-limits)),
+  config folder when requested, subject to [Folder inventory limits](#folder-inventory-limits)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
+  The footprint worker reads and sends Claude Desktop scheduled task lists and
+  matched launchd schedules only when both “Usage check from your Mac” and
+  “Context scan” are on. Launchd schedules also require “Names and text”.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
   `control_plane_health`, `session_launch/`, `launch_events`, `agent_configs/`.
 - **Process host and install**: `main.rs`, `lib.rs`, `daemon/`, `macos_service/`,

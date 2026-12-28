@@ -107,7 +107,7 @@ impl Saved {
 
     pub(in super::super) fn observe(&mut self, item: Raw, input: &Input) {
         if let Some(p) = &mut self.pending {
-            p.1.observe(item, input);
+            p.1.observe(item, input, p.0);
         }
     }
 

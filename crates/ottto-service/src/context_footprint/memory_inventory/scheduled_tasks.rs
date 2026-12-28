@@ -1,6 +1,5 @@
 //! Claude desktop scheduled task lists (`scheduled_task_inventory.v1`): a
-//! second, independent post in the memory arm's pass, under its ceiling,
-//! record, lifecycle and relay token. It reads every
+//! separate post sharing the memory record and Claude relay. It reads every
 //! `claude-code-sessions/<account>/<org>/scheduled-tasks.json` of every
 //! Claude desktop folder and sends one body per Mac, or nothing when any part
 //! of the read is incomplete (the server keeps the last list). Prompts, file
@@ -11,7 +10,7 @@ use super::wire::BODY_BUDGET_BYTES;
 use super::{recent, rfc3339, scan, Pass, Record, REPOST_AFTER};
 use crate::context_footprint::{sha256_hex, workspace_label};
 use crate::session_attribution::{attribution_key, opaque_hmac_id, ClaudeDesktopTaskId};
-use crate::snapshot_client::{RelayTokenAuthorizationRejected, UploadRefused};
+use crate::snapshot_client::{RelayTokenAuthorizationRejected, SnapshotApiClient, UploadRefused};
 use crate::snapshots::SnapshotSource;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -40,6 +39,8 @@ const CRON_MACROS: [&str; 7] = [
 /// The upload body. No `Debug`: it holds task names while names are on.
 #[derive(Serialize)]
 pub(super) struct Body {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) task_epoch: Option<i64>,
     pub(super) schema: &'static str,
     pub(super) scanned_at: String,
     pub(super) collector_version: String,
@@ -121,12 +122,30 @@ pub(super) fn run(
         hint.session_attribution_hmac_key.as_deref(),
         hint.session_attribution_hmac_key_version.as_deref(),
     );
-    let scanned_at = rfc3339(now);
     let key = key.as_deref().map(Vec::as_slice);
-    let mut body = match read(pass.home, names_on, key, pass.machine_id, &scanned_at) {
+    let body = read(pass.home, names_on, key, pass.machine_id, &rfc3339(now));
+    let client = pass.client;
+    let mint = pass.mint_relay_token;
+    let send = |bytes: &[u8]| post(client, mint, bytes, stopped, None);
+    let list = (body, hint.task_epoch);
+    send_list(list, record, record_path, destination, &send, stopped, now)
+}
+
+pub(super) fn send_list(
+    (body, epoch): (Result<Body, &'static str>, Option<i64>),
+    record: &mut Record,
+    record_path: &Path,
+    destination: &str,
+    send: &dyn Fn(&[u8]) -> Result<&'static str>,
+    stopped: &dyn Fn() -> Option<&'static str>,
+    now: SystemTime,
+) -> TasksOutcome {
+    let scanned_at = rfc3339(now);
+    let mut body = match body {
         Ok(body) => body,
         Err(status) => return TasksOutcome::status(status),
     };
+    body.task_epoch = epoch;
     let mut outcome = TasksOutcome {
         status: "unchanged",
         tasks: body.tasks.len(),
@@ -147,8 +166,23 @@ pub(super) fn run(
     {
         return outcome;
     }
+    // The server may accept a changed list even if its reply is lost. Retire
+    // the previous success first, so restoring that list always posts it.
+    if epoch.is_some()
+        && !crate::snapshot_sync::with_source_erasure_turn(|| {
+            record.tasks_body_sha256.clear();
+            record.tasks_posted_at = None;
+            let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all()).is_ok();
+            stopped().is_none()
+                && record.save(record_path)
+                && sync(record_path)
+                && record_path.parent().is_some_and(sync)
+        })
+    {
+        return TasksOutcome::status("unsettled");
+    }
     outcome.body_bytes = payload.len();
-    outcome.status = match post(pass, &payload, stopped) {
+    outcome.status = match send(&payload) {
         Ok("uploaded") => {
             // A source removed, an account forgotten, a logout or an
             // uninstall during the upload: nothing is saved.
@@ -173,21 +207,27 @@ pub(super) fn run(
 /// The lifecycle and switches are read before the mint and again right
 /// before the send. The route maps no status to a shed, so a refusal or
 /// throttle never defers the source's snapshot uploads.
-fn post(
-    pass: &Pass<'_>,
+pub(super) fn post(
+    client: &SnapshotApiClient,
+    mint: &dyn Fn() -> Result<String>,
     payload: &[u8],
     stopped: &dyn Fn() -> Option<&'static str>,
+    launchd: Option<SnapshotSource>,
 ) -> Result<&'static str> {
     if let Some(status) = stopped() {
         return Ok(status);
     }
-    let relay_token = (pass.mint_relay_token)()?;
+    let relay_token = mint()?;
     if let Some(status) = stopped() {
         return Ok(status);
     }
-    let answer = crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
-        pass.client
-            .upload_scheduled_task_inventory(&relay_token, payload)
+    let source = launchd.unwrap_or(SnapshotSource::ClaudeCode);
+    let answer = crate::snapshot_sync::small_source_upload(source, || {
+        if launchd.is_some() {
+            client.upload_launchd(&relay_token, payload)
+        } else {
+            client.upload_scheduled_task_inventory(&relay_token, payload)
+        }
     })?;
     // `{"accepted": true}` with no `reason` key is the one accepted answer.
     let accepted = answer.get("accepted").and_then(Value::as_bool);
@@ -247,6 +287,7 @@ pub(super) fn read(
         }
     }
     Ok(Body {
+        task_epoch: None,
         schema: SCHEMA,
         scanned_at: scanned_at.to_string(),
         collector_version: ottto_core::compiled_release_version(),

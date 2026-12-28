@@ -152,6 +152,7 @@ impl ContinuationFixture {
     fn preparation(&self, attribution: bool) -> SourcePreparation {
         let status = test_agent_status(SourceKind::Codex);
         SourcePreparation {
+            task_grant: None,
             source: SnapshotSource::Codex,
             claude_scan_roots: None,
             account_witness: [3; 32],
@@ -305,6 +306,23 @@ fn continuation_inputs_move_the_context_and_cache_no_raw_key() {
         .activity_hint
         .session_attribution_hmac_key
         .is_some());
+    let hint = &mut preparation.activity_hint;
+    hint.workspace_labels_enabled = true;
+    hint.workspace_labels_explicit = Some(true);
+    hint.session_titles_enabled = true;
+    hint.session_attribution_labels_enabled = true;
+    hint.session_attribution_scheduler_labels = true;
+    hint.task_epoch = Some(1);
+    hint.launchd_schedule = true;
+    preparation.task_grant = crate::context_footprint::task_worker::observe(
+        &Default::default(),
+        &fixture.support_dir,
+        SnapshotSource::Codex,
+        hint,
+        ("machine-a", preparation.account_witness),
+        std::time::Instant::now(),
+        || [1; 32],
+    );
     let sentinel = std::sync::Arc::default();
     let inputs = take_continuation_inputs(
         &mut preparation,
@@ -316,6 +334,7 @@ fn continuation_inputs_move_the_context_and_cache_no_raw_key() {
         "moved out, not copied"
     );
     assert!(inputs.holds_attribution());
+    assert!(preparation.task_grant.is_some());
     assert!(
         inputs.activity_hint.session_attribution_hmac_key.is_none(),
         "the cached hint holds no raw key"

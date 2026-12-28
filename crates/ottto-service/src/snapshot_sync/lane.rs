@@ -992,6 +992,7 @@ fn pause_source(support_dir: &Path, source: SnapshotSource) -> Result<Result<()>
         let _turn = source_erasure_turn();
         write_source_marker(&source_marker_path(support_dir, source), "pending")?;
         reset_collection_health(source);
+        crate::context_footprint::task_worker::stop(support_dir, Some(source));
         if source == SnapshotSource::ClaudeCode {
             // The MCP tool-name catalog's consent ends in the same turn;
             // its sent hashes stay.
