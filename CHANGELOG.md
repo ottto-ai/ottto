@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Redaction of error text covers paths on other disks (`/Volumes/`) and paths with spaces. It can also hide the words after such a path on the same line. In uploaded status reports, a message with a path on another disk is replaced as a whole.
 - Codex: a message from another thread that opens a session counts as an agent's message, and the session's start is divided into its parts. Tokens and costs stay the same.
 - Codex: every command and connector call that ran inside one result counts as a call of its own, also when it ended after the result came back. Tokens and costs stay the same.
 - With Readable labels on, tool calls to a connector added through claude.ai now go by the connector's name in session-day counts and in the daily context totals when the Claude app wrote that name in the session.
