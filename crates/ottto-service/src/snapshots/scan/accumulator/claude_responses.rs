@@ -305,8 +305,8 @@ impl SnapshotAccumulator {
         // use); `None` after a tool use or an unresolved response. A response
         // whose prompt follows it starts a turn: the time between is idle.
         let mut turn_end: Option<String> = None;
-        // A compaction no cache request has recorded yet.
-        let mut compaction_pending = false;
+        // The last cache request's sequence.
+        let mut last_cached: Option<u64> = None;
         // The whole retained book, in order: never a count from a Tail offset.
         self.counted_requests = Some(CountedRequests::default());
         for response in responses {
@@ -338,21 +338,21 @@ impl SnapshotAccumulator {
                 .terminal_timestamp
                 .as_deref()
                 .and_then(rfc3339_unix_nanos);
-            compaction_pending |= self
-                .claude_compaction_observations
-                .iter()
-                .any(|b| b.response_count_before == response.sequence);
             // A response with no tokens (Claude Code's own message after a
             // stopped or failed turn, or a report without usage) is no cache
-            // request: the next one is compared with the request before it,
-            // and keeps a compaction in between. This is the one test for the
-            // detector, the pause counts and the size counts.
+            // request and ends no turn: the next one is compared with the
+            // request before it. This is the one test for the detector, the
+            // pause counts and the size counts.
             let counted = !response.usage.is_zero();
             if counted && !response.cache_slot.request_ref.is_empty() {
                 self.cache_requests.push(OwnedRequest {
                     slot: response.cache_slot.clone(),
                     ordering: "sequential".into(),
-                    compaction_before: std::mem::take(&mut compaction_pending),
+                    // Also across responses in between that are no request.
+                    compaction_before: self.claude_compaction_observations.iter().any(|b| {
+                        b.response_count_before <= response.sequence
+                            && last_cached.is_none_or(|last| b.response_count_before > last)
+                    }),
                     configuration_changed: false,
                     configuration_witness: None,
                     idle_seconds: turn_end
@@ -360,10 +360,9 @@ impl SnapshotAccumulator {
                         .zip(response.preceding_user_timestamp.as_deref())
                         .and_then(|(end, prompt)| cache_observations::elapsed_seconds(end, prompt)),
                 });
+                last_cached = Some(response.sequence);
             }
-            // An empty response ends a turn still open; it never moves the
-            // end of one already over.
-            if counted || turn_end.is_none() {
+            if counted {
                 turn_end = response
                     .tool_uses
                     .is_empty()

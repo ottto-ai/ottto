@@ -530,7 +530,7 @@ fn empty_response(model: &str, id: Option<&str>, timestamp: &str) -> String {
 }
 
 /// [money] An empty response changes no cache row and no pause count, with or
-/// without a request id, wherever it sits: the next request keeps its real
+/// without a request id, after a pause or next to a compaction: the next request keeps its real
 /// previous request, pause, idle time and compaction.
 #[test]
 fn empty_responses_change_no_cache_row_or_pause_count() {
@@ -617,4 +617,67 @@ fn empty_responses_change_no_cache_row_or_pause_count() {
             same(&name, folded(&name, &lines), &compacted);
         }
     }
+}
+
+/// [money] A response whose records conflict is no cache request either. A
+/// compaction next to it stays recorded on the next request, on either side
+/// and with an empty response between them.
+#[test]
+fn a_compaction_next_to_a_conflicting_response_stays_recorded() {
+    let now = OffsetDateTime::now_utc();
+    let warm = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let compact = |offset: i64| boundary(ROOT, &stamp(now, offset), 100_000, 10_000);
+    // One response reported twice, its input falling: it cannot be resolved.
+    let conflict = [
+        assistant(ROOT, "req_x", &stamp(now, -19), 10),
+        assistant(ROOT, "req_x", &stamp(now, -18), 9),
+    ]
+    .concat();
+    let empty = empty_response("<synthetic>", Some("req_empty"), &stamp(now, -17));
+    let cold = cached(ROOT, "req_a2", &stamp(now, -10), 0);
+    for (name, lines) in [
+        ("before", [compact(-20), conflict.clone(), empty.clone()]),
+        ("between", [conflict.clone(), compact(-18), empty.clone()]),
+        ("after", [conflict, empty, compact(-16)]),
+    ] {
+        let dir = temp_dir(&format!("claude-cache-gate-conflict-{name}"));
+        let lines = [&[warm.clone()], &lines[..], &[cold.clone()]].concat();
+        let (path, parsed) = root_session(&dir, ROOT, &lines);
+        let mut items = vec![parsed];
+        let mut index = indexed(&[&path]);
+        fold(&mut items, &no_reports(), &mut index);
+        let _ = fs::remove_dir_all(dir);
+        let [row] = &rows(&items[0])[..] else {
+            panic!("{name}: one row");
+        };
+        assert_eq!(row.affected_request_ref, "req_a2", "{name}");
+        assert_eq!(row.explanation_code, "compaction", "{name}");
+    }
+}
+
+/// [behaviour] An empty response after a tool use starts no idle time.
+#[test]
+fn an_empty_response_after_a_tool_use_adds_no_idle_time() {
+    let now = OffsetDateTime::now_utc();
+    let with_tool = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let mut with_tool: serde_json::Value = serde_json::from_str(&with_tool).expect("fixture");
+    with_tool["message"]["content"] =
+        json!([{"type":"tool_use","id":"tool_a1","name":"Read","input":{}}]);
+    let mut parser = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    for line in [
+        with_tool.to_string(),
+        empty_response("<synthetic>", Some("req_empty"), &stamp(now, -25)),
+        prompt(ROOT, &stamp(now, -12)),
+        cached(ROOT, "req_a2", &stamp(now, -10), 0),
+    ] {
+        let line: serde_json::Value = serde_json::from_str(&line).expect("fixture");
+        apply_claude_code_line(&line, &mut parser);
+    }
+    parser.finalize_claude_responses();
+    let idle = parser
+        .cache_requests
+        .iter()
+        .map(|request| (request.slot.request_ref.as_str(), request.idle_seconds))
+        .collect::<Vec<_>>();
+    assert_eq!(idle, [("req_a1", None), ("req_a2", None)]);
 }
