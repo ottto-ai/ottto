@@ -498,7 +498,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 };
                 // Each row with its item, and the size of that item's output.
                 let mut shares: Vec<(ResultRow, usize, u64)> = Vec::new();
-                // The programs beside the main one of the call that counts here.
+                // The programs beside the main one of the first share's item.
                 let mut ran: Vec<Key> = Vec::new();
                 let mut status = CallStatus::Unknown;
                 // The call of the first share's item, and the item of this result's call.
@@ -517,20 +517,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let (class, key) = item_key(item, part, &class, labels, images.count);
                     let screen = images.count > 0
                         && producer.map_or(&*key.0 == "screenshots", |producer| producer == i);
-                    if shares.is_empty() || screen {
-                        (first, status) = (item.call(), item.status());
-                    }
-                    let is_own = own.is_none() && item.call() == ItemCall::Result;
-                    if is_own {
-                        own = Some((key.clone(), item.status()));
-                    }
                     let lines = part.output_lines();
                     let sizes = [length, weight, weight];
                     let rows = result_rows(&class, key, lines, sizes, files);
                     // Rows that divide one output are not measured on their own.
                     whole &= rows.len() == 1;
-                    if is_own {
-                        ran.extend(beside(&rows));
+                    if shares.is_empty() || screen {
+                        (first, status) = (item.call(), item.status());
+                        ran = beside(&rows).collect();
+                    }
+                    if own.is_none() && item.call() == ItemCall::Result {
+                        let ran = beside(&rows).collect();
+                        own = Some((rows[0].key.clone(), item.status(), ran));
                     }
                     let at = if screen { 0 } else { shares.len() };
                     shares.splice(at..at, rows.into_iter().map(|row| (row, i, weight)));
@@ -575,34 +573,31 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     && command.is_some()
                     && view.ordinal.u64().is_some();
                 let counted = items.iter().any(|item| item.call() == ItemCall::Counted);
-                // The first share has the call, unless its item is another one.
-                let (status, apart) = if viewed {
-                    ran.clear();
-                    (Some(status), None)
+                // The first share has the call, unless its item is another one. The
+                // programs beside the main one count with the call.
+                let (status, apart, ran) = if viewed {
+                    (Some(status), None, Vec::new())
                 } else if is_cell(&class) && counted {
-                    ran.clear();
-                    (None, None)
+                    (None, None, Vec::new())
                 } else if running || (is_cell(&class) && first != ItemCall::Result) {
-                    ran.clear();
                     let cell = kinds::codex_call(&ctx, Some("exec"), "");
                     let key = result_key(&cell, labels, None, 0);
-                    (None, Some((key, CallStatus::Unknown)))
+                    (None, Some((key, CallStatus::Unknown)), Vec::new())
                 } else if first != ItemCall::Result {
-                    let own = own.unwrap_or_else(|| {
+                    let (key, status, ran) = own.unwrap_or_else(|| {
                         let key = own_key();
-                        ran.extend(programs(&class, &key));
-                        (key, CallStatus::Unknown)
+                        let ran = programs(&class, &key);
+                        (key, CallStatus::Unknown, ran)
                     });
-                    (None, Some(own))
+                    (None, Some((key, status)), ran)
+                } else if items.is_empty() {
+                    (Some(status), None, programs(&class, &own_key()))
                 } else {
-                    (Some(status), None)
+                    (Some(status), None, ran)
                 };
                 if shares.is_empty() {
                     let sizes = [tokens, weight, weight];
                     let rows = result_rows(&class, own_key(), lines, sizes, own_files);
-                    if !running {
-                        ran.extend(beside(&rows));
-                    }
                     shares.extend(rows.into_iter().map(|row| (row, 0, weight)));
                 }
                 // The first share of each key carries the files of all.

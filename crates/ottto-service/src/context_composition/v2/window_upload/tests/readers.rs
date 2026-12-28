@@ -1474,7 +1474,7 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let r = codex_days([
         cell(1, "c1"),
         usage(2, 1, 100, 10, 0),
-        inner(3, command("rg needle", "yes")),
+        inner(3, command("rg needle; git status", "yes")),
         inner(
             3,
             json!({"type":"McpToolCall","server":"computer_use","tool":"screenshot","status":"completed"}),
@@ -1488,6 +1488,13 @@ fn codex_screen_capture_is_kept_by_the_computer_tool() {
     let (key, _, cells) = row(&r, "screenshots");
     assert_eq!(key.1.as_deref(), Some("computer_use/screenshot"));
     assert_eq!((cells[0], cells[10]), (1, 1));
+    // The command has no call here, so neither have its other programs.
+    assert_eq!(cell_sum(&r, 0), 1);
+    assert!(r
+        .extra_calls
+        .iter()
+        .flatten()
+        .all(|(_, rows)| rows.is_empty()));
 }
 
 #[test]
