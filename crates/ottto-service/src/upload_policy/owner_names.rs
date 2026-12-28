@@ -88,14 +88,10 @@ pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
     }
 }
 
-/// A saved name of a folder or of the repository with this id, as it goes out.
-/// A repository in a home folder is known by its id when it is no longer there.
-/// No name goes while the owner is not known.
-pub(crate) fn saved_name(
-    saved: Option<String>,
-    folder: Option<&Path>,
-    repository: Option<&str>,
-) -> Option<String> {
+/// A saved name of the repository with this id, as it goes out. One in a home
+/// folder is known by the id, also when it is no longer there. No name goes
+/// while the owner is not known.
+pub(crate) fn saved_name(saved: Option<String>, repository: Option<&str>) -> Option<String> {
     let (_, homes) = homes()?;
     let of_home = |hash: &str| {
         homes.iter().any(|home| {
@@ -103,7 +99,7 @@ pub(crate) fn saved_name(
             crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
         })
     };
-    if folder.is_some_and(|folder| is_home(folder, &homes)) || repository.is_some_and(of_home) {
+    if repository.is_some_and(of_home) {
         saved.and(HOME_LABEL.map(str::to_string))
     } else {
         saved
@@ -149,6 +145,7 @@ pub(crate) fn folded(text: &str) -> String {
 }
 
 /// The name of the account this process runs under, when the system tells it.
+#[cfg(test)]
 pub(crate) fn account() -> Option<&'static str> {
     owner().map(|owner| owner.account.as_str())
 }

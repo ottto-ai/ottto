@@ -8,7 +8,6 @@
 //! pinned to the scope it was first read in, even after its folder is gone.
 
 use super::aggregate::{stable_hash, Day};
-use super::aggregate::{Aggregate, AggregateRef, StoredAggregate};
 use super::checkpoint::{
     create_dir_durable, read_json, read_shard, sync_dir, write_json, write_packed,
     write_packed_sized, Checkpoint,
@@ -141,10 +140,6 @@ struct Shard {
     files: BTreeMap<String, Checkpoint>,
 }
 
-/// A compact membership multiset. One row per transcript/name at its last
-/// access day. Duplicate sessions are collapsed only when building top rows.
-pub(super) type FileSession = (u32, u64, Day);
-
 /// One scope's state on disk. A manifest without totals (the unsharded
 /// layout of builds before the first public release) is bad state: set
 /// aside and resumed forward-only, never migrated.
@@ -175,23 +170,15 @@ struct StoredScopeRef<'a> {
     history_reset_at: Option<Day>,
 }
 
-#[derive(Deserialize)]
-struct StoredTotals {
-    aggregate: StoredAggregate,
-    file_sessions: Vec<FileSession>,
-}
-
 /// One scope's state in memory.
 #[derive(Debug)]
 pub(super) struct Scope {
     pub(super) scope_id: String,
     pub(super) info: ScopeInfo,
-    /// Bumped by each commit that changed totals.
+    /// Bumped by each commit.
     pub(super) generation: u64,
     pub(super) files: BTreeMap<String, Checkpoint>,
-    pub(super) agg: Aggregate,
     pub(super) shards: BTreeMap<u16, ShardRef>,
-    pub(super) file_sessions: Vec<FileSession>,
     /// Shards whose file was checked against its reference in this run.
     verified: BTreeSet<u16>,
     /// Date from which local history resumes after a forward-only reset.
@@ -206,11 +193,9 @@ pub(super) struct Refs {
 }
 
 impl Scope {
-    /// Bytes held in memory, approximately: totals and checkpoints.
+    /// Bytes held in memory, approximately.
     pub(super) fn accounted_bytes(&self) -> usize {
-        self.agg.accounted_bytes()
-            + self.file_sessions.capacity() * std::mem::size_of::<FileSession>()
-            + self.shards.len() * 128
+        self.shards.len() * 128
             + self
                 .files
                 .iter()
@@ -224,9 +209,7 @@ impl Scope {
             info,
             generation: 0,
             files: BTreeMap::new(),
-            agg: Aggregate::default(),
             shards: BTreeMap::new(),
-            file_sessions: Vec::new(),
             verified: BTreeSet::new(),
             history_reset_at: None,
         }
@@ -327,15 +310,6 @@ pub(super) fn scope_path(state_dir: &Path, source: Source, scope_id: &str) -> Pa
 
 /// Load only the current committed generation. Bad state is never replayed.
 pub(super) fn load_scope(path: &Path, source: Source, scope_id: &str) -> Result<Option<Scope>, ()> {
-    load_manifest(path, source, scope_id, true)
-}
-
-pub(super) fn load_manifest(
-    path: &Path,
-    source: Source,
-    scope_id: &str,
-    with_totals: bool,
-) -> Result<Option<Scope>, ()> {
     let Some(stored) = read_json::<StoredScope>(path)? else {
         return Ok(None);
     };
@@ -345,32 +319,14 @@ pub(super) fn load_manifest(
     {
         return Err(());
     }
-    if !with_totals {
-        let mut scope = Scope::new(scope_id, stored.info);
-        scope.generation = stored.generation;
-        scope.shards = stored.shards;
-        return Ok(Some(scope));
-    }
-    let reference = stored.totals;
-    let file = path.with_extension(format!("totals.{}.zst", reference.generation));
-    if file_sha(&file).map_err(|_| ())? != reference.sha {
-        return Err(());
-    }
-    let totals: StoredTotals = read_json(&file)?.ok_or(())?;
-    Ok(Some(Scope {
-        scope_id: stored.scope_id,
-        info: stored.info,
-        generation: stored.generation,
-        files: BTreeMap::new(),
-        agg: totals.aggregate.into_aggregate(),
-        shards: stored.shards,
-        file_sessions: totals.file_sessions,
-        verified: BTreeSet::new(),
-        history_reset_at: stored.history_reset_at,
-    }))
+    let mut scope = Scope::new(scope_id, stored.info);
+    scope.generation = stored.generation;
+    scope.shards = stored.shards;
+    scope.history_reset_at = stored.history_reset_at;
+    Ok(Some(scope))
 }
 
-/// Read a just-written manifest back and check the totals and the shards it
+/// Read a just-written manifest back and check the totals file and the shards it
 /// wrote against their hashes before removing unreferenced generation files.
 pub(super) fn verify_commit(path: &Path, source: Source, scope: &Scope) -> bool {
     let Ok(Some(stored)) = read_json::<StoredScope>(path) else {
@@ -402,22 +358,10 @@ pub(super) fn save_scope(
     scope: &Scope,
     state_bytes: &mut u64,
 ) -> std::io::Result<()> {
-    #[derive(Serialize)]
-    struct Totals<'a> {
-        aggregate: AggregateRef<'a>,
-        file_sessions: &'a [FileSession],
-    }
     let file = path.with_extension(format!("totals.{}.zst", scope.generation));
-    *state_bytes += write_packed(
-        &file,
-        &Totals {
-            aggregate: AggregateRef {
-                agg: &scope.agg,
-                generations: true,
-            },
-            file_sessions: &scope.file_sessions,
-        },
-    )?;
+    // A build that sends daily totals sets a scope without this file aside.
+    let none = serde_json::json!({"aggregate": {}, "file_sessions": []});
+    *state_bytes += write_packed(&file, &none)?;
     let sha = file_sha(&file)?;
     let manifest = StoredScopeRef {
         schema: STATE_SCHEMA,
@@ -838,53 +782,4 @@ fn file_sha(path: &Path) -> std::io::Result<String> {
         digest.update(&buf[..n]);
     }
     Ok(format!("{:x}", digest.finalize()))
-}
-
-pub(super) fn checkpoint_members(checkpoint: &Checkpoint) -> Vec<FileSession> {
-    use super::checkpoint::name_hash;
-    let Some(session) = checkpoint.contribution.session() else {
-        return Vec::new();
-    };
-    let session = session.split(" (subagent:").next().unwrap_or(session);
-    let session = session.split("_agent-").next().unwrap_or(session);
-    let session = stable_hash(session.as_bytes());
-    let mut names = BTreeMap::new();
-    for (hash, day) in checkpoint.cold.iter().flat_map(|c| c.files()).chain(
-        checkpoint
-            .contribution
-            .file_days()
-            .map(|(day, name)| (name_hash(name), day)),
-    ) {
-        let latest = names.entry(hash).or_insert(day);
-        *latest = (*latest).max(day);
-    }
-    names
-        .into_iter()
-        .map(|(name, day)| (name, session, day))
-        .collect()
-}
-
-/// Multiset subtraction/addition, once per scope, without loading unchanged shards.
-pub(super) fn update_members(
-    rows: &mut Vec<FileSession>,
-    mut remove: Vec<FileSession>,
-    add: Vec<FileSession>,
-    floor: Day,
-) {
-    rows.sort_unstable();
-    remove.sort_unstable();
-    let mut remove = remove.into_iter().peekable();
-    rows.retain(|row| {
-        while remove.peek().is_some_and(|old| old < row) {
-            remove.next();
-        }
-        if remove.peek() == Some(row) {
-            remove.next();
-            false
-        } else {
-            row.2 >= floor
-        }
-    });
-    rows.extend(add.into_iter().filter(|row| row.2 >= floor));
-    rows.sort_unstable();
 }

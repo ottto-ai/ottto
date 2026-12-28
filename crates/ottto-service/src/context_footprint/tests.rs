@@ -1635,7 +1635,7 @@ fn a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository() {
     // Also when the repository is no longer there.
     fs::remove_dir_all(&git).unwrap();
     let saved = Some("alex".to_string());
-    assert_eq!(owner_names::saved_name(saved, None, hash.as_deref()), label);
+    assert_eq!(owner_names::saved_name(saved, hash.as_deref()), label);
     // A link with the owner's name that leads nowhere has none.
     let gone = links.join("gone").join(account.file_name().unwrap());
     assert_eq!(workspace_label(&gone), None);

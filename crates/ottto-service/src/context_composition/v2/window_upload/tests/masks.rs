@@ -14,12 +14,13 @@ fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
     });
     e.relay.status = 500;
     e.relay.live.as_mut().unwrap().labels_on_since = None;
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 1);
-    std::fs::remove_file(ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    // A refused post leaves no receipts, as when they are lost.
+    assert!(!ack_path(&e.dir, SOURCE, SCOPE).exists());
     e.relay.live = Some(hint("a", 12));
     e.relay.status = 200;
-    e.pass(true);
+    e.pass();
     assert_eq!(e.relay.bodies.len(), 2);
     for body in &e.relay.bodies {
         assert_eq!(body["units"][0]["tools"], json!([["other", 7, 1]]));
@@ -45,7 +46,7 @@ fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
     write_json(&path, &saved).unwrap();
     let start = OffsetDateTime::now_utc().unix_timestamp_nanos();
     e.relay.live = None;
-    e.pass(false);
+    e.pass();
     let confirmed = e.index.gate.labels_confirmed_at.unwrap();
     let migrated = read_json::<InstallRecord>(&path).unwrap().unwrap();
     assert_eq!(migrated.gate.labels_confirmed_at, Some(confirmed));
@@ -55,7 +56,7 @@ fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
     );
     assert!(e.relay.bodies.is_empty());
     e.relay.live = Some(hint("a", 12));
-    e.pass(false);
+    e.pass();
     assert_eq!(e.index.gate.labels_confirmed_at, Some(confirmed));
     let unit = &e.relay.bodies[0]["units"][0];
     assert_eq!(unit["names_withheld"], true);
@@ -91,12 +92,12 @@ fn older_install_acquires_one_durable_era() {
         &json!({"schema":super::super::super::STATE_SCHEMA,"cutoff":34}),
     )
     .unwrap();
-    e.pass(false);
+    e.pass();
     let saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
     assert_eq!(saved.cutoff, 34);
     assert!(saved.gate.era.is_some());
     assert_eq!(saved.gate.era, e.index.gate.era);
-    e.pass(false);
+    e.pass();
     assert_eq!(saved.gate.era, e.index.gate.era);
 }
 
@@ -182,7 +183,7 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
         labels_on_since: Some(1),
         ..hint("a", 12)
     });
-    e.pass(true);
+    e.pass();
     assert_eq!(
         e.relay.bodies[0]["units"][0]["tools"],
         json!([["other", 7, 1]])
@@ -201,9 +202,9 @@ fn a_day_with_a_key_shape_is_sent_once_and_an_accepted_one_stays() {
             tools.extend([(Box::from(&*shaped), 7, 1), ("docs/list".into(), 5, 1)]);
         });
         if accepted_before {
-            crate::key_shapes::without_the_rule(|| e.pass(true));
+            crate::key_shapes::without_the_rule(|| e.pass());
         } else {
-            e.pass(true);
+            e.pass();
         }
         assert_eq!(e.relay.bodies.len(), 1);
         assert_eq!(
@@ -214,80 +215,8 @@ fn a_day_with_a_key_shape_is_sent_once_and_an_accepted_one_stays() {
         for _ in 0..2 {
             // As after a restart: what was sent is read from disk.
             e.handed = Handed::default();
-            e.pass(true);
+            e.pass();
             assert_eq!(e.relay.bodies.len(), 1);
         }
-    }
-}
-
-/// [privacy] The daily totals of a folder are not sent because a name in them is
-/// hidden now. Their next upload carries the other names without it.
-#[test]
-fn daily_totals_leave_a_key_shape_out_at_their_next_upload() {
-    use crate::composition_kinds::{Kind, Part};
-    use aggregate::{FileKey, FileTotals, ToolTotals};
-    // Made here, so that the repository holds no such text.
-    let front = format!("{}p_{}", "gh", "kV7q".repeat(2));
-    let shaped = format!("{front}{}", "kV7q".repeat(3));
-    let across = format!("{front}/{}", "kV7q".repeat(2));
-    let mut scope = Scope::new(SCOPE, info());
-    // The label of the last tool is cut right after `otel_`.
-    let cut = format!("{}otel_exporter", "x".repeat(59));
-    let tools = [&*shaped, &*across, &*cut, "docs/list", "otel_exporter/list"];
-    for (tool, day) in tools.into_iter().zip(8..) {
-        let totals = ToolTotals {
-            calls: 3,
-            tokens: 40,
-            sessions: 1,
-            kind: Some(Kind::OtherTools),
-        };
-        scope.agg.all_tools.insert(tool.into(), totals);
-        scope.agg.day_tools.insert((day, tool.into()), totals);
-    }
-    for path in [format!("src/{shaped}.rs"), "src/lib.rs".to_string()] {
-        let key = FileKey {
-            path: path.into(),
-            kind: Kind::FilesRead,
-            part: Part::FileTool,
-        };
-        let totals = FileTotals {
-            events: 1,
-            tokens: 50,
-            last: Some(10 * 86400),
-        };
-        scope.agg.all_files.insert(key, totals);
-    }
-    let mut e = Example::new(|_| {});
-    let window = aggregate::Window::ending(12);
-    let mut upload = |now: OffsetDateTime| {
-        let mut target = UploadTarget {
-            uploader: &mut e.relay,
-            machine_id: "test-machine",
-            destination: "test-device",
-            policy: crate::upload_policy::SnapshotUploadPolicy {
-                workspace_labels_enabled: true,
-                session_attribution_enabled: true,
-                session_attribution_labels_enabled: true,
-                ..Default::default()
-            },
-            details_enabled: true,
-            names_withheld: false,
-            start: None,
-        };
-        upload_scope(&e.dir, SOURCE, &scope, &mut target, now, window);
-        e.relay.compositions.clone()
-    };
-    let first = crate::key_shapes::without_the_rule(|| upload(e.now));
-    assert_eq!(first.len(), 1);
-    assert!(first[0].to_string().contains(&shaped));
-    let hour = time::Duration::hours(1);
-    assert_eq!(upload(e.now + hour).len(), 1, "nothing changed");
-    let sent = upload(e.now + hour * 24 * 8);
-    assert_eq!(sent.len(), 2);
-    let text = sent[1].to_string();
-    assert!(!text.contains(&front));
-    assert!(!text.contains("xxx"));
-    for kept in ["docs/list", "otel_exporter/list", "src/lib.rs"] {
-        assert!(text.contains(kept), "{kept}");
     }
 }

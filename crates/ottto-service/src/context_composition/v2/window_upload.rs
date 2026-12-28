@@ -863,9 +863,6 @@ impl Gate {
             stats,
         )?;
         gate.restore_check(index);
-        if let Some(target) = target {
-            target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-        }
         Some(gate)
     }
 
@@ -873,24 +870,6 @@ impl Gate {
         self.era == pass.era
             && self.epoch == pass.epoch
             && self.current.destination == pass.current.destination
-    }
-
-    /// Post one changed-days upload, only while the account this pass began
-    /// under is still the signed-in one.
-    pub(super) fn admitted<T>(
-        &self,
-        run: &Run,
-        source: Source,
-        target: &mut UploadTarget,
-        post: impl FnOnce(&mut UploadTarget) -> T,
-    ) -> Option<T> {
-        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
-            // No install record: the counter is closed, and the pass must have
-            // begun that way. Then only the device is checked, as before.
-            saved.map_or(self.era.is_none(), |saved| saved.gate.same_pass(self))
-                && target.uploader.binding_current(&self.current.destination)
-        };
-        admit(run, source, target, permitted, post)
     }
 
     fn locked(run: &Run, source: Source) -> Option<(InstallRecord, File)> {
@@ -1618,13 +1597,6 @@ impl Receipt {
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
         let frozen = self.frozen.iter().map(|piece| piece.get().len());
         text(&self.invalid_build) + text(&self.folder) + frozen.sum::<usize>()
-    }
-}
-
-/// The receipts as a reload of the file just saved would give them.
-pub(super) fn as_saved(ack: &mut UploadAck) {
-    for receipt in ack.windows.values_mut() {
-        receipt.legacy = None;
     }
 }
 
@@ -2435,7 +2407,7 @@ impl Sender<'_> {
         stats: &mut SourceStats,
     ) -> Result<(Delivery, Replay), PrepareError> {
         let path = scope_path(&run.state_dir, source, id);
-        let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
+        let mut scope = super::scope::load_scope(&path, source, id)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
         let mut ack = match handed.take_ack(id, &file) {
             Some((ack, _)) => {

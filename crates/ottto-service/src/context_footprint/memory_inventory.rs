@@ -847,7 +847,7 @@ fn merge_bindings(
             }?;
             let hash = Some(binding.repository_hash.as_str());
             Some(Binding {
-                display_name: saved_name(binding.display_name, None, hash)
+                display_name: saved_name(binding.display_name, hash)
                     .filter(|_| names_on)
                     .and_then(|name| scan::checked(&name, 200)),
                 ..binding

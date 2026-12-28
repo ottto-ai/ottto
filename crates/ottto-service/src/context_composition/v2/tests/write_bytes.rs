@@ -35,10 +35,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     assert!(!records.is_empty());
     let counts = serde_json::to_vec(records).unwrap().len() as u64;
     let file = upload::ack_path(&env.state, source, &scope.scope_id);
-    let ack = checkpoint::read_json::<upload::UploadAck>(&file)
-        .unwrap()
-        .unwrap();
-    assert!(ack.windows.is_empty());
+    assert!(!file.exists());
     let (packed, frozen, receipts) = (0, 0, 0);
     let install = fs::metadata(install_path(&env.state, source.label()))
         .unwrap()
