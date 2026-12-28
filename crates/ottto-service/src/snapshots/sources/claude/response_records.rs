@@ -981,7 +981,13 @@ fn merge_claude_response_record(
     {
         return false;
     }
+    // Without a request id the slot's output counter only says that the line
+    // states no usage: one line of the response that does not say so stays.
+    let unproven = current.request_id.is_none() && current.cache_slot.output_tokens.is_none();
     current.cache_slot = next.cache_slot;
+    if unproven {
+        current.cache_slot.output_tokens = None;
+    }
     current.usage = next.usage;
     if let Some(next_context) = next.computed_effective_input_context {
         current.computed_effective_input_context = Some(

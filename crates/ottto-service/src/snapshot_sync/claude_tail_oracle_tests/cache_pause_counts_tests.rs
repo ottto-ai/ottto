@@ -1199,8 +1199,17 @@ fn a_message_without_id_and_tokens_keeps_the_counts_complete() {
     let call = |kind: &str, input: serde_json::Value| {
         json!([{"type":kind, "model":HAIKU_5_5, "input_tokens":input, "output_tokens":0}])
     };
+    // The same message twice: the second line reads as empty, the first not.
+    let twice = with("iterations", call("message", json!("bad")))
+        .map(|bad| json!([bad, own.clone()]));
     let cases = [
         ("none", None, true),
+        ("twice", twice, false),
+        (
+            "other-name",
+            with("cacheCreation", json!({"ephemeral1hInputTokens":"bad"})),
+            false,
+        ),
         ("empty", Some(own.clone()), true),
         ("token", with("output_tokens", json!(1)), false),
         ("missing", missing, false),
@@ -1216,7 +1225,10 @@ fn a_message_without_id_and_tokens_keeps_the_counts_complete() {
         let mut plain = None;
         for (name, own, complete) in cases {
             let mut c = corpus(&format!("counts-own-message-{name}"));
-            let own = own.map(|line| format!("{line}\n")).unwrap_or_default();
+            let own = own.map_or_else(String::new, |own| match own.as_array() {
+                Some(lines) => lines.iter().map(|line| format!("{line}\n")).collect(),
+                None => format!("{own}\n"),
+            });
             let path = c.root(ROOT, &(cached_line("r1", AT, 90_000) + &own));
             let (session, index) = StateV2ColdSession::publish(
                 Source::Claude,

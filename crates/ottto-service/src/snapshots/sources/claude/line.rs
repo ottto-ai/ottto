@@ -363,7 +363,9 @@ fn claude_code_states_no_usage(usage: &Value) -> bool {
         && usage
             .get("iterations")
             .is_none_or(|calls| calls.is_null() || calls.as_array().is_some_and(Vec::is_empty))
-        && usage.get("cache_creation").is_none_or(empty_split)
+        && ["cache_creation", "cacheCreation"]
+            .iter()
+            .all(|name| usage.get(name).is_none_or(empty_split))
 }
 
 /// A response without a request id is never a cache request: its slot only
