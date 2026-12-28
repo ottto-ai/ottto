@@ -6,7 +6,7 @@ use crate::context_counter::files::{Name, Place};
 
 /// `folders`, with a second repository `other`, its linked worktree `side`
 /// and a checkout inside an agent folder.
-fn repositories() -> PathBuf {
+pub(super) fn repositories() -> PathBuf {
     let root = folders();
     for checkout in ["other", ".claude/tool"] {
         for part in ["objects", "refs"] {
@@ -40,7 +40,12 @@ fn id(checkout: &Path) -> String {
 }
 
 /// A file's name in a new scan, and the paths the disk was asked about.
-fn asked(root: &Path, file: &str, own: Option<&str>, labels: bool) -> (Name, BTreeSet<PathBuf>) {
+pub(super) fn asked(
+    root: &Path,
+    file: &str,
+    own: Option<&str>,
+    labels: bool,
+) -> (Name, BTreeSet<PathBuf>) {
     let mut cache = GitRootCache::v2();
     cache.home = Some(root.to_path_buf());
     let mut names = Names::Resolve {
@@ -66,7 +71,6 @@ fn a_file_of_another_repository_has_that_repository_and_its_path_there() {
         ("other/linked/a.rs", Some(Place::Outside), None),
         ("other/src/a:b.rs", Some(Place::Outside), None),
         ("other/src/gone.rs", None, None),
-        ("outside/inner/src/a.rs", Some(Place::Outside), None),
         (".claude/tool/src/a.rs", Some(Place::Agent), None),
         // The checkout really lies in the agent folder.
         ("agent/tool/src/a.rs", Some(Place::Outside), None),
@@ -152,10 +156,17 @@ fn a_name_in_another_repository_asks_the_disk_about_no_further_path() {
         ])
     );
 
-    // Without a repository of its own, a session looks for none.
+    // A session without a repository names none, and opens no git folder.
     let (name, all) = asked(&root, "other/src/a.rs", None, true);
     assert!(name.0 == Some(Place::Outside) && name.1.is_none());
-    assert_eq!(all, paths(&["other/src/a.rs"]));
+    assert_eq!(
+        all,
+        checkout
+            .into_iter()
+            .filter(|p| !p.starts_with(root.join("other/.git/")))
+            .chain(paths(&["other/.git"]))
+            .collect()
+    );
     // Without names, nothing is asked and nothing is kept.
     let (name, all) = asked(&root, "other/src/a.rs", Some(&own), false);
     assert!(!name.listed() && all.is_empty());

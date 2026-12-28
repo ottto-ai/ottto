@@ -164,3 +164,41 @@ pub(super) fn name_positions(units: &mut [Value]) -> Vec<String> {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+/// The first piece, then pieces of `base` as the rows overflow a piece's
+/// bytes or row count. Each row is written once; a piece is its envelope
+/// with its rows' text in place of the empty list.
+pub(super) fn split_pieces<R: Serialize>(
+    first: Value,
+    mut base: Value,
+    rows: &[R],
+) -> Result<Vec<Piece>> {
+    let mut pieces = vec![Piece {
+        envelope: first,
+        rows: Vec::new(),
+        growth: 0,
+        expanded: 0,
+    }];
+    let mut size = pieces[0].envelope.to_string().len();
+    ensure!(size <= PIECE_BYTES);
+    for row in rows {
+        let row = to_raw_value(row)?;
+        let bytes = row.get().len() + 1;
+        let held = pieces.last().unwrap().rows.len();
+        if size + bytes > PIECE_BYTES || held == PIECE_ROWS {
+            base["piece"] = json!(pieces.len());
+            size = base.to_string().len();
+            ensure!(size + bytes <= PIECE_BYTES);
+            pieces.push(Piece {
+                envelope: base.clone(),
+                rows: Vec::new(),
+                growth: 0,
+                expanded: 0,
+            });
+        }
+        size += bytes;
+        pieces.last_mut().unwrap().rows.push(row);
+    }
+    pieces[0].envelope["pieces"] = json!(pieces.len());
+    Ok(pieces)
+}

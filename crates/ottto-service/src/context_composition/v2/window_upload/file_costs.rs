@@ -1,5 +1,5 @@
 //! Select whole names on the send copy, after the day's piece boundaries are fixed.
-use super::super::file::checked_file_path;
+use super::super::file::{checked_file_path, checked_home_path};
 use super::{
     columns, Piece, Receipt, EXPANDED_BYTES, NAMED_FILES, NAMED_FILE_TOKENS, PIECE_BYTES,
     POST_BYTES,
@@ -32,7 +32,7 @@ impl Receipt {
         };
         let wide = self.file_costs && named && !costs.by_type && day.sends_types();
         if wide {
-            if let Some(table) = cut(costs, repository, SHARE, fits) {
+            if let Some(table) = cut(costs, (repository, self.home_files), SHARE, fits) {
                 piece.expanded += FIELD + columns::expanded(&table);
                 piece.envelope["file_reads"] = table;
                 return;
@@ -80,7 +80,10 @@ fn cells((name, parent): &Key, counts: &Counts) -> [Value; 16] {
     let [reads, size, cached, hour, short, fresh] = counts.map(Value::from);
     let [place, id, repository, path] = match name.elsewhere() {
         Some([id, repository, path]) => ["repository", id, repository, path].map(Value::from),
-        None => [json!(name.0), Value::Null, Value::Null, json!(name.1)],
+        None => match name.in_home() {
+            Some(path) => [json!("home"), Value::Null, Value::Null, json!(path)],
+            None => [json!(name.0), Value::Null, Value::Null, json!(name.1)],
+        },
     };
     [
         json!("file"),
@@ -108,9 +111,11 @@ fn add(rows: &mut BTreeMap<Key, Counts>, key: Key, counts: &Counts) {
     }
 }
 
+/// Paths go out in a session with a repository, and those of the home folder
+/// when the server takes them.
 pub(super) fn cut(
     costs: &Costs,
-    repository: bool,
+    (repository, home_files): (bool, bool),
     share: u128,
     fits: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
@@ -118,6 +123,16 @@ pub(super) fn cut(
     let mut names = Vec::new();
     let mut fixed = BTreeMap::<Key, Counts>::new();
     for (name, parents) in &costs.entries {
+        if let Some(path) = name.in_home() {
+            if home_files && checked_home_path(path).is_some() {
+                names.push((Reverse(weight(parents)), name));
+            } else {
+                for (parent, counts) in parents {
+                    add(&mut fixed, (name.group(), parent.clone()), counts);
+                }
+            }
+            continue;
+        }
         let named = |path: &str| match name.elsewhere() {
             Some([_, folder, path]) => sendable(folder) && sendable(path),
             None => repository && sendable(path),
@@ -163,15 +178,15 @@ pub(super) fn cut(
         keep += 1;
     }
 
-    // The table with the first names. The others join the smaller files of
-    // their type and parent.
+    // The table with the first names. The others join the group of their type
+    // and parent.
     let build = |keep: usize| {
         let mut rows = fixed.clone();
         for (i, (_, name)) in names.iter().enumerate() {
             let sent = if i < keep {
                 (*name).clone()
             } else {
-                Name(Some(Place::Smaller), None, name.2.clone())
+                name.group()
             };
             for (parent, counts) in &costs.entries[*name] {
                 add(&mut rows, (sent.clone(), parent.clone()), counts);

@@ -24,6 +24,7 @@ use crate::snapshots::{
     claude_settings_chain, claude_settings_defaults_from_documents, ClaudeConfigDefaultsOutcome,
     ClaudeDefaultsView,
 };
+use crate::upload_policy::owner_names::in_path;
 use ottto_protocol::is_safe_backend_text;
 use serde_json::Value;
 use std::cell::OnceCell;
@@ -696,7 +697,10 @@ pub(super) fn for_each_note(
         {
             continue;
         }
-        let Some(name) = file_name.to_str().filter(|name| safe_file_name(name)) else {
+        let Some(name) = file_name
+            .to_str()
+            .filter(|name| safe_file_name(name) && !in_path(name))
+        else {
             dropped = true;
             continue;
         };

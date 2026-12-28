@@ -58,6 +58,9 @@ pub(super) struct Hint {
     file_reads: bool,
     #[serde(skip)]
     file_costs: bool,
+    // Files of the home folder that are in no repository.
+    #[serde(skip)]
+    home_files: bool,
     // Only a live response can let the large results go out.
     #[serde(skip)]
     large_outputs: bool,
@@ -140,6 +143,7 @@ impl FetchedHint {
             instruction_paths: h.workspace_labels_explicit == Some(true),
             file_reads: h.session_days_file_reads_ok,
             file_costs: h.session_days_file_costs_ok,
+            home_files: h.session_days_home_files_ok,
             large_outputs: h.session_days_large_outputs_ok,
             extra_calls: h.session_days_extra_calls_ok,
             skill_list_cut: h.session_days_skill_list_cut_ok,
@@ -1558,6 +1562,9 @@ pub(super) struct Receipt {
     file_reads: bool,
     #[serde(skip)]
     file_costs: bool,
+    // Files of the home folder that are in no repository.
+    #[serde(skip)]
+    home_files: bool,
     #[serde(skip)]
     large_outputs: bool,
     #[serde(skip)]
@@ -1930,7 +1937,7 @@ impl Receipt {
         let mut pieces = if self.by_column {
             columns::split(piece, base, &rows)?
         } else {
-            split_pieces(piece, base, &rows)?
+            columns::split_pieces(piece, base, &rows)?
         };
         if self.by_column && (self.file_reads || self.file_costs) {
             self.fit_files(
@@ -1941,40 +1948,6 @@ impl Receipt {
         }
         Ok((hidden, pieces.into_iter()))
     }
-}
-
-/// The first piece, then pieces of `base` as the rows overflow a piece's
-/// bytes or row count. Each row is written once; a piece is its envelope
-/// with its rows' text in place of the empty list.
-fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Result<Vec<Piece>> {
-    let mut pieces = vec![Piece {
-        envelope: first,
-        rows: Vec::new(),
-        growth: 0,
-        expanded: 0,
-    }];
-    let mut size = pieces[0].envelope.to_string().len();
-    anyhow::ensure!(size <= PIECE_BYTES);
-    for row in rows {
-        let row = to_raw_value(row)?;
-        let bytes = row.get().len() + 1;
-        let held = pieces.last().unwrap().rows.len();
-        if size + bytes > PIECE_BYTES || held == PIECE_ROWS {
-            base["piece"] = json!(pieces.len());
-            size = base.to_string().len();
-            anyhow::ensure!(size + bytes <= PIECE_BYTES);
-            pieces.push(Piece {
-                envelope: base.clone(),
-                rows: Vec::new(),
-                growth: 0,
-                expanded: 0,
-            });
-        }
-        size += bytes;
-        pieces.last_mut().unwrap().rows.push(row);
-    }
-    pieces[0].envelope["pieces"] = json!(pieces.len());
-    Ok(pieces)
 }
 
 /// The envelope plus the serialized entries of its `rows` array. These
@@ -2266,6 +2239,7 @@ impl Projections {
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 file_reads: by_column && gate.current.file_reads,
                 file_costs: by_column && gate.current.file_costs,
+                home_files: by_column && gate.current.home_files,
                 large_outputs: by_column && gate.current.large_outputs,
                 extra_calls: by_column && gate.current.extra_calls,
                 skill_list_cut: by_column && gate.current.skill_list_cut,

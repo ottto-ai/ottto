@@ -136,9 +136,10 @@ impl Names<'_> {
 
     /// A file of the scope's repository has its path, wherever the repository
     /// lies. Outside the agent and temporary folders, a file of another one has
-    /// that repository's name and its path there. Any other file goes by the
-    /// group it is in. A missing one can only be told from its folder: outside
-    /// the agent and temporary ones it has none.
+    /// that repository's name and its path there, and a file of none its path
+    /// below the home folder. Any other file goes by the group it is in. A
+    /// missing one can only be told from its folder: outside the agent and
+    /// temporary ones it has none.
     pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
         let mut name = Name(None, None, Some(file_type(Some(raw))));
         if !labels {
@@ -157,7 +158,11 @@ impl Names<'_> {
             _ => None,
         };
         let folder = home.and_then(|h| path.strip_prefix(h).ok());
-        let agent = |p: &Path| p.starts_with(".claude") || p.starts_with(".codex");
+        // As the disk does, a folder's name is compared without regard to case.
+        let agent = |path: &Path| {
+            let first = path.iter().next().unwrap_or_default();
+            first.eq_ignore_ascii_case(".claude") || first.eq_ignore_ascii_case(".codex")
+        };
         name.0 = if !path.is_absolute() {
             None
         } else if folder.is_some_and(agent) {
@@ -166,6 +171,9 @@ impl Names<'_> {
             Some(FilePlace::Temporary)
         } else if let Some(found) = self.in_another_repository(&full) {
             name.1 = Some(found);
+            Some(FilePlace::Outside)
+        } else if let Some(path) = folder.and_then(|path| self.in_home(&full, path)) {
+            name.1 = Some(path);
             Some(FilePlace::Outside)
         } else {
             let there = match self {
@@ -200,6 +208,27 @@ impl Names<'_> {
             && checked_file_path(path).is_some();
         sent.then(|| format!("{}:{folder}:{path}", repository.hash).into())
     }
+
+    /// `Name::in_home` for a file of no repository.
+    fn in_home(&mut self, full: &str, below_home: &Path) -> Option<Box<str>> {
+        let Self::Resolve { cache, .. } = self else {
+            return None;
+        };
+        let path = checked_home_path(below_home.to_str()?)?;
+        cache.is_home_file(full).then(|| format!(":{path}").into())
+    }
+}
+
+/// The path below the home folder of a file in no repository, when it may go
+/// out. `Library` holds the data of apps, and cloud folders there are named by
+/// an account. No name of the owner may stand in it, also not inside a longer
+/// word.
+pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
+    let own = crate::upload_policy::owner_names::inside_path(path);
+    let library = path.split('/').next()?.eq_ignore_ascii_case("library");
+    (!own && !library)
+        .then(|| checked_file_path(path))
+        .flatten()
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.
@@ -216,24 +245,8 @@ fn temporary(path: &Path) -> bool {
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
-    if crate::key_shapes::holds_key(path) {
+    if crate::upload_policy::owner_names::stays_local(path) {
         return None;
-    }
-    if let Ok(home) = crate::snapshot_sync::home_dir() {
-        let lower = path.to_lowercase();
-        let user = home
-            .file_name()
-            .and_then(|v| v.to_str())
-            .map(str::to_lowercase);
-        if user.is_some_and(|user| lower.split('/').any(|part| part == user)) {
-            return None;
-        }
-        if let Some(home) = home.to_str().filter(|v| v.len() > 1) {
-            let home = home.to_lowercase();
-            if lower.contains(&home) || lower.contains(&home.replace('/', "-")) {
-                return None;
-            }
-        }
     }
     plain_name(path)
 }

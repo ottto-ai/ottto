@@ -1262,7 +1262,18 @@ checkout, its main one, its own git folder or the shared one belongs to another
 account than the service, and where the name or path may not go out. In a session
 without a repository it stays `outside` too. A day keeps a named one as `outside`
 with the three texts in the path's cell, colons between: a version without this
-place refuses that text as a path and counts the file by type. Reads
+place refuses that text as a path and counts the file by type.
+A file in no repository has its path from the home folder on, in a session with
+or without a repository. It is a real file, every folder above it is a real
+folder, none of them a checkout, and it has the home folder's disk and owner: the
+walk that looks for a repository proves this. In a session without a repository
+the walk is made for such a path only, and opens nothing. It stays `outside` when
+the first folder is `Library`, when the name of the home folder or of the account
+stands anywhere in the path or is not known (the system names the account, not
+`USER`), and when the path may not go out. A day keeps the
+path after a colon, which a version without this place refuses too. It is sent
+as `home` when the hint's `session_days_home_files_ok` is true, else in the
+group `outside` with its cost. Reads
 and size belong to the request before the result. The input counts follow
 the charge through the prompt: a result's text earns each of its files the
 increase in a rounded-down share per paying day and model. An image, or a
@@ -1274,8 +1285,9 @@ group. Turning labels off removes waiting and live names and keeps reads by type
 
 A window allows 256 KiB of file detail. Results beyond it keep their
 weight in the parent. The saved day groups up to 2,000 rows by name.
-Above that, the lightest names join `smaller` until at most 1,000 rows
-remain, or all names have joined. A day still above 2,000 keeps reads
+Above that, the lightest names join a group until at most 1,000 rows
+remain, or all names have joined: `outside` for a file of the home folder,
+else `smaller`. A day still above 2,000 keeps reads
 by type. A previous list contributes reads without a parent or payment.
 A previous reader ignores the new fields and loses that day's list on save.
 
@@ -1283,7 +1295,7 @@ At send time the groups `agent`, `temporary` and `outside` keep their rows and
 take no part in the cut. Paths follow in descending weight until at least 80
 percent of the weight of all paths, `smaller` included, is covered, or 200
 names. Cache reads weigh one and the other input types ten. Remaining names
-join `smaller` by type and parent. The sender folds further to fit 1,000 rows
+join the same groups by type and parent. The sender folds further to fit 1,000 rows
 and the space left in piece zero after starts and items.
 Every other read, without a name or a group or with a path that may not go
 out, is in one `unknown` row per file type: reads and size, no parent, no
@@ -1980,6 +1992,11 @@ What a privacy setting removes from an upload is decided in `upload_policy.rs`, 
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
 sent. The same step leaves out a session title, label or skill with the shape of a key (`key_shapes`)
 and gives such a tool the shared hidden name, its calls added up.
+A path in a list of files or settings folders goes through one check for the owner's names
+(`upload_policy/owner_names.rs`): the account's and the home folder's as a whole part of it, and the
+path of the home folder. Such a path goes unsent, and so does every path while the account is not
+known. The folder is still read and what was counted stays. The system is asked for the account in a
+thread of its own, and an upload waits for it two seconds at most.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a

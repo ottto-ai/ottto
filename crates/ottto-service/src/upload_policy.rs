@@ -16,6 +16,8 @@
 //! and sessions (`context_composition/v2`), footprint workspace labels and
 //! instruction inventory, MCP inventory, and `session_start` opening files.
 
+pub(crate) mod owner_names;
+
 use crate::composition_kinds::names::without_ids;
 use crate::context_footprint::{
     sha256_hex, ContextFootprintIngestRequest, ContextFootprintItemInput,

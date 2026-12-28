@@ -28,6 +28,7 @@ use crate::composition_kinds::shell::{
 };
 use crate::composition_kinds::split_mcp_name;
 use crate::snapshots::UsageTotals;
+use crate::upload_policy::owner_names::stays_local;
 
 mod codex_tokens;
 pub(crate) mod start_token_meter;
@@ -2786,7 +2787,7 @@ impl SnapshotSessionStart {
         } else {
             self.files_over_guard
         };
-        let shown = |path: &String| labels_enabled && !crate::key_shapes::holds_key(path);
+        let shown = |path: &String| labels_enabled && !stays_local(path);
         let allowed = |row: &SnapshotOpeningFile| {
             row.repo_path.as_ref().is_some_and(shown)
                 || (attribution_enabled && row.path_hash.is_some())

@@ -53,7 +53,8 @@ pub(crate) fn take_limits() -> impl Iterator<Item = (&'static str, usize)> {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Place {
     Agent,
-    /// With a path: a file of another repository, see `Name::elsewhere`.
+    /// With a path: a file of another repository or of the home folder, see
+    /// `Name::elsewhere` and `Name::in_home`.
     Outside,
     Smaller,
     /// Only as sent: reads without a name or group that may go out.
@@ -81,6 +82,22 @@ impl Name {
         let text = self.1.as_deref().filter(|_| self.0.is_some())?;
         let mut cells = text.splitn(3, ':');
         Some([cells.next()?, cells.next()?, cells.next()?])
+    }
+
+    /// The path below the home folder of a file in no repository. The colon
+    /// before it does what those of `elsewhere` do.
+    pub(crate) fn in_home(&self) -> Option<&str> {
+        self.0.as_ref()?;
+        self.1.as_deref()?.strip_prefix(':')
+    }
+
+    /// The group the file is in when its own name is not kept.
+    pub(crate) fn group(&self) -> Self {
+        let place = match self.in_home() {
+            Some(_) => Place::Outside,
+            None => Place::Smaller,
+        };
+        Self(Some(place), None, self.2.clone())
     }
 
     fn bytes(&self) -> usize {
@@ -217,11 +234,7 @@ impl Costs {
             let rows = self.entries.remove(&name).unwrap();
             self.rows -= rows.len();
             for (key, counts) in rows {
-                self.insert(
-                    Name(Some(Place::Smaller), None, name.2.clone()),
-                    key,
-                    counts,
-                );
+                self.insert(name.group(), key, counts);
             }
             if self.rows <= SAVED_ROWS / 2 {
                 return;

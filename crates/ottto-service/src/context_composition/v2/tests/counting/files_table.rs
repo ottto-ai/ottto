@@ -5,6 +5,7 @@ use crate::context_counter::FileRow;
 
 mod daily_list;
 mod from_a_root;
+mod home_folder;
 mod other_repositories;
 
 const TEXT: &str = "forty characters of text make ten tokens";
@@ -117,9 +118,9 @@ fn lists(
     window_upload::finish(&mut state.counts, 1, false);
     let record = serde_json::to_value(state.counts.last().unwrap()).unwrap();
     // What a day keeps to send holds no result text, no command line and no
-    // folder outside the repository.
+    // folder above the home folder.
     let kept = record["units"].to_string();
-    for text in [TEXT, "cat ", "outside/inner", "linked"] {
+    for text in [TEXT, "cat ", root.to_str().unwrap(), "linked"] {
         assert!(!kept.contains(text), "{text}");
     }
     let mut rows: Vec<FileRow> = Vec::new();
@@ -151,15 +152,19 @@ fn the_own_repository_keeps_its_paths_inside_an_agent_folder() {
     for (file, place, path) in [
         (".claude/repo/src/a.rs", None, Some("src/a.rs")),
         (".claude/other/a.rs", Some(Place::Agent), None),
-        ("outside/inner/src/a.rs", Some(Place::Outside), None),
+        (
+            "outside/inner/src/a.rs",
+            Some(Place::Outside),
+            Some(":outside/inner/src/a.rs"),
+        ),
         ("outside/inner/src/gone.rs", None, None),
     ] {
         let name = names.file_name(root.join(file).to_str().unwrap(), true);
         assert!(name.0 == place, "{file}");
         assert_eq!(name.1.as_deref(), path, "{file}");
     }
-    // Four paths looked up in a repository, two of them also for being there.
-    assert_eq!(cache.checked(), 6);
+    // Four paths looked up, the one without a place also for being there.
+    assert_eq!(cache.checked(), 5);
     let mut names = Names::Resolve {
         cache: &mut cache,
         repository_hash: Some(&hash),
@@ -167,7 +172,7 @@ fn the_own_repository_keeps_its_paths_inside_an_agent_folder() {
     for file in ["outside/inner/src/a.rs", "outside/inner/src/gone.rs"] {
         names.file_name(root.join(file).to_str().unwrap(), true);
     }
-    assert_eq!(cache.checked(), 6, "a path is asked once a scan");
+    assert_eq!(cache.checked(), 5, "a path is asked once a scan");
 }
 
 fn claude(root: &Path, calls: &[(&str, Value)]) -> Vec<FileRow> {

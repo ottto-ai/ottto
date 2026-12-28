@@ -20,7 +20,7 @@ fn parent() -> Parent {
 }
 
 fn send(record: &Record, sums: &DaySums, wide: bool, reads: bool, hidden: bool) -> Value {
-    let mut receipt = Receipt {
+    let receipt = Receipt {
         revision: 7,
         by_column: true,
         instruction_paths: true,
@@ -29,6 +29,10 @@ fn send(record: &Record, sums: &DaySums, wide: bool, reads: bool, hidden: bool) 
         withheld: hidden,
         ..Default::default()
     };
+    sent(receipt, record, sums)
+}
+
+fn sent(mut receipt: Receipt, record: &Record, sums: &DaySums) -> Value {
     let mut scope = info();
     scope.identity.repository_hash = Some("a".repeat(64));
     receipt.freeze(record, sums, KEY, &scope).unwrap();
@@ -243,7 +247,7 @@ fn both_forms_hold_every_read_and_its_size_by_type() {
     assert!(!wide.to_string().contains("refused"));
 
     // Without a repository no path can go out: its reads go by type too.
-    let bare = super::super::file_costs::cut(&costs, false, 80, |_| true).unwrap();
+    let bare = super::super::file_costs::cut(&costs, (false, false), 80, |_| true).unwrap();
     assert!(!bare.to_string().contains("told.rs"));
     assert_eq!(bare[0], 4);
 }
@@ -256,15 +260,17 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
     let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
     let home = crate::snapshot_sync::home_dir().unwrap();
     let user = home.file_name().unwrap().to_str().unwrap();
+    let account = crate::upload_policy::owner_names::account().unwrap();
     let home = home.to_str().unwrap();
     let refused = [
         format!("keys/{key}.rs"),
         format!("teams/{user}/notes.rs"),
+        format!("crews/{account}/notes.rs"),
         // No part equals the user's name: these hold the home folder's path.
         format!("copy{home}2/notes.rs"),
         format!("logs/{}2/notes.rs", home.replace('/', "-")),
     ];
-    for path in [&refused[0], &refused[1], &refused[3]] {
+    for path in [&refused[0], &refused[1], &refused[2], &refused[4]] {
         assert!(plain_name(path).is_some(), "only the last check refuses it");
     }
     let mut day = rows(1, 1);
@@ -289,11 +295,11 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
         assert!(text.contains("told.rs"));
         let row = if wide {
             json!([
-                "file", "unknown", null, null, null, "rs", null, null, null, null, 4, 1400, 0, 0,
+                "file", "unknown", null, null, null, "rs", null, null, null, null, 5, 1750, 0, 0,
                 0, 0
             ])
         } else {
-            json!([null, "rs", 4, 1400])
+            json!([null, "rs", 5, 1750])
         };
         let table = body[0]["file_reads"].as_array().unwrap();
         assert!(table.contains(&row), "{wide}");
@@ -352,7 +358,8 @@ fn cut_is_per_send_and_group_weight_takes_no_part() {
         costs.add(name, parent(), [1, 3, n, 0, 0, 0]);
     }
     let bytes = serde_json::to_vec(&costs).unwrap();
-    let cut = |percent| super::super::file_costs::cut(&costs, true, percent, |_| true).unwrap();
+    let cut =
+        |percent| super::super::file_costs::cut(&costs, (true, false), percent, |_| true).unwrap();
     // The group's weight neither fills the share nor makes it larger.
     assert_eq!(cut(70)[5], json!(["a.rs", null, null]));
     assert_eq!(cut(80)[5], json!(["a.rs", "b.rs", null, null]));
@@ -464,4 +471,146 @@ fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
     let hidden = record.units[&10].1.clone();
     let sent = send(record, &hidden, true, true, true);
     assert_eq!(sent[0]["file_reads"], json!([[null, "rs", 2, 700]]));
+}
+
+/// [behaviour] A file of the home folder: with its path only after the server's
+/// yes, else with its cost in the group it is in today.
+#[test]
+fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
+    // An earlier version refuses the saved text, which leaves the reads by type.
+    assert!(checked_file_path(":notes/plan.md").is_none());
+    let mut costs = Costs::default();
+    let name = Name(
+        Some(Place::Outside),
+        Some(":notes/plan.md".into()),
+        Some("md".into()),
+    );
+    assert!(name.elsewhere().is_none());
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    let saved = serde_json::to_string(&costs).unwrap();
+    assert!(serde_json::from_str::<Costs>(&saved).unwrap() == costs);
+    let row = |place: &str, path: Value| {
+        json!([
+            "file",
+            place,
+            null,
+            null,
+            path,
+            "md",
+            "model",
+            "file_tool",
+            "Read",
+            null,
+            1,
+            400,
+            5,
+            0,
+            0,
+            100
+        ])
+    };
+    // With and without a repository of the session's own.
+    for repository in [true, false] {
+        let cut = |home| {
+            let cut = super::super::file_costs::cut(&costs, (repository, home), 80, |_| true);
+            cut.unwrap()
+        };
+        let table = |row| columns::table(&[row]).unwrap();
+        assert_eq!(cut(true), table(row("home", json!("notes/plan.md"))));
+        assert_eq!(cut(false), table(row("outside", Value::Null)));
+    }
+    // A saved path with the account's name in it has no name in either case.
+    let account = crate::upload_policy::owner_names::account().unwrap();
+    let mut costs = Costs::default();
+    let path = Some(format!(":notes/my{account}list/plan.md").into());
+    let name = Name(Some(Place::Outside), path, Some("md".into()));
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    for home in [true, false] {
+        let cut = super::super::file_costs::cut(&costs, (true, home), 80, |_| true);
+        let table = columns::table(&[row("outside", Value::Null)]).unwrap();
+        assert_eq!(cut.unwrap(), table);
+    }
+    // The shorter list has no path of it.
+    assert_eq!(costs.reads(), [(None, Some("md".into()), 1, 400)]);
+}
+
+/// [safety] No part of a home folder path leaves without the server's yes, or
+/// while names are off, also when they were on as the file was read.
+#[test]
+fn no_part_of_a_home_folder_path_leaves_without_both_yeses() {
+    let (index, mut state) = enabled();
+    let record = &mut state.counts[0];
+    request_with_input(record.window.as_mut().unwrap(), 1);
+    finish(std::slice::from_mut(record), 7, false);
+    let mut costs = Costs::default();
+    let path = Some(":private/plan.md".into());
+    let name = Name(Some(Place::Outside), path, Some("md".into()));
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    record.units.get_mut(&10).unwrap().1.file_costs = Some(costs);
+    let body = |record: &Record, home_files, withheld| {
+        let receipt = Receipt {
+            revision: 7,
+            by_column: true,
+            instruction_paths: true,
+            file_costs: true,
+            file_reads: true,
+            home_files,
+            withheld,
+            ..Default::default()
+        };
+        sent(receipt, record, &record.units[&10].1)
+    };
+    let shows = |sent: &Value| {
+        let text = sent.to_string();
+        ["private", "plan"].map(|part| text.contains(part))
+    };
+    assert_eq!(shows(&body(record, true, false)), [true, true]);
+    let without = body(record, false, false);
+    assert_eq!(shows(&without), [false, false]);
+    assert_eq!(without[0]["file_reads"][0][1], "outside");
+
+    // Names turned off after the file was read: nothing of it is kept either,
+    // and the server's yes changes nothing.
+    let mut off = index.gate.clone();
+    off.current.labels_on_since = None;
+    assert!(record.apply_labels(&off));
+    assert_eq!(shows(&json!(record)), [false, false]);
+    for home_files in [true, false] {
+        let hidden = body(record, home_files, true);
+        assert_eq!(shows(&hidden), [false, false]);
+        assert_eq!(hidden[0]["file_reads"], json!([[null, "md", 1, 400]]));
+    }
+}
+
+/// [cap] The name of a home folder file that has no space goes back to the
+/// group it was in without a name, so the table keeps its costs.
+#[test]
+fn a_home_folder_name_without_space_joins_the_files_outside() {
+    let mut costs = Costs::default();
+    let part = |n: usize| {
+        let command = Some(format!("cmd{n}").into());
+        Some((None, "shell_read".into(), None, command))
+    };
+    let outside = |path: Option<&str>| {
+        let place = Some(Place::Outside);
+        Name(place, path.map(Into::into), Some("md".into()))
+    };
+    for n in 0..1000 {
+        costs.add(outside(None), part(n), [1, 1, 0, 0, 0, 1]);
+    }
+    costs.add(outside(Some(":notes/plan.md")), part(0), [1, 4, 0, 0, 0, 9]);
+    let table = |home| {
+        let table = super::super::file_costs::cut(&costs, (true, home), 80, |_| true);
+        table.expect("a table of 1,000 rows")
+    };
+    assert!(!table(true).to_string().contains("plan"));
+    assert_eq!(table(true), table(false));
+    // The saved day folds the same way.
+    for n in 1000..2000 {
+        costs.add(outside(None), part(n), [1, 1, 0, 0, 0, 1]);
+    }
+    assert!(!serde_json::to_string(&costs).unwrap().contains("plan"));
+    let parents = &costs.entries[&outside(None)];
+    assert_eq!((costs.entries.len(), parents.len()), (1, 2000));
+    assert_eq!(parents[0].1, [2, 5, 0, 0, 0, 10]);
 }

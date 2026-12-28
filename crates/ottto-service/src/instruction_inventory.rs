@@ -405,7 +405,8 @@ fn stat_into(
 }
 
 /// Mirrors the backend's admission rules, so one odd folder name withholds
-/// that path instead of rejecting the whole footprint snapshot.
+/// that path instead of rejecting the whole footprint snapshot. A path with a
+/// name of the owner is withheld too.
 fn sendable_relative_path(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     if !ENTRY_FILE_NAMES.contains(&name)
@@ -414,6 +415,7 @@ fn sendable_relative_path(relative: &str) -> bool {
         || relative.starts_with(['/', '~'])
         || relative.contains(":/")
         || relative.split('/').any(|part| part == "..")
+        || crate::upload_policy::owner_names::in_path(relative)
     {
         return false;
     }
@@ -645,6 +647,15 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.relative_path.contains("home/")));
+
+        // So is one with a name of the owner.
+        let owner = crate::upload_policy::owner_names::account().unwrap();
+        fs::remove_file(repo.join("a/home/x/AGENTS.md")).unwrap();
+        write_sized(&repo.join(format!("team/{owner}/AGENTS.md")), 5);
+        git(&repo, &["add", "."]);
+        let owned =
+            build_instruction_inventory(&repo, &none, mode, InventoryPaths::Collect).unwrap();
+        assert_eq!(owned.files, withheld.files);
 
         // Over-budget time: roots only, partial.
         let mut reasons = BTreeSet::new();
