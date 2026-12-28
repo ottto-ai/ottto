@@ -759,6 +759,37 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     assert_eq!(row(&r, "background_reports").2[2], 64);
 }
 
+/// [behaviour] The sender Claude Code writes decides the row, as for a message
+/// between turns, and never the text: a person can quote another session.
+#[test]
+fn a_message_that_came_while_the_agent_worked_goes_by_its_sender() {
+    let quoted = "<cross-session-message from=\"a\">status?</cross-session-message>";
+    for (origin, mode, text, part) in [
+        (json!({"kind":"peer"}), "prompt", "status?", "by_agent"),
+        (json!({"kind":"peer"}), "prompt", quoted, "by_agent"),
+        (json!({"kind":"human"}), "prompt", "status?", "by_you"),
+        (json!({"kind":"human"}), "prompt", quoted, "by_you"),
+        (Value::Null, "prompt", quoted, "by_you"),
+        (json!({"kind":"new"}), "prompt", quoted, "by_you"),
+        (
+            json!({"kind":"task-notification"}),
+            "task-notification",
+            "done",
+            "background_reports",
+        ),
+    ] {
+        let queued = json!({"type":"attachment","attachment":{"type":"queued_command",
+            "commandMode":mode,"origin":origin,"prompt":text}});
+        let sums = finish_claude([reply("one", 10), queued, reply("two", 110)]);
+        // All the growth is on that row. The first request has the other 10.
+        assert_eq!(
+            (row(&sums, part).2[1], cell_sum(&sums, 1)),
+            (100, 110),
+            "{part}"
+        );
+    }
+}
+
 #[test]
 fn queued_prompt_scales_only_the_combined_image_tokens_when_sharing_growth() {
     let mut first = reply("one", 10);

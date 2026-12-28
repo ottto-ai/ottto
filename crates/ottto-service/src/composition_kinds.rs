@@ -447,6 +447,20 @@ pub(crate) struct ClaudeAttachment<'a> {
     pub(crate) file_type: Option<&'a str>,
     /// The record carries the client's `rendered` text.
     pub(crate) has_rendered: bool,
+    /// Another session sent it, by the sender Claude Code writes beside it.
+    pub(crate) from_session: bool,
+}
+
+impl<'a> ClaudeAttachment<'a> {
+    pub(crate) fn of(att: &'a Value) -> Self {
+        let text = |value: &'a Value| value.as_str();
+        Self {
+            att_type: text(&att["type"]).unwrap_or(""),
+            file_type: text(&att["files"][0]["type"]).or_else(|| text(&att["commandMode"])),
+            has_rendered: att.get("rendered").is_some(),
+            from_session: att["origin"]["kind"] == CLAUDE_FROM_SESSION,
+        }
+    }
 }
 
 pub(crate) fn claude_attachment(ctx: &LineCtx, att: &ClaudeAttachment) -> Verdict {

@@ -384,7 +384,10 @@ read on from its saved place, does not withhold it. A request the money fold set
 out, also when its owner is outside the batch. Nothing is stored. The list sits outside the
 session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
-silent, and the schema version changes with any counting rule.
+silent, and the schema version changes with any counting rule. Two responses with one request id,
+or a response without an id, make it partial. A response without an id whose counters are all
+present and 0 (Claude Code's own message after a stopped or failed turn) does not: it has nothing
+to count.
 
 **Context size counts.** The optional session member `context_size_counts` uses the same
 owned Claude Code requests as the pause list. It requires complete coverage of billed
@@ -393,7 +396,7 @@ billed prefix, reads, writes by lifetime and output summed by hour, model, price
 and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
 omits the member: those tokens are billed under another model and prompt. Codex requires a single file with
 one unique timed slot per fully admitted native request, no pending or published UI
-fallback, one emitted model and price bucket per hour and exact agreement with each
+fallback (a totals line written again with nothing new is none), one emitted model and price bucket per hour and exact agreement with each
 hour's usage. Its prompt includes cached tokens and the billing column implies no
 cache lifetime. Joined files omit the member.
 
