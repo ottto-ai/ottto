@@ -25,14 +25,15 @@ pub(crate) fn in_path(path: &str) -> bool {
 /// One whole part of the path is one of the two names, or it holds the path of
 /// the home folder, as it is or as an app writes a path into the name of a
 /// folder. Compared without regard to case, as the disk does, and without the
-/// spaces around a part, which a name loses on its way out.
+/// spaces around a name, which it loses on its way out.
 fn shows(path: &str, account: &str, home: &Path) -> bool {
     let path = path.to_lowercase();
     let account = account.to_lowercase();
     let folder = home
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase());
-    let is_name = |part: &str| part == account || folder.as_deref() == Some(part);
+    let is_name =
+        |part: &str| part == account.trim() || folder.as_deref().map(str::trim) == Some(part);
     let home = home.to_string_lossy().to_lowercase();
     let dashes = |kept: fn(char) -> bool| home.replace(|c: char| !kept(c), "-");
     let written = [dashes(|c| c != '/'), dashes(|c| c.is_ascii_alphanumeric())];
@@ -122,7 +123,8 @@ fn user() -> Option<&'static LaunchUser> {
         });
         if USER.get().is_none() && ask {
             let (done, answer) = channel();
-            std::thread::spawn(move || {
+            // Without a thread there is no answer, as when the system has none.
+            let _ = std::thread::Builder::new().spawn(move || {
                 if let Some(user) = launch_user() {
                     let _ = USER.set(user);
                 }
@@ -168,6 +170,10 @@ mod tests {
             "home/a.md",
         ] {
             assert!(!shown(path), "{path}");
+        }
+        // A name with a space of its own, as the disk has it and as it goes out.
+        for path in ["docs/ Amy/a.md", "docs/Amy/a.md"] {
+            assert!(shows(path, "zoe", Path::new("/nowhere/ Amy")), "{path}");
         }
         // Without a folder of its own, only the account has a name.
         assert!(shows("docs/amy/a.md", "amy", Path::new("/")));
