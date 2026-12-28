@@ -852,9 +852,11 @@ pub(super) fn build_request(
         safe
     };
     // The names are saved when the folder is first seen.
-    let home = owner_names::is_home(Path::new(&scope.info.workspace_path));
     let hash = identity.repository_hash.as_deref();
     let home_repository = hash.is_some_and(owner_names::is_home_repository);
+    // The main folder of a repository is saved under the repository's name.
+    let home = owner_names::is_home(Path::new(&scope.info.workspace_path))
+        || (home_repository && identity.workspace_label == identity.repository_label);
     let named = |saved: &Option<String>, home: bool| match home {
         true => (saved.as_ref()).and(owner_names::HOME_LABEL.map(str::to_string)),
         false => saved.clone(),
