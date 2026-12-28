@@ -93,8 +93,11 @@ fn reconcile_pins(
             continue;
         }
         let Ok(Some(mut scope)) = saved else {
-            // A pending reset deliberately has no active manifest.
-            if index.quarantined_scopes.contains_key(&scope_id) {
+            // A pending reset deliberately has no active manifest. A crash can
+            // leave its date in the saved marker only.
+            if index.quarantined_scopes.contains_key(&scope_id)
+                || scope_quarantine_marker(state_dir, source, &scope_id).exists()
+            {
                 continue;
             }
             stats.bad_state += 1;

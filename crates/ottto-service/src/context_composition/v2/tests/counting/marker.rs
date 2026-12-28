@@ -113,8 +113,8 @@ fn marker(env: &Env) -> PathBuf {
 }
 
 #[test]
-fn reset_interrupted_before_moves_initializes_replacement_before_first_post() {
-    for crash in [false, true] {
+fn interrupted_reset_initializes_replacement_before_first_post() {
+    for (moved, crash) in [(false, false), (false, true), (true, false)] {
         let (env, mut receiver, now, path) = setup("unapplied-reset");
         env.run(SOURCE, now, Some(&mut receiver));
         let id = env.scope(SOURCE).scope_id.clone();
@@ -123,6 +123,11 @@ fn reset_interrupted_before_moves_initializes_replacement_before_first_post() {
             .join("quarantined-scopes")
             .join(format!("{}-{id}.json", SOURCE.label()));
         checkpoint::write_json(&reset, &day_of(now.date())).unwrap();
+        if moved {
+            for file in scope::scope_files(&scope_path(&env.state, SOURCE, &id)) {
+                fs::remove_file(file).unwrap();
+            }
+        }
         grow(&env, &path, now, 2);
         let next = now + time::Duration::days(1);
         if crash {
