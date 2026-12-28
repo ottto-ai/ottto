@@ -411,6 +411,7 @@ pub(crate) fn release_emitted_fold(item: &mut SnapshotItem) {
         idless_copy,
         idless_inherited,
         first_idless,
+        identity_gap: _,
         proof,
         prefix_inherited,
         copied: _,
@@ -1017,6 +1018,9 @@ pub(crate) struct FileFold {
     #[expect(clippy::box_collection, reason = "one pointer when the map is absent")]
     idless_inherited: Option<Box<BTreeMap<u64, ClaudeEntityBody>>>,
     first_idless: Option<u64>,
+    /// A response that may carry tokens has no request id, or two responses
+    /// share one id: no per-request list of this file is complete.
+    identity_gap: bool,
     /// The proof `decide_page_copies` checks per request before the page
     /// treats the held copies as removed.
     proof: Option<CopyProof>,
@@ -1051,7 +1055,7 @@ pub(crate) struct FileFold {
     /// fold release takes them.
     own_tools: Option<Box<(Option<Vec<super::super::SnapshotToolUsage>>, bool)>>,
 }
-crate::heap_layout_bound::split_fields!(FileFold; inline: [own_requests, money_birth, role, copied, native_copied, twin_pending, disclosed, e2_nanos, responses, root_fallbacks, side, prefix]; heap: [entity, physical, location, first_own, base_selector, bucket_fallback, model_fallbacks, skipped, copy, idless_copy, idless_inherited, first_idless, proof, prefix_inherited, ambiguous, telemetry, accounts, fork_parent, own_tools]);
+crate::heap_layout_bound::split_fields!(FileFold; inline: [own_requests, money_birth, role, copied, native_copied, identity_gap, twin_pending, disclosed, e2_nanos, responses, root_fallbacks, side, prefix]; heap: [entity, physical, location, first_own, base_selector, bucket_fallback, model_fallbacks, skipped, copy, idless_copy, idless_inherited, first_idless, proof, prefix_inherited, ambiguous, telemetry, accounts, fork_parent, own_tools]);
 
 impl FileFold {
     pub(in crate::snapshots) fn new(
@@ -1139,6 +1143,7 @@ impl FileFold {
             idless_copy: None,
             idless_inherited: None,
             first_idless: None,
+            identity_gap: false,
             proof: None,
             prefix_inherited: None,
             copied: 0,
@@ -1223,6 +1228,14 @@ impl FileFold {
             .insert(super::super::claude_request_census::claude_request_hash(
                 request_id,
             ));
+    }
+
+    pub(in crate::snapshots) fn note_identity_gap(&mut self) {
+        self.identity_gap = true;
+    }
+
+    pub(in crate::snapshots) fn has_identity_gap(&self) -> bool {
+        self.identity_gap
     }
 
     pub(crate) fn is_ambiguous(&self, request_id: &str) -> bool {
