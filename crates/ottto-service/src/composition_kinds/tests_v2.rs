@@ -624,6 +624,7 @@ fn attachment(
         att_type,
         file_type,
         has_rendered: true,
+        from_session: false,
     }
 }
 

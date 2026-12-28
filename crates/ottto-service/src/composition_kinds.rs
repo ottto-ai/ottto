@@ -436,6 +436,8 @@ pub(crate) struct ClaudeAttachment<'a> {
     pub(crate) file_type: Option<&'a str>,
     /// The record carries the client's `rendered` text.
     pub(crate) has_rendered: bool,
+    /// Another session sent it.
+    pub(crate) from_session: bool,
 }
 
 pub(crate) fn claude_attachment(ctx: &LineCtx, att: &ClaudeAttachment) -> Verdict {

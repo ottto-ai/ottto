@@ -1093,6 +1093,7 @@ fn attachment(
         att_type,
         file_type,
         has_rendered,
+        from_session: att["origin"]["kind"] == kinds::CLAUDE_FROM_SESSION,
     };
     // A measured opening can establish the file format even when it owns the weight.
     let outer = serde_json::from_str::<Rendering>(line).ok();

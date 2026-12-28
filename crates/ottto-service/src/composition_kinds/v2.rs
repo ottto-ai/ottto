@@ -304,11 +304,11 @@ pub(super) fn claude_attachment(ctx: &LineCtx, att: &super::ClaudeAttachment) ->
             Some("AutoMem") => count(Part::MemoryReloaded),
             _ => count(Part::InstructionsReloaded),
         },
-        // A message typed while the agent worked, or a background task's
+        // A message that came while the agent worked, or a background task's
         // report, by its `commandMode`.
         "queued_command" => match att.file_type {
             Some("task-notification") => count(Part::BackgroundReports),
-            _ => prompt(ctx, false),
+            _ => prompt(ctx, att.from_session),
         },
         att_type => count(
             CLAUDE_ATTACHMENT_PARTS

@@ -758,6 +758,35 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     assert_eq!(row(&r, "background_reports").2[2], 64);
 }
 
+/// [behaviour] The sender decides the row, as for a message between turns.
+#[test]
+fn a_message_that_came_while_the_agent_worked_goes_by_its_sender() {
+    let queued = |origin: Value, mode: &str| {
+        json!({"type":"attachment","attachment":{"type":"queued_command",
+            "commandMode":mode,"origin":origin,"prompt":"abcd".repeat(4)}})
+    };
+    for (origin, mode, part) in [
+        (json!({"kind":"peer"}), "prompt", "by_agent"),
+        (json!({"kind":"human"}), "prompt", "by_you"),
+        (Value::Null, "prompt", "by_you"),
+        (json!({"kind":"new"}), "prompt", "by_you"),
+        (
+            json!({"kind":"peer"}),
+            "task-notification",
+            "background_reports",
+        ),
+    ] {
+        let lines = [reply("one", 10), queued(origin, mode), reply("two", 110)];
+        let sums = finish_claude(lines);
+        // All the growth is on that row. The first request has the other 10.
+        assert_eq!(
+            (row(&sums, part).2[1], cell_sum(&sums, 1)),
+            (100, 110),
+            "{part}"
+        );
+    }
+}
+
 #[test]
 fn queued_prompt_scales_only_the_combined_image_tokens_when_sharing_growth() {
     let mut first = reply("one", 10);

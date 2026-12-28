@@ -531,6 +531,7 @@ impl Waiting {
                 .as_str()
                 .or_else(|| att["commandMode"].as_str()),
             has_rendered: att.get("rendered").is_some(),
+            from_session: att["origin"]["kind"] == kinds::CLAUDE_FROM_SESSION,
         };
         let Verdict::Count { part, .. } = kinds::claude_attachment(&later(ctx), &facts) else {
             return;
