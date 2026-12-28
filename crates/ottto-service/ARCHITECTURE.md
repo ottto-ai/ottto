@@ -1288,8 +1288,9 @@ group. Turning labels off removes waiting and live names and keeps reads by type
 
 A window allows 256 KiB of file detail. Results beyond it keep their
 weight in the parent. The saved day groups up to 2,000 rows by name.
-Above that, the lightest names join `smaller` until at most 1,000 rows
-remain, or all names have joined. A day still above 2,000 keeps reads
+Above that, the lightest names join a group until at most 1,000 rows
+remain, or all names have joined: `outside` for a file of the home folder,
+else `smaller`. A day still above 2,000 keeps reads
 by type. A previous list contributes reads without a parent or payment.
 A previous reader ignores the new fields and loses that day's list on save.
 
@@ -1297,7 +1298,7 @@ At send time the groups `agent`, `temporary` and `outside` keep their rows and
 take no part in the cut. Paths follow in descending weight until at least 80
 percent of the weight of all paths, `smaller` included, is covered, or 200
 names. Cache reads weigh one and the other input types ten. Remaining names
-join `smaller` by type and parent. The sender folds further to fit 1,000 rows
+join the same groups by type and parent. The sender folds further to fit 1,000 rows
 and the space left in piece zero after starts and items.
 Every other read, without a name or a group or with a path that may not go
 out, is in one `unknown` row per file type: reads and size, no parent, no

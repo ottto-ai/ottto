@@ -127,9 +127,8 @@ pub(super) fn cut(
             if home_files && checked_home_path(path).is_some() {
                 names.push((Reverse(weight(parents)), name));
             } else {
-                let outside = Name(Some(Place::Outside), None, name.2.clone());
                 for (parent, counts) in parents {
-                    add(&mut fixed, (outside.clone(), parent.clone()), counts);
+                    add(&mut fixed, (name.group(), parent.clone()), counts);
                 }
             }
             continue;
@@ -179,15 +178,15 @@ pub(super) fn cut(
         keep += 1;
     }
 
-    // The table with the first names. The others join the smaller files of
-    // their type and parent.
+    // The table with the first names. The others join the group of their type
+    // and parent.
     let build = |keep: usize| {
         let mut rows = fixed.clone();
         for (i, (_, name)) in names.iter().enumerate() {
             let sent = if i < keep {
                 (*name).clone()
             } else {
-                Name(Some(Place::Smaller), None, name.2.clone())
+                name.group()
             };
             for (parent, counts) in &costs.entries[*name] {
                 add(&mut rows, (sent.clone(), parent.clone()), counts);

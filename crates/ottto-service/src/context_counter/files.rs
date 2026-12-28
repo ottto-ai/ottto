@@ -91,6 +91,15 @@ impl Name {
         self.1.as_deref()?.strip_prefix(':')
     }
 
+    /// The group the file is in when its own name is not kept.
+    pub(crate) fn group(&self) -> Self {
+        let place = match self.in_home() {
+            Some(_) => Place::Outside,
+            None => Place::Smaller,
+        };
+        Self(Some(place), None, self.2.clone())
+    }
+
     fn bytes(&self) -> usize {
         self.1.as_deref().map_or(0, str::len) + self.2.as_deref().map_or(0, str::len)
     }
@@ -225,11 +234,7 @@ impl Costs {
             let rows = self.entries.remove(&name).unwrap();
             self.rows -= rows.len();
             for (key, counts) in rows {
-                self.insert(
-                    Name(Some(Place::Smaller), None, name.2.clone()),
-                    key,
-                    counts,
-                );
+                self.insert(name.group(), key, counts);
             }
             if self.rows <= SAVED_ROWS / 2 {
                 return;

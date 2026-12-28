@@ -516,3 +516,36 @@ fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
     // The shorter list has no path of it.
     assert_eq!(costs.reads(), [(None, Some("md".into()), 1, 400)]);
 }
+
+/// [cap] The name of a home folder file that has no space goes back to the
+/// group it was in without a name, so the table keeps its costs.
+#[test]
+fn a_home_folder_name_without_space_joins_the_files_outside() {
+    let mut costs = Costs::default();
+    let part = |n: usize| {
+        let command = Some(format!("cmd{n}").into());
+        Some((None, "shell_read".into(), None, command))
+    };
+    let outside = |path: Option<&str>| {
+        let place = Some(Place::Outside);
+        Name(place, path.map(Into::into), Some("md".into()))
+    };
+    for n in 0..1000 {
+        costs.add(outside(None), part(n), [1, 1, 0, 0, 0, 1]);
+    }
+    costs.add(outside(Some(":notes/plan.md")), part(0), [1, 4, 0, 0, 0, 9]);
+    let table = |home| {
+        let table = super::super::file_costs::cut(&costs, (true, home), 80, |_| true);
+        table.expect("a table of 1,000 rows")
+    };
+    assert!(!table(true).to_string().contains("plan"));
+    assert_eq!(table(true), table(false));
+    // The saved day folds the same way.
+    for n in 1000..2000 {
+        costs.add(outside(None), part(n), [1, 1, 0, 0, 0, 1]);
+    }
+    assert!(!serde_json::to_string(&costs).unwrap().contains("plan"));
+    let parents = &costs.entries[&outside(None)];
+    assert_eq!((costs.entries.len(), parents.len()), (1, 2000));
+    assert_eq!(parents[0].1, [2, 5, 0, 0, 0, 10]);
+}
