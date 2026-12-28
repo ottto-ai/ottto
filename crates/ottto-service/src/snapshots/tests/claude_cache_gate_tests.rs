@@ -514,6 +514,180 @@ fn missing_effort_never_adds_an_unexpected_loss() {
     );
 }
 
+/// A response with no tokens. Claude Code writes one as `<synthetic>` after a
+/// stopped or failed turn; a provider response can also report none.
+fn empty_response(model: &str, id: Option<&str>, timestamp: &str) -> String {
+    let mut row = json!({"type":"assistant","version":"2.1.226","sessionId":ROOT,
+        "timestamp":timestamp,
+        "message":{"id":format!("msg_empty_{timestamp}"),"role":"assistant","model":model,
+        "content":[{"type":"text","text":"stopped"}],
+        "usage":{"input_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation_input_tokens":0,"output_tokens":0}}});
+    if let Some(id) = id {
+        row["requestId"] = json!(id);
+    }
+    format!("{row}\n")
+}
+
+/// [money] An empty response changes no cache row and no pause count, with or
+/// without a request id, after a pause or next to a compaction: the next request keeps its real
+/// previous request, pause, idle time and compaction.
+#[test]
+fn empty_responses_change_no_cache_row_or_pause_count() {
+    use crate::snapshots::usage::cache_pause_counts::CachePauseCounts as PauseCounts;
+    let now = OffsetDateTime::now_utc();
+    let warm = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let compact = boundary(ROOT, &stamp(now, -20), 100_000, 10_000);
+    let asked = prompt(ROOT, &stamp(now, -12));
+    let cold = cached(ROOT, "req_a2", &stamp(now, -10), 0);
+    let folded = |name: &str, lines: &[String]| {
+        let dir = temp_dir(&format!("claude-cache-gate-empty-{name}"));
+        let (path, parsed) = root_session(&dir, ROOT, lines);
+        let mut items = vec![parsed];
+        let mut index = indexed(&[&path]);
+        fold(&mut items, &no_reports(), &mut index);
+        let _ = fs::remove_dir_all(dir);
+        let item = items.remove(0);
+        let counts = item.cache_pause_counts.clone().expect("pause counts");
+        (rows(&item), counts)
+    };
+    let paused = folded("paused", &[warm.clone(), asked.clone(), cold.clone()]);
+    let compacted = folded(
+        "compacted",
+        &[warm.clone(), compact.clone(), asked.clone(), cold.clone()],
+    );
+    let only = |(rows, _): &(Vec<cache_observations::Observation>, _)| {
+        assert_eq!(rows.len(), 1);
+        rows[0].clone()
+    };
+    let row = only(&paused);
+    assert_eq!(row.previous.expect("previous").request_ref, "req_a1");
+    assert_eq!(row.explanation_code, "unclear");
+    assert_eq!(
+        (row.report_gap_seconds, row.idle_seconds),
+        (Some(20), Some(18))
+    );
+    assert_eq!(only(&compacted).explanation_code, "compaction");
+
+    for (index, (model, id)) in [
+        ("<synthetic>", Some("req_empty")),
+        ("<synthetic>", None),
+        ("claude", Some("req_empty")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let empty = |offset: i64| empty_response(model, id, &stamp(now, offset));
+        // An id-less response leaves the file's request identity unproven, so
+        // its pause counts are partial as before; the cells stay the same.
+        let same = |name: &str, got: (Vec<_>, PauseCounts), want: &(Vec<_>, PauseCounts)| {
+            assert_eq!(got.0, want.0, "{name}: {model} {id:?}");
+            assert_eq!(got.1.cells, want.1.cells, "{name}: {model} {id:?}");
+            assert_eq!(got.1.coverage == "complete", id.is_some());
+        };
+        let name = format!("{index}-pause");
+        let got = folded(
+            &name,
+            &[warm.clone(), empty(-25), asked.clone(), cold.clone()],
+        );
+        same(&name, got, &paused);
+        for (place, lines) in [
+            (
+                "before",
+                [
+                    warm.clone(),
+                    empty(-21),
+                    compact.clone(),
+                    asked.clone(),
+                    cold.clone(),
+                ],
+            ),
+            (
+                "after",
+                [
+                    warm.clone(),
+                    compact.clone(),
+                    empty(-19),
+                    asked.clone(),
+                    cold.clone(),
+                ],
+            ),
+        ] {
+            let name = format!("{index}-{place}");
+            same(&name, folded(&name, &lines), &compacted);
+        }
+    }
+}
+
+/// [money] A response whose records conflict is no cache request either. A
+/// compaction next to it stays recorded on the next request, on either side
+/// and with an empty response between them.
+#[test]
+fn a_compaction_next_to_a_conflicting_response_stays_recorded() {
+    let now = OffsetDateTime::now_utc();
+    let warm = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let compact = |offset: i64| boundary(ROOT, &stamp(now, offset), 100_000, 10_000);
+    // One response reported twice, its input falling: it cannot be resolved.
+    let conflict = [
+        assistant(ROOT, "req_x", &stamp(now, -19), 10),
+        assistant(ROOT, "req_x", &stamp(now, -18), 9),
+    ]
+    .concat();
+    let empty = empty_response("<synthetic>", Some("req_empty"), &stamp(now, -17));
+    let cold = cached(ROOT, "req_a2", &stamp(now, -10), 0);
+    for (name, lines) in [
+        ("before", [compact(-20), conflict.clone(), empty.clone()]),
+        ("between", [conflict.clone(), compact(-18), empty.clone()]),
+        ("after", [conflict, empty, compact(-16)]),
+    ] {
+        let dir = temp_dir(&format!("claude-cache-gate-conflict-{name}"));
+        let lines = [
+            std::slice::from_ref(&warm),
+            &lines[..],
+            std::slice::from_ref(&cold),
+        ]
+        .concat();
+        let (path, parsed) = root_session(&dir, ROOT, &lines);
+        let mut items = vec![parsed];
+        let mut index = indexed(&[&path]);
+        fold(&mut items, &no_reports(), &mut index);
+        let _ = fs::remove_dir_all(dir);
+        let [row] = &rows(&items[0])[..] else {
+            panic!("{name}: one row");
+        };
+        assert_eq!(row.affected_request_ref, "req_a2", "{name}");
+        assert_eq!(row.explanation_code, "compaction", "{name}");
+    }
+}
+
+/// [behaviour] An empty response after a tool use starts no idle time.
+#[test]
+fn an_empty_response_after_a_tool_use_adds_no_idle_time() {
+    let now = OffsetDateTime::now_utc();
+    let with_tool = cached(ROOT, "req_a1", &stamp(now, -30), 90_000);
+    let mut with_tool: serde_json::Value = serde_json::from_str(&with_tool).expect("fixture");
+    with_tool["message"]["role"] = json!("assistant");
+    with_tool["message"]["content"] =
+        json!([{"type":"tool_use","id":"tool_a1","name":"Read","input":{}}]);
+    let mut parser = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    for line in [
+        with_tool.to_string(),
+        empty_response("<synthetic>", Some("req_empty"), &stamp(now, -25)),
+        prompt(ROOT, &stamp(now, -12)),
+        cached(ROOT, "req_a2", &stamp(now, -10), 0),
+    ] {
+        let line: serde_json::Value = serde_json::from_str(&line).expect("fixture");
+        apply_claude_code_line(&line, &mut parser);
+    }
+    parser.finalize_claude_responses();
+    let idle = parser
+        .cache_requests
+        .iter()
+        .map(|request| (request.slot.request_ref.as_str(), request.idle_seconds))
+        .collect::<Vec<_>>();
+    assert_eq!(idle, [("req_a1", None), ("req_a2", None)]);
+}
+
 /// [money] The optional condition changes only the stored cache witness.
 /// Once accepted, even an update without access to the transcript keeps it.
 #[test]
