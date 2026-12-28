@@ -574,6 +574,59 @@ fn starts_resume_across_pages_and_midnight() {
     }
 }
 
+/// [behaviour] In a session start, an output that answers no call is an
+/// agent's message, and the parts add up to the whole start. An output with a
+/// call id leaves the start whole, and after a compaction both are results.
+#[test]
+fn an_output_without_a_call_is_a_message_in_a_session_start() {
+    let read = |call: Option<&str>, split| {
+        let mut lines = sequence();
+        let output = |line: &str, text: &str| {
+            let mut line: Value = serde_json::from_str(line).unwrap();
+            line["type"] = json!("response_item");
+            line["payload"] = json!({"type":"function_call_output","name":"send","output":text});
+            if let Some(id) = call {
+                line["payload"]["call_id"] = json!(id);
+            }
+            line.to_string()
+        };
+        lines[6] = output(&lines[6], "Check the build");
+        let after = output(&lines[11], "Done");
+        lines.insert(12, after);
+        let record = page_record(Source::Codex, &lines, split, |_, _, _| {});
+        let whole = record.units[&10].1.clone();
+        let (items, parts) = project(&record, &whole, true);
+        assert_groups_add_up(&items, &parts);
+        for i in 0..11 {
+            assert_eq!(cell_sum(&items, i), cell_sum(&whole, i), "cell {i}");
+        }
+        let tokens = |sums: &DaySums, i: usize| -> u64 {
+            let rows = sums.types.iter().flat_map(|(_, rows)| rows);
+            rows.map(|(_, _, types)| types[i]).sum()
+        };
+        for i in 0..5 {
+            assert_eq!(tokens(&items, i), tokens(&whole, i), "type {i}");
+        }
+        (whole, items, parts)
+    };
+    let of = |parts: &[Value], origin: &str| -> Vec<Value> {
+        parts.iter().filter(|p| p[1] == origin).cloned().collect()
+    };
+    let (_, items, message) = read(None, 0);
+    assert!(row(&items, "by_agent").2[1] > 0);
+    assert!(!of(&message, "session_start").is_empty());
+    let restart = of(&message, "after_compaction");
+    assert!(restart.iter().any(|p| p[3] == "kept_tool_results"));
+
+    let (whole, items, answer) = read(Some("call"), 0);
+    assert_eq!(row(&items, "opening"), row(&whole, "opening"));
+    assert_eq!(answer, restart);
+
+    for split in [6, 7, 13] {
+        assert_eq!(read(None, split).2, message, "saved after {split}");
+    }
+}
+
 /// [behaviour] A consent change masks pending and fitted places before the
 /// next save. The day floor moves starts and the item rows together.
 #[test]
