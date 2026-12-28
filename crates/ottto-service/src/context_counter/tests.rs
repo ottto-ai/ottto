@@ -794,7 +794,10 @@ fn zero_weights_keep_presence_and_zero_length_can_have_weight() {
 
     w.tool_result_weighted(
         None,
-        [(a.clone(), 0, 3, 3, None), (b.clone(), 4, 1, 1, None)],
+        [
+            (a.clone(), 0, 3, 3, None).into(),
+            (b.clone(), 4, 1, 1, None).into(),
+        ],
         CallStatus::Ok,
         None,
         true,

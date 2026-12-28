@@ -657,8 +657,11 @@ pub(super) enum SavedItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<super::codex::Fingerprint>,
         command: String,
+        /// An earlier build's own reading of the command. Always empty.
         parsed: Vec<(String, Option<String>)>,
         output_chars: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_lines: Option<u64>,
     },
     Mcp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -930,6 +933,9 @@ pub(super) struct StoredCall {
     /// so a call open across a checkpoint splits as in one read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shares: Vec<StoredShare>,
+    /// The program and line limit of each of a shell command's shares.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    programs: Vec<(Box<str>, Option<u32>)>,
     items: Vec<SavedItem>,
     seq: u64,
 }
@@ -1115,6 +1121,9 @@ impl StoredParse {
                             )
                         })
                         .collect(),
+                    programs: (call.class.shares.iter())
+                        .filter_map(|share| Some((share.command.clone()?, share.lines)))
+                        .collect(),
                     items: call.items.clone(),
                     seq: call.seq,
                 })
@@ -1154,8 +1163,12 @@ impl StoredParse {
         let mut open_calls = BTreeMap::new();
         for call in self.open_calls {
             let mut shares = Vec::with_capacity(call.shares.len());
+            let mut programs = call.programs.into_iter();
             for (kind, part, weight, file, tool) in call.shares {
+                let (command, lines) = programs.next().unzip();
                 shares.push(CallShare {
+                    command,
+                    lines: lines.flatten(),
                     kind: kind_from_str(&kind)?,
                     part: part_from_str(&part)?,
                     weight,

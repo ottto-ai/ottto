@@ -20,13 +20,15 @@ use super::decode::{
     tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, PermissionView, Raw, Rendering,
     Visible,
 };
-use super::file::{result_key, LineSink, Source};
+use super::file::{result_key, result_rows, LineSink, Source};
 use super::window_start::claude::{answered, At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
+use crate::context_counter::files::ResultFiles;
 use crate::context_counter::{
-    CacheChange, CallStatus, Charge, HeldText, InputTypes, Key, Usage, WakeReason, Window,
+    CacheChange, CallStatus, Charge, HeldText, InputTypes, Key, ResultShare, Usage, WakeReason,
+    Window,
 };
 use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
@@ -833,13 +835,27 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let visible = Joined::counting(counting && !search);
                 let (visible, images) = content_text_and_images(block.content, rule, visible);
                 let tokens = tokens_for_chars(visible.chars());
+                let lines = Some(visible.lines());
+                // Not failed: the user turned the call down (second form: typed).
+                let rejected = permission_rejected(view.permission_decision)
+                    || view.tool_use_result.text() == Some(r#""User rejected tool use""#);
+                let allowed =
+                    labels && origin_labels && !rejected && block.is_error.bool() != Some(true);
+                let counted = window && out.counter(state, copied).is_some();
+                let mut files = Vec::new();
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
-                let cells = kinds::codex_cell(&call, &[], tokens);
+                let cells =
+                    kinds::cell_parts(&call, &[], tokens, lines, |_, share, size, first| {
+                        if counted
+                            && let Some(name) =
+                                out.file_share(share.part, share.file.as_deref(), allowed)
+                        {
+                            let file = (name, size, u64::from(first));
+                            files.push((share.part, share.command.clone(), file));
+                        }
+                    });
                 if window {
-                    // Not failed: the user turned the call down (second form: typed).
-                    let rejected = permission_rejected(view.permission_decision)
-                        || view.tool_use_result.text() == Some(r#""User rejected tool use""#);
                     // Claude Code leaves `is_error` off a result that did not fail.
                     let status = match block.is_error.bool() {
                         Some(true) if !rejected => CallStatus::Failed,
@@ -867,39 +883,34 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         (None, status)
                     };
                     if let Some(w) = out.counter(state, copied) {
-                        let allowed = labels
-                            && origin_labels
-                            && !rejected
-                            && block.is_error.bool() != Some(true);
-                        let files: Vec<_> = cells
-                            .iter()
-                            .filter(|c| c.tokens > 0)
-                            .filter_map(|c| {
-                                let name = out.file_share(c.part, c.file.as_deref(), allowed)?;
-                                Some((name, c.tokens, 1))
-                            })
-                            .collect();
-                        let result = crate::context_counter::files::ResultFiles {
-                            weight: weight.0,
-                            // An image is none of a file's text.
-                            overhead: split_weight(0, None, images.tokens, false),
-                            files,
+                        let whole = weight.tokens();
+                        // Several rows divide the step, so the text is weighed.
+                        let (weight, held) = if call.shares.iter().any(|s| s.command.is_some()) {
+                            (weight.now(), None)
+                        } else {
+                            (weight.0, Some(weight))
                         };
-                        w.tool_result_weighted(
-                            named,
-                            [(
-                                key.clone(),
-                                length,
-                                weight.0,
-                                weight.tokens(),
-                                (!result.files.is_empty()).then_some(result),
-                            )],
-                            status,
-                            hidden,
-                            false,
-                            images.count,
-                        );
-                        weight.hold(w, &key);
+                        let mut overhead = split_weight(0, None, images.tokens, false);
+                        let sizes = [length, weight];
+                        let rows = result_rows(&call, key.clone(), lines, sizes, files);
+                        let shares = rows.into_iter().map(|row| ResultShare {
+                            key: row.key,
+                            length: row.length,
+                            weight: row.weight,
+                            tokens: row.weight.saturating_mul(TEXT_HUNDREDTHS) / 100,
+                            whole,
+                            ran: row.ran,
+                            // An image is none of a file's text.
+                            files: (!row.files.is_empty()).then_some(ResultFiles {
+                                weight: row.weight,
+                                overhead: std::mem::take(&mut overhead),
+                                files: row.files,
+                            }),
+                        });
+                        w.tool_result_weighted(named, shares, status, hidden, false, images.count);
+                        if let Some(weight) = held {
+                            weight.hold(w, &key);
+                        }
                     }
                 }
                 out.result(

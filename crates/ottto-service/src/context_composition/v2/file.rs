@@ -16,7 +16,7 @@ use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::files::{count, Limit, Name, Place as FilePlace};
-use crate::context_counter::{Key, Window};
+use crate::context_counter::{Key, Ran, Window};
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
@@ -477,7 +477,8 @@ pub(super) fn result_key(
     } else if !tool.is_empty() {
         key.1 = Some(kinds::names::visible(tool, labels));
     }
-    if command.is_some() && !class.shares.is_empty() {
+    // Only a call an earlier build saved has shares without their programs.
+    if command.is_some() && class.shares.iter().any(|s| s.command.is_none()) {
         key.0 = kinds::names::combined(
             class.shares.iter().map(|s| s.part.as_str()),
             "several kinds",
@@ -490,6 +491,73 @@ pub(super) fn result_key(
     // Command names already come from the closed list, independent of labels.
     key.2 = command;
     key
+}
+
+/// One row of a call's result: its share of the length and of the split weight.
+pub(super) struct ResultRow {
+    pub(super) key: Key,
+    pub(super) length: u64,
+    pub(super) weight: u64,
+    pub(super) ran: Ran,
+    pub(super) files: Vec<(Name, u64, u64)>,
+}
+
+/// A file a share of the result shows: which row it is in, its name, its
+/// tokens and whether the result has not shown it before.
+pub(super) type SharedFile = (kinds::Part, Option<Box<str>>, (Name, u64, u64));
+
+/// The rows of one call's result, the call's own first: one for each kind of
+/// work and program of a shell command, else one.
+pub(super) fn result_rows(
+    class: &CallClass,
+    key: Key,
+    lines: Option<u64>,
+    [length, weight]: [u64; 2],
+    files: Vec<SharedFile>,
+) -> Vec<ResultRow> {
+    let row = |key, ran| ResultRow {
+        key,
+        length: 0,
+        weight: 0,
+        ran,
+        files: Vec::new(),
+    };
+    let named = |share: &kinds::CallShare| share.command.is_some();
+    if key.2.is_none() || class.shares.is_empty() || !class.shares.iter().all(named) {
+        return vec![ResultRow {
+            length,
+            weight,
+            files: files.into_iter().map(|(.., file)| file).collect(),
+            ..row(key, Ran::Call)
+        }];
+    }
+    let mut rows: Vec<ResultRow> = Vec::new();
+    let place = |rows: &[ResultRow], part: kinds::Part, command: &Option<Box<str>>| {
+        (rows.iter()).position(|row| *row.key.0 == *part.as_str() && row.key.2 == *command)
+    };
+    let weights = kinds::line_weights(&class.shares, lines);
+    let sizes = kinds::split_tokens(length, &weights).into_iter();
+    let sizes = sizes.zip(kinds::split_tokens(weight, &weights));
+    for (share, (length, weight)) in class.shares.iter().zip(sizes) {
+        let at = place(&rows, share.part, &share.command).unwrap_or_else(|| {
+            let ran = match rows.iter().any(|row| row.key.2 == share.command) {
+                _ if rows.is_empty() => Ran::Call,
+                true => Ran::Counted,
+                false => Ran::Beside,
+            };
+            let Key(_, tool, _, file_type) = key.clone();
+            let part = share.part.as_str().into();
+            rows.push(row(Key(part, tool, share.command.clone(), file_type), ran));
+            rows.len() - 1
+        });
+        rows[at].length += length;
+        rows[at].weight += weight;
+    }
+    for (part, command, file) in files {
+        let at = place(&rows, part, &command).unwrap_or(0);
+        rows[at].files.push(file);
+    }
+    rows
 }
 
 impl LineSink<'_> {

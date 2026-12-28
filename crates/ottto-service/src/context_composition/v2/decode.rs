@@ -424,6 +424,7 @@ pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {
 pub(super) struct Joined {
     chars: usize,
     parts: usize,
+    line_ends: usize,
     visible: Visible,
 }
 
@@ -437,6 +438,10 @@ pub(super) enum Visible {
     Held(Vec<Box<str>>, usize),
     /// Too long to hold, so counted on arrival.
     Counted(u64),
+}
+
+pub(super) fn line_ends(text: &str) -> usize {
+    text.bytes().filter(|&byte| byte == b'\n').count()
 }
 
 /// The estimated tokens of texts, each counted alone.
@@ -456,6 +461,11 @@ impl Joined {
             },
             ..Self::default()
         }
+    }
+
+    /// The lines of all the texts, the last of each with or without its end.
+    pub(super) fn lines(&self) -> u64 {
+        (self.line_ends + self.parts) as u64
     }
 
     /// A length with no text behind it: the whole item keeps its length.
@@ -480,6 +490,7 @@ impl Joined {
             }
         };
         self.push_chars(text.chars().count());
+        self.line_ends += line_ends(text);
         self.visible = visible.unwrap_or_default();
     }
 

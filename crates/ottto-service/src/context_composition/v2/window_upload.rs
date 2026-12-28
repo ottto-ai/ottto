@@ -62,6 +62,8 @@ pub(super) struct Hint {
     #[serde(skip)]
     large_outputs: bool,
     #[serde(skip)]
+    extra_calls: bool,
+    #[serde(skip)]
     skill_list_cut: bool,
 }
 
@@ -139,6 +141,7 @@ impl FetchedHint {
             file_reads: h.session_days_file_reads_ok,
             file_costs: h.session_days_file_costs_ok,
             large_outputs: h.session_days_large_outputs_ok,
+            extra_calls: h.session_days_extra_calls_ok,
             skill_list_cut: h.session_days_skill_list_cut_ok,
         });
         Ok(fetched)
@@ -1579,6 +1582,8 @@ pub(super) struct Receipt {
     #[serde(skip)]
     large_outputs: bool,
     #[serde(skip)]
+    extra_calls: bool,
+    #[serde(skip)]
     skill_list_cut: bool,
     #[serde(skip)]
     claude: bool,
@@ -1893,7 +1898,7 @@ impl Receipt {
             base["config_root_id"] = json!(id);
         }
         let rows = if self.by_column {
-            s.column_rows(self.large_outputs)
+            s.column_rows(self.large_outputs, self.extra_calls)
         } else {
             s.wire_rows()
         };
@@ -2290,6 +2295,7 @@ impl Projections {
                 file_reads: by_column && gate.current.file_reads,
                 file_costs: by_column && gate.current.file_costs,
                 large_outputs: by_column && gate.current.large_outputs,
+                extra_calls: by_column && gate.current.extra_calls,
                 skill_list_cut: by_column && gate.current.skill_list_cut,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,

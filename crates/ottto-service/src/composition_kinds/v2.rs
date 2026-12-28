@@ -11,15 +11,17 @@
 //!   Otherwise use the server name after unwrapping remote devices. Browser
 //!   servers themselves have a tool called `computer`.
 
+use super::names::{one_command, USUAL_LINES};
 use super::shell::{
-    classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment,
-    FROM_ROOT, SHELLS,
+    is_script_flag, join_to, shell_output, ShellClass, ShellOutput, ShellSegment, Shown, FROM_ROOT,
+    SHELLS,
 };
 use super::{
     is_memory_path, names, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem,
     Kind, LineCtx, Part, Request1, SkipReason, Surface, ToolKey, Verdict,
 };
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::path::Path;
 
 fn count(part: Part) -> Verdict {
@@ -93,6 +95,8 @@ fn read_share(path: Option<&str>, default: Part, weight: u32) -> CallShare {
         weight,
         file: path.map(Into::into),
         tool: None,
+        command: None,
+        lines: None,
     }
 }
 
@@ -103,6 +107,8 @@ fn share(part: Part, weight: u32) -> CallShare {
         weight,
         file: None,
         tool: None,
+        command: None,
+        lines: None,
     }
 }
 
@@ -118,35 +124,104 @@ fn server_share(server: &str, tool: &str, part: Part) -> CallShare {
 /// equal shares stay whole numbers.
 const SEGMENT_WEIGHT: u32 = 720_720;
 
-/// A shell command's output split evenly across its output-producing
-/// segments, and a read's share evenly across its files.
-pub(super) fn shell_shares(segments: &[ShellSegment]) -> Vec<CallShare> {
-    if segments.is_empty() {
-        // Only writes or directory changes: what it prints is errors.
-        return vec![share(Part::OtherCommands, 1)];
-    }
-    let mut shares = Vec::new();
-    for segment in segments {
-        let part = match segment.class {
-            ShellClass::Read => {
-                let files = segment.paths.len().clamp(1, 16) as u32;
-                let weight = SEGMENT_WEIGHT / files;
-                if segment.paths.is_empty() {
-                    shares.push(read_share(None, Part::ShellRead, weight));
-                }
-                for path in segment.paths.iter().take(16) {
-                    shares.push(read_share(Some(path), Part::ShellRead, weight));
-                }
-                continue;
-            }
-            ShellClass::Git => Part::Git,
-            ShellClass::Search => Part::Search,
-            ShellClass::TestsBuilds => Part::TestsBuilds,
-            ShellClass::Other => Part::OtherCommands,
+/// A shell command's output by the kind of work and the program that printed
+/// it, the main part first: the one with the largest line limit. A part's line
+/// limit is its amount, and the parts without one share the rest. Where the
+/// limits do not tell how much was printed, every part has an equal share and
+/// the programs of one kind share a row.
+pub(super) fn shell_shares(output: &ShellOutput) -> Vec<CallShare> {
+    let mut parts: Vec<&ShellSegment> = output.segments.iter().collect();
+    if !output.uneven {
+        let one = |part: &ShellSegment| part.shown.lines == Some(1);
+        let longer = parts.iter().any(|part| !one(part));
+        // One line beside others is no part of its own, unless a file is named.
+        let named = parts.iter().position(|part| part.shown.name.is_some());
+        let only = (!longer).then_some(named.unwrap_or(0));
+        let keeps = |(at, part): &(usize, &ShellSegment)| {
+            !one(part) || !part.paths.is_empty() || only == Some(*at)
         };
-        shares.push(share(part, SEGMENT_WEIGHT));
+        parts = parts
+            .into_iter()
+            .enumerate()
+            .filter(keeps)
+            .map(|(_, part)| part)
+            .collect();
+    }
+    // The first of the largest, a known program before an unknown one.
+    let main = (0..parts.len()).min_by_key(|&i| {
+        let Shown { name, lines } = parts[i].shown;
+        let unknown = name.is_none_or(|name| name == "other");
+        (Reverse(lines.unwrap_or(USUAL_LINES)), unknown)
+    });
+    let Some(main) = main else {
+        // Only writes or directory changes: what it prints is errors.
+        return vec![CallShare {
+            command: Some("other".into()),
+            ..share(Part::OtherCommands, 1)
+        }];
+    };
+    parts[..=main].rotate_right(1);
+    let mut shares: Vec<(CallShare, Shown)> = Vec::new();
+    for part in parts {
+        let shown = part.shown;
+        let lines = shown.lines.filter(|_| !output.uneven);
+        let lines = lines.map(|lines| u32::try_from(lines).unwrap_or(u32::MAX));
+        let files = part.paths.len().clamp(1, 16);
+        let weight = SEGMENT_WEIGHT / files as u32;
+        let paths = part.paths.iter().take(16).map(|path| Some(path.as_str()));
+        for path in paths.chain(part.paths.is_empty().then_some(None)) {
+            let share = match part.class {
+                ShellClass::Read => read_share(path, Part::ShellRead, weight),
+                ShellClass::Git => share(Part::Git, weight),
+                ShellClass::Search => share(Part::Search, weight),
+                ShellClass::TestsBuilds => share(Part::TestsBuilds, weight),
+                ShellClass::Other => share(Part::OtherCommands, weight),
+            };
+            shares.push((CallShare { lines, ..share }, shown));
+        }
+    }
+    let named = |part: Part, shown: Shown| {
+        if !output.uneven {
+            return shown.name.unwrap_or("other").into();
+        }
+        let same = shares.iter().filter(|(share, _)| share.part == part);
+        one_command(&same.map(|(_, shown)| *shown).collect::<Vec<_>>())
+    };
+    let names: Vec<Box<str>> = (shares.iter())
+        .map(|(share, shown)| named(share.part, *shown))
+        .collect();
+    let mut shares: Vec<CallShare> = shares
+        .into_iter()
+        .zip(names)
+        .map(|((share, _), name)| CallShare {
+            command: Some(name),
+            ..share
+        })
+        .collect();
+    // The call counts beside the skill its main program read.
+    let skill =
+        |share: &CallShare| share.part == Part::SkillFile && share.command == shares[0].command;
+    if let Some(skill) = shares.iter().position(skill) {
+        shares[..=skill].rotate_right(1);
     }
     shares
+}
+
+/// How the shares divide an output of `lines` lines.
+pub(crate) fn line_weights(shares: &[CallShare], lines: Option<u64>) -> Vec<u64> {
+    let limited = |share: &CallShare| {
+        let lines = share.lines?;
+        Some(u64::from(share.weight) * u64::from(lines))
+    };
+    let rest = lines.map_or(USUAL_LINES, |lines| {
+        let known: u64 = shares.iter().filter_map(limited).sum();
+        let open = shares.iter().filter(|share| share.lines.is_none());
+        let open: u64 = open.map(|share| u64::from(share.weight)).sum();
+        let left = lines.saturating_mul(SEGMENT_WEIGHT.into());
+        (left.saturating_sub(known) / open.max(1)).max(1)
+    });
+    let weigh = |share| limited(share).unwrap_or(u64::from(share.weight) * rest);
+    shares.iter().map(weigh).collect()
 }
 
 // -------------------------------------------------------------------------
@@ -434,7 +509,7 @@ pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
     }
     let tool = ToolKey::new(name);
     let shares = match name {
-        "Bash" => shell_shares(&classify_shell(text("command").unwrap_or(""), ctx.cwd)),
+        "Bash" => shell_shares(&shell_output(text("command").unwrap_or(""), ctx.cwd)),
         "Read" | "NotebookRead" => {
             let path = text("file_path").and_then(|path| join_to(ctx.cwd, path));
             vec![read_share(path.as_deref(), Part::FileTool, 1)]
@@ -452,14 +527,13 @@ pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
     CallClass::from_shares(tool, shares)
 }
 
-/// `claude_tool(ctx, "Bash", input)` and, when the call has a command, its
-/// window row name (`names::command_name`), from one shell pass.
+/// `claude_tool(ctx, "Bash", input)` and, when the call has a command, the
+/// name of its main part.
 pub(super) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
     let script = input.get("command").and_then(Value::as_str);
-    let (segments, shown) = classify_and_name(script.unwrap_or(""), ctx.cwd);
-    let class = CallClass::from_shares(ToolKey::new("Bash"), shell_shares(&segments));
-    let name = script.map(|_| super::names::one_command(&shown));
-    (class, name)
+    let shares = shell_shares(&shell_output(script.unwrap_or(""), ctx.cwd));
+    let name = script.and_then(|_| shares[0].command.clone());
+    (CallClass::from_shares(ToolKey::new("Bash"), shares), name)
 }
 
 pub(super) fn image(ctx: &LineCtx, call: Option<&CallClass>) -> Verdict {
@@ -589,7 +663,7 @@ fn codex_shell_call(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
         .and_then(|arguments| arguments.get("workdir"))
         .and_then(Value::as_str)
         .map(Path::new);
-    shell_shares(&classify_shell(
+    shell_shares(&shell_output(
         &shell_script(input, arguments.as_ref()),
         workdir.or(cwd),
     ))
@@ -652,7 +726,7 @@ fn codex_code_cell(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
             Some(command) => {
                 let workdir = js_string_field(args, "workdir");
                 let workdir = workdir.as_deref().map(Path::new);
-                shell_shares(&classify_shell(&command, workdir.or(cwd)))
+                shell_shares(&shell_output(&command, workdir.or(cwd)))
             }
             None => vec![share(Part::OtherCommands, 1)],
         };
@@ -725,33 +799,9 @@ pub(super) fn js_string_field(args: &str, key: &str) -> Option<String> {
 /// One inner item's shares of its cell.
 pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
     match *item {
-        InnerItem::Command {
-            cwd,
-            command,
-            parsed,
-            ..
-        } => {
+        InnerItem::Command { cwd, command, .. } => {
             let cwd = cwd.map(|cwd| cwd.strip_prefix("file://").unwrap_or(cwd));
-            let cwd = cwd.map(Path::new);
-            // Codex's own parse for reads and searches; ours when it gave up
-            // on any part (it calls `nl -ba f | sed -n ..` unknown).
-            let known = !parsed.is_empty()
-                && parsed
-                    .iter()
-                    .all(|entry| matches!(entry.kind, "read" | "search" | "list_files"));
-            if !known {
-                return shell_shares(&classify_shell(command, cwd));
-            }
-            parsed
-                .iter()
-                .map(|entry| match entry.kind {
-                    "read" => {
-                        let path = entry.path.and_then(|path| join_to(cwd, path));
-                        read_share(path.as_deref(), Part::ShellRead, 1)
-                    }
-                    _ => share(Part::Search, 1),
-                })
-                .collect()
+            shell_shares(&shell_output(command, cwd.map(Path::new)))
         }
         InnerItem::Mcp {
             server,
