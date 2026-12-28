@@ -226,33 +226,12 @@ impl Names<'_> {
 /// is not known.
 pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
     let home = crate::snapshot_sync::home_dir().ok()?;
-    let own = shows_owner(path, [home.file_name()?.to_str()?, account()?]);
+    let account = crate::owner_names::account()?;
+    let own = shows_owner(path, [home.file_name()?.to_str()?, account]);
     let library = path.split('/').next()?.eq_ignore_ascii_case("library");
     (!own && !library)
         .then(|| checked_file_path(path))
         .flatten()
-}
-
-/// The name of the account this process runs under. By the system and not by
-/// `USER`, which can be missing or another one's. An answer is kept while the
-/// process runs. Without one the system, which can be slow, is asked again
-/// after a while.
-fn account() -> Option<&'static str> {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static NAME: OnceLock<String> = OnceLock::new();
-    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
-    const ASK_AGAIN: Duration = Duration::from_secs(60);
-    if NAME.get().is_none() {
-        let mut asked = ASKED.lock().ok()?;
-        if NAME.get().is_none() && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
-            if let Some(user) = ottto_core::session_launch::launch_user() {
-                let _ = NAME.set(user.name);
-            }
-            *asked = Some(Instant::now());
-        }
-    }
-    NAME.get().map(String::as_str)
 }
 
 /// Whether one of the names stands anywhere in the path.
@@ -275,24 +254,8 @@ fn temporary(path: &Path) -> bool {
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
-    if crate::key_shapes::holds_key(path) {
+    if crate::key_shapes::holds_key(path) || crate::owner_names::in_path(path) {
         return None;
-    }
-    if let Ok(home) = crate::snapshot_sync::home_dir() {
-        let lower = path.to_lowercase();
-        let user = home
-            .file_name()
-            .and_then(|v| v.to_str())
-            .map(str::to_lowercase);
-        if user.is_some_and(|user| lower.split('/').any(|part| part == user)) {
-            return None;
-        }
-        if let Some(home) = home.to_str().filter(|v| v.len() > 1) {
-            let home = home.to_lowercase();
-            if lower.contains(&home) || lower.contains(&home.replace('/', "-")) {
-                return None;
-            }
-        }
     }
     plain_name(path)
 }

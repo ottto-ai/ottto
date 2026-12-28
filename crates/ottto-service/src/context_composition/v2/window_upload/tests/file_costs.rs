@@ -260,15 +260,17 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
     let key = format!("{}IA{}", "AK", "7Q2M".repeat(4));
     let home = crate::snapshot_sync::home_dir().unwrap();
     let user = home.file_name().unwrap().to_str().unwrap();
+    let account = crate::owner_names::account().unwrap();
     let home = home.to_str().unwrap();
     let refused = [
         format!("keys/{key}.rs"),
         format!("teams/{user}/notes.rs"),
+        format!("crews/{account}/notes.rs"),
         // No part equals the user's name: these hold the home folder's path.
         format!("copy{home}2/notes.rs"),
         format!("logs/{}2/notes.rs", home.replace('/', "-")),
     ];
-    for path in [&refused[0], &refused[1], &refused[3]] {
+    for path in [&refused[0], &refused[1], &refused[2], &refused[4]] {
         assert!(plain_name(path).is_some(), "only the last check refuses it");
     }
     let mut day = rows(1, 1);
@@ -293,11 +295,11 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
         assert!(text.contains("told.rs"));
         let row = if wide {
             json!([
-                "file", "unknown", null, null, null, "rs", null, null, null, null, 4, 1400, 0, 0,
+                "file", "unknown", null, null, null, "rs", null, null, null, null, 5, 1750, 0, 0,
                 0, 0
             ])
         } else {
-            json!([null, "rs", 4, 1400])
+            json!([null, "rs", 5, 1750])
         };
         let table = body[0]["file_reads"].as_array().unwrap();
         assert!(table.contains(&row), "{wide}");
@@ -516,6 +518,17 @@ fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
         let table = |row| columns::table(&[row]).unwrap();
         assert_eq!(cut(true), table(row("home", json!("notes/plan.md"))));
         assert_eq!(cut(false), table(row("outside", Value::Null)));
+    }
+    // A saved path with the account's name in it has no name in either case.
+    let account = crate::owner_names::account().unwrap();
+    let mut costs = Costs::default();
+    let path = Some(format!(":notes/my{account}list/plan.md").into());
+    let name = Name(Some(Place::Outside), path, Some("md".into()));
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    for home in [true, false] {
+        let cut = super::super::file_costs::cut(&costs, (true, home), 80, |_| true);
+        let table = columns::table(&[row("outside", Value::Null)]).unwrap();
+        assert_eq!(cut.unwrap(), table);
     }
     // The shorter list has no path of it.
     assert_eq!(costs.reads(), [(None, Some("md".into()), 1, 400)]);

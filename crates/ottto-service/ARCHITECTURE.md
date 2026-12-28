@@ -1847,7 +1847,7 @@ placement and the three flat lists; it does not measure visibility or imports.
   `collection_health`, `source_health`, `tracking_confirmation`, `snapshot_audit`.
 - **Local session views**: `active_sessions`, `detected_uses`, `claude_desktop`,
   `claude_session_registrations`, `internal_session`.
-- **Small shared code**: `hex`, `canonical_json`, `key_shapes`.
+- **Small shared code**: `hex`, `canonical_json`, `key_shapes`, `owner_names`.
 - **Test support** (compiled only for tests): `test_effects`, `test_isolation`, `test_scratch`,
   `retry_allocation_probe`, `retry_integrated_driver`, and the `*_tests.rs` files.
 
@@ -1998,6 +1998,9 @@ What a privacy setting removes from an upload is decided in `upload_policy.rs`, 
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
 sent. The same step leaves out a session title, label or skill with the shape of a key (`key_shapes`)
 and gives such a tool the shared hidden name, its calls added up.
+A path of a file or settings folder goes through one check for the owner's names (`owner_names`):
+the account's and the home folder's as a whole part of it, and the path of the home folder. Such a
+path goes unsent, and so does every path while the account is not known. What was counted stays.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a

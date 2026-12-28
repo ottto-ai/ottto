@@ -52,6 +52,7 @@ pub mod mcp_inventory;
 pub(crate) mod net_resilience;
 pub mod net_transition;
 pub mod otlp_relay;
+mod owner_names;
 #[cfg(unix)]
 pub(crate) mod process_guard;
 pub(crate) mod provider_calls;

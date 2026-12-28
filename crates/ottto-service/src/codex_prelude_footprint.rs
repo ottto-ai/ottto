@@ -984,7 +984,9 @@ fn sized_item(
         tokens: char_count(&String::from_utf8_lossy(bytes)),
         pct: None,
         source: Some(source.to_string()),
-        relative_path: relative_path.and_then(|path| safe_text(path, 512)),
+        relative_path: relative_path
+            .filter(|path| !crate::owner_names::in_path(path))
+            .and_then(|path| safe_text(path, 512)),
         loading_mode: "always_on".to_string(),
         file_counts: FileCounts {
             truncated_by_limit: Some(truncated),

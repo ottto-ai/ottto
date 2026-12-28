@@ -42,6 +42,26 @@ use super::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
+/// [safety] A memory file below a folder with a name of the owner keeps its size
+/// and goes by the name of its file, without its path.
+#[test]
+fn a_memory_file_path_with_a_name_of_the_owner_is_left_out() {
+    let owner = owner_names::account().unwrap();
+    let row = |path: &str| {
+        let cells = ["Project", path, "2k"].map(str::to_string);
+        let item = parse_memory_file_row(&cells).unwrap();
+        (item.name, item.relative_path, item.tokens)
+    };
+    let own = |name: &str, path: Option<&str>| (name.to_string(), path.map(str::to_string), 2000);
+    let plain = "docs/CLAUDE.md";
+    assert_eq!(row(plain), own(plain, Some(plain)));
+    assert_eq!(
+        row(&format!("team/{owner}/CLAUDE.md")),
+        own("CLAUDE.md", None)
+    );
+    assert_eq!(row(&format!("team/{owner}")), own("Memory file", None));
+}
+
 /// Every cwd a transcript names, read whole: the oracle footprint's own
 /// reader used before it took cwds from snapshot sync's read.
 fn cwd_values_from_jsonl(path: &Path) -> Vec<String> {

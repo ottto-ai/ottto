@@ -285,8 +285,9 @@ fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> 
 }
 
 /// `~` or `~/...` for a path inside `home`; None outside it or when a part
-/// of the path looks like an email address or a credential; Err for a path
-/// the receiver cannot take (not UTF-8, not printable, too long).
+/// of the path below it is a name of the owner or looks like an email address
+/// or a credential; Err for a path the receiver cannot take (not UTF-8, not
+/// printable, too long).
 fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     checked_home_label(path, home, slot_folder)
 }
@@ -314,12 +315,13 @@ pub(crate) fn checked_home_label(
     }
     let named = relative.components().any(|part| {
         let part = part.as_os_str().to_str().unwrap_or_default();
-        part.split(' ').any(|word| {
-            email_shaped(word)
-                || credential_prefix(word)
-                || crate::key_shapes::holds_key(word)
-                || (opaque_token(word) && !is_slot(word))
-        })
+        crate::owner_names::in_path(part)
+            || part.split(' ').any(|word| {
+                email_shaped(word)
+                    || credential_prefix(word)
+                    || crate::key_shapes::holds_key(word)
+                    || (opaque_token(word) && !is_slot(word))
+            })
     }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
 }

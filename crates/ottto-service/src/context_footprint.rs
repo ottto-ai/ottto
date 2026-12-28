@@ -41,6 +41,7 @@ use crate::instruction_inventory::{
 };
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
+use crate::owner_names;
 use crate::snapshot_client::{
     load_snapshot_device_credentials, ActivityHintResponse, RelayTokenAuthorizationRejected,
     SnapshotApiClient,
@@ -1676,6 +1677,14 @@ fn parse_memory_file_row(cells: &[String]) -> Option<ContextFootprintItemInput> 
     let raw_path = cells[1].trim();
     let relative_path = sanitize_relative_path(raw_path);
     let name = name_from_path_or_text(raw_path)?;
+    // A relative path is its own name. One that shows the owner goes by its file.
+    let name = if owner_names::in_path(raw_path.trim_matches('`')) {
+        let file = name.rsplit('/').next().unwrap_or_default();
+        let file = Some(file).filter(|file| !owner_names::in_path(file));
+        file.unwrap_or("Memory file").to_string()
+    } else {
+        name
+    };
     let tokens = parse_token_count(&cells[2])?;
     Some(ContextFootprintItemInput {
         origin: None,
@@ -1905,6 +1914,7 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
         || ottto_protocol::path_roots::contains_home_root(&candidate.to_ascii_lowercase())
         || candidate.contains(":/")
         || candidate.contains(":\\")
+        || owner_names::in_path(&candidate)
     {
         return None;
     }

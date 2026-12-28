@@ -783,7 +783,8 @@ pub(super) fn safe_repository_label(raw: &str) -> Option<String> {
 }
 
 /// A file name the server accepts: display-safe, relative, no `..` part. It is
-/// saved as it is and checked for the shape of a key when it is sent.
+/// saved as it is. When it is sent it is checked for the shape of a key and for
+/// the names of the owner.
 pub(super) fn safe_file_name(raw: &str) -> Option<String> {
     let text = crate::context_footprint::saved_text(raw, MAX_FILE_NAME_CHARS)?;
     let text = text.trim_end().to_string();
@@ -1306,7 +1307,8 @@ fn all_file_rows(
             non_v2 += 1;
             return None;
         }
-        let name = safe_file_name(path).filter(|_| !crate::key_shapes::holds_key(path));
+        let shown = crate::key_shapes::holds_key(path) || crate::owner_names::in_path(path);
+        let name = safe_file_name(path).filter(|_| !shown);
         unsafe_names += u64::from(name.is_none());
         name
     };
