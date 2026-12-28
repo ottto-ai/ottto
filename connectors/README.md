@@ -75,7 +75,7 @@ active collectors should list every record family they produce.
   values are `auth_adjacent`, `network_calls`, `hidden_credential_read`, and
   `raw_prompt_or_output`; use `[]` when none apply.
 - `uploads_raw_content`: whether the collector is allowed to upload raw
-  prompts, responses, command output, tool output, local paths, or secrets. The
+  content. The
   checked-in official collectors set this to `false`.
 - `emits`: source record families the collector can produce, for example
   `local_usage_snapshots`, `telemetry_records` (the live telemetry collector

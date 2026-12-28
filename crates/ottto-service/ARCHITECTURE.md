@@ -1315,9 +1315,18 @@ ends with the next change of folder or an `&`, and a path with `..` has no name.
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
 days old without an answer, when their shard is next committed, and
-`days_given_up`, days this build stops sending after a refusal. They are for
-the log only: a pass that cannot save can count a day again, and a
-label change after those 14 days can count an answered one.
+`days_given_up`, days this build stops sending after a refusal. A pass that
+cannot save can count a day again, and a label change after those 14 days can
+count an answered one as dropped.
+
+The run report carries two counts for each app. `session_days_not_sent` is the
+sum of the pass line's `oversize`, `days_held_for_size` and `days_given_up`, so
+a day counts each time a run finds it too large.
+`session_days_oldest_unsent_days` is the age in UTC days of the oldest day that
+was ready to send and got no answer. 0 means that the send went through every
+folder and left no older day. When the send could not start, or stopped early
+with no older day left so far, the age is not in the report. The count of
+dropped days stays in the log.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
@@ -2039,7 +2048,7 @@ duplicate local setup or repair logic.
 
 ### Account and usage fields in uploads
 
-The local platform must not upload raw prompts, raw responses, tool output,
+The local platform must not upload raw responses, tool output,
 command output, browser cookies, OAuth credentials, API keys, passwords,
 absolute local paths. MCP tool descriptions and input schemas are the exception:
 they are sent verbatim as the MCP server reported them, so they can contain

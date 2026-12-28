@@ -24,7 +24,7 @@ fn whole_file(env: &Env, name: &str, now: OffsetDateTime) -> PathBuf {
 // -------------------------------------------------------------------------
 
 /// The server's run-health request fields (it refuses any other).
-const SERVER_FIELDS: [&str; 21] = [
+const SERVER_FIELDS: [&str; 23] = [
     "agent_source",
     "machine_id",
     "run_date",
@@ -46,6 +46,8 @@ const SERVER_FIELDS: [&str; 21] = [
     "worker_timeouts",
     "worker_failures",
     "replay_suspect_requests",
+    "session_days_not_sent",
+    "session_days_oldest_unsent_days",
 ];
 
 fn sample_stats() -> SourceStats {
@@ -70,6 +72,16 @@ fn sample_stats() -> SourceStats {
         },
         // Suspects from re-reading whole files stay on the pass log.
         replay_suspect_reread: 11,
+        windows: BTreeMap::from(
+            [
+                ("oversize", 1),
+                ("days_held_for_size", 2),
+                ("days_given_up", 4),
+                ("days_file_reads", 8),
+            ]
+            .map(|(name, days)| (name.to_string(), days)),
+        ),
+        oldest_unsent_day_age: Some(5),
         ..Default::default()
     }
 }
@@ -120,8 +132,18 @@ fn health_body_has_exactly_the_server_fields() {
             "worker_timeouts": 0,
             "worker_failures": 1,
             "replay_suspect_requests": 7,
+            "session_days_not_sent": 7,
+            "session_days_oldest_unsent_days": 5,
         })
     );
+    // A run cut before it finished knows neither number: both are left out.
+    let started = HealthEntry::started("claude-code", completed);
+    let body = health::body(&started, day, "m", WorkerCounts::default()).unwrap();
+    assert!(body
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| !k.contains("session_days")));
     // Out-of-range counts are held at the server's bounds, never refused.
     let huge = HealthEntry {
         files_checked: u64::MAX,
@@ -131,6 +153,8 @@ fn health_body_has_exactly_the_server_fields() {
         duration_ms: u64::MAX,
         agent_resets: u64::MAX,
         replay_suspect_requests: u64::MAX,
+        session_days_not_sent: Some(u64::MAX),
+        session_days_oldest_unsent_days: Some(u64::MAX),
         ..entry.clone()
     };
     let body = health::body(&huge, day, "m", WorkerCounts::default()).unwrap();
@@ -141,6 +165,8 @@ fn health_body_has_exactly_the_server_fields() {
     assert_eq!(body["duration_ms"], 7 * 24 * 60 * 60 * 1000);
     assert_eq!(body["agent_resets"], i32::MAX);
     assert_eq!(body["replay_suspect_requests"], i32::MAX);
+    assert_eq!(body["session_days_not_sent"], i32::MAX);
+    assert_eq!(body["session_days_oldest_unsent_days"], i32::MAX);
 }
 
 #[derive(Default)]
