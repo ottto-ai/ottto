@@ -428,9 +428,22 @@ impl SnapshotAccumulator {
                 // request identity; their request index is not trustworthy.
                 if !request_id_was_new || prior_occurrence.is_some() {
                     self.claude_context_curve_identity_complete = false;
+                    if let Some(money) = money.as_mut() {
+                        money.note_identity_gap();
+                    }
                 }
             } else {
                 self.claude_context_curve_identity_complete = false;
+                // Claude Code writes its own message (a stopped or failed turn)
+                // without an id and with every counter 0: nothing to count. A
+                // missing counter or an advisor part is no such proof.
+                let empty = response.usage.is_zero()
+                    && advisor.is_empty()
+                    && response.cache_slot.prompt_tokens == Some(0)
+                    && response.cache_slot.output_tokens == Some(0);
+                if let Some(money) = money.as_mut().filter(|_| !empty) {
+                    money.note_identity_gap();
+                }
                 // An id-less response is never a compaction size. Mark the
                 // compaction it sits just before or just after for the fold's
                 // local counters; the sizes themselves are unchanged.
