@@ -1,4 +1,4 @@
-//! Names and paths that hold the shape of a key.
+//! Names and paths that stay off a footprint.
 use super::*;
 
 /// [privacy] A footprint goes without the names, paths and labels that hold the
@@ -119,4 +119,31 @@ fn a_text_is_checked_before_its_cut() {
         safe_text("notes  about it", 11).as_deref(),
         Some("notes about")
     );
+}
+
+/// [regress] One path the server refuses is left out, so its scan goes up. A cut
+/// can make one too.
+#[test]
+fn a_path_the_server_refuses_is_left_out() {
+    let cut = format!("{}/..drafts/AGENTS.md", "x".repeat(509));
+    let cut_at_a_space = format!("{}/.. drafts/AGENTS.md", "x".repeat(508));
+    for path in [
+        " ~drafts/AGENTS.md",
+        "a:/AGENTS.md",
+        "a:\\AGENTS.md",
+        "\\AGENTS.md",
+        "a/../AGENTS.md",
+        "a\\..\\AGENTS.md",
+        &cut,
+        &cut_at_a_space,
+    ] {
+        assert_eq!(safe_relative_path(path), None, "{path}");
+    }
+    for path in [
+        "..drafts/AGENTS.md",
+        "a/~drafts/AGENTS.md",
+        "a..b/AGENTS.md",
+    ] {
+        assert_eq!(safe_relative_path(path).as_deref(), Some(path));
+    }
 }
