@@ -1,6 +1,6 @@
 //! A file of the home folder that is in no repository: its name, and the paths
 //! the disk is asked about for it.
-use super::super::super::super::file::{checked_home_path, shows_owner};
+use super::super::super::super::file::checked_home_path;
 use super::other_repositories::{asked, repositories};
 use super::*;
 use crate::context_counter::files::Place;
@@ -91,23 +91,6 @@ fn a_home_path_asks_the_disk_about_no_further_path() {
     assert_eq!(all, BTreeSet::from([root.join("Library/a.md")]));
 }
 
-/// [safety] The name of the account can differ from that of its home folder.
-#[test]
-fn a_path_with_either_name_of_its_owner_is_held_back() {
-    let names = ["work", "alex"];
-    for path in [
-        "notes/alex.md",
-        "myAlexList/a.md",
-        "WORK/a.md",
-        "homework.md",
-        "notes/deep/down/alex/plan.md",
-        "notes/deep/down/work/plan.md",
-    ] {
-        assert!(shows_owner(path, names), "{path}");
-    }
-    assert!(!shows_owner("notes/plan.md", names));
-}
-
 /// [safety] The account's name is the system's, whatever `USER` says, and the
 /// home folder can have another one. Each setting has a process of its own.
 #[test]
@@ -130,8 +113,9 @@ fn neither_name_of_the_owner_goes_out_whatever_user_says() {
         }
         return;
     }
-    let account = ottto_core::session_launch::launch_user().unwrap().name;
-    for name in [account.as_str(), "homeofwork"] {
+    let user = ottto_core::session_launch::launch_user().unwrap();
+    let system_home = user.home.file_name().unwrap().to_str().unwrap();
+    for name in [user.name.as_str(), "homeofwork", system_home] {
         for name in [name.to_string(), name.to_uppercase()] {
             for path in [
                 format!("{name}/plan.md"),
