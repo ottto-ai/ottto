@@ -1266,7 +1266,16 @@ checkout, its main one, its own git folder or the shared one belongs to another
 account than the service, and where the name or path may not go out. In a session
 without a repository it stays `outside` too. A day keeps a named one as `outside`
 with the three texts in the path's cell, colons between: a version without this
-place refuses that text as a path and counts the file by type. Reads
+place refuses that text as a path and counts the file by type.
+A file in no repository has its path from the home folder on, in a session with
+or without a repository. It is a real file, every folder above it is a real
+folder, none of them a checkout, and it is on the home folder's disk: the walk
+that looks for a repository proves this, and no further path is asked. It stays
+`outside` when the first folder is `Library`, when the name of the home folder
+stands anywhere in the path, and when the path may not go out. A day keeps the
+path after a colon, which a version without this place refuses too. It is sent
+as `home` when the hint's `session_days_home_files_ok` is true, else in the
+group `outside` with its cost. Reads
 and size belong to the request before the result. The input counts follow
 the charge through the prompt: a result's text earns each of its files the
 increase in a rounded-down share per paying day and model. An image, or a
