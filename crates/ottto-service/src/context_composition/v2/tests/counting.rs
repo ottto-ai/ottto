@@ -1,6 +1,7 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+mod codex_parents;
 mod compressed;
 mod connectors;
 mod deleted_folders;

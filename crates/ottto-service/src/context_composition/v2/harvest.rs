@@ -2137,6 +2137,7 @@ pub(super) mod tests {
         static FAIL_SCOPE_COMMIT: Cell<bool> = const { Cell::new(false) };
         static CUT_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        pub(in super::super) static CUT_AFTER_FILES: Cell<Option<u64>> = const { Cell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
         static AFTER_FIRST_SCOPE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static GROW: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };

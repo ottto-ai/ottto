@@ -32,6 +32,21 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::path::Path;
 
+/// A scheduling hint from the outer header of an inherited rollout.
+pub(super) fn fork(row: &Value) -> Option<(String, i64)> {
+    let meta = &row["payload"];
+    meta["subagent_history_start_ordinal"]
+        .as_u64()
+        .filter(|n| *n > 0)?;
+    let parent = meta["forked_from_id"].as_str()?;
+    let stamp = time::OffsetDateTime::parse(
+        row["timestamp"].as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    Some((parent.to_ascii_lowercase(), line_timestamp_ms(stamp)?))
+}
+
 /// Session identity and copied-history mode from the first `session_meta`
 /// record (as the session sink reads it).
 pub(super) struct HeadIdentity {

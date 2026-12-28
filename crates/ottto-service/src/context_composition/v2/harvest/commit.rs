@@ -39,6 +39,8 @@ struct Work {
     /// A full read's granted end: bytes appended after the grant wait for
     /// the next run, so the repair budget is never exceeded.
     reserved: Option<u64>,
+    fork: Option<(String, i64)>,
+    parent_due: bool,
 }
 
 impl Work {
@@ -48,6 +50,8 @@ impl Work {
             found,
             mode,
             reserved: None,
+            fork: None,
+            parent_due: false,
         }
     }
 }
@@ -722,7 +726,7 @@ pub(super) fn run_source_inner(
 
     // Scope every file that will be read.
     let mut scoped = Vec::with_capacity(work.len());
-    for item in work {
+    for mut item in work {
         let Some(pin) = index.files.get(&item.key) else {
             continue;
         };
@@ -730,20 +734,23 @@ pub(super) fn run_source_inner(
             scoped.push(item);
             continue;
         }
-        let cwds = match head_cwds(&item.found.path, run.deadline) {
-            Ok((cwds, bytes)) => {
-                stats.bytes_head += bytes;
-                cwds
-            }
-            Err(error) => {
-                item.found.read_error(&mut stats, &error);
-                if item.found.history.is_some() {
-                    stats.count("history_files_skipped", 1);
+        let fork = (source == Source::Codex && index.gate.counting() && pin.start == 0)
+            .then_some(&mut item.fork);
+        let cwds =
+            match super::super::file::scan_folders(&item.found.path, run.deadline, false, fork) {
+                Ok((cwds, bytes)) => {
+                    stats.bytes_head += bytes;
+                    cwds
                 }
-                stats.scan_errors += 1;
-                continue;
-            }
-        };
+                Err(error) => {
+                    item.found.read_error(&mut stats, &error);
+                    if item.found.history.is_some() {
+                        stats.count("history_files_skipped", 1);
+                    }
+                    stats.scan_errors += 1;
+                    continue;
+                }
+            };
         let scoping = find_scope(run.resolver, &mut index, &cwds, today);
         let Some(pin) = index.files.get_mut(&item.key) else {
             continue;
@@ -1091,7 +1098,17 @@ fn process_scope(
     };
     let generation = scope.generation.max(highest_generation(&path)) + 1;
     let mut groups: BTreeMap<u16, Vec<Work>> = BTreeMap::new();
-    for item in items.drain(..) {
+    // Only a newly scoped child can promote a parent, and only among
+    // the files already due in this scope.
+    let parents: BTreeSet<_> = items
+        .iter()
+        .filter_map(|item| item.fork.as_ref().map(|(id, _)| id.clone()))
+        .collect();
+    for mut item in items.drain(..) {
+        item.parent_due = !parents.is_empty()
+            && item.mode == Mode::Forward
+            && crate::snapshots::codex_rollout_thread_id(&item.found.path)
+                .is_some_and(|id| parents.contains(&id));
         groups.entry(shard_id(&item.key)).or_default().push(item);
     }
     // The shards read now are checked before anything is read. An untouched
@@ -1111,8 +1128,11 @@ fn process_scope(
     // Changed shards as saved, for this pass's send.
     let mut saved = Vec::new();
     let mut ack = None;
-    let mut groups = groups.into_iter();
-    for (id, mut items) in groups.by_ref() {
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    if !parents.is_empty() {
+        groups.sort_by_key(|(_, items)| !items.iter().any(|item| item.parent_due));
+    }
+    for (id, mut items) in groups {
         if stats.cut || Instant::now() >= run.deadline {
             stats.cut = true;
             break;
@@ -1141,13 +1161,19 @@ fn process_scope(
                     .get(&item.key)
                     .map_or(item.found.birth, |checkpoint| checkpoint.created)
             };
-            created(a)
-                .cmp(&created(b))
+            b.parent_due
+                .cmp(&a.parent_due)
+                .then_with(|| created(a).cmp(&created(b)))
                 .then_with(|| a.found.path.cmp(&b.found.path))
         });
         let mut read_files: Vec<(String, Checkpoint)> = Vec::new();
         let mut failed_reads = BTreeSet::new();
         for mut item in items {
+            #[cfg(test)]
+            if tests::CUT_AFTER_FILES.get() == Some(stats.files_read) {
+                stats.cut = true;
+                break;
+            }
             if Instant::now() >= run.deadline {
                 stats.cut = true;
                 break;

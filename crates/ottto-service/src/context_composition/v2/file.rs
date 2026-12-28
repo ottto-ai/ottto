@@ -1037,11 +1037,27 @@ pub(super) fn head_folders(
     deadline: Instant,
     first: bool,
 ) -> std::io::Result<(Vec<String>, u64)> {
+    scan_folders(path, deadline, first, None)
+}
+
+/// Only the outer metadata can describe a fork. Later records can belong
+/// to the copied conversation.
+pub(super) fn scan_folders(
+    path: &Path,
+    deadline: Instant,
+    first: bool,
+    mut fork: Option<&mut Option<(String, i64)>>,
+) -> std::io::Result<(Vec<String>, u64)> {
     let mut cwds: Vec<String> = Vec::new();
     let bytes = head_scan(path, Some(deadline), HEAD_BYTES, |text| {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return true;
         };
+        if value["type"] == "session_meta"
+            && let Some(slot) = fork.take()
+        {
+            *slot = codex::fork(&value);
+        }
         let cwd = value
             .get("cwd")
             .or_else(|| value.get("payload").and_then(|payload| payload.get("cwd")))
