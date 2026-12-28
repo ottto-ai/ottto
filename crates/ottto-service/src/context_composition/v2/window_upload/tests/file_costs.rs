@@ -20,7 +20,7 @@ fn parent() -> Parent {
 }
 
 fn send(record: &Record, sums: &DaySums, wide: bool, reads: bool, hidden: bool) -> Value {
-    let mut receipt = Receipt {
+    let receipt = Receipt {
         revision: 7,
         by_column: true,
         instruction_paths: true,
@@ -29,6 +29,10 @@ fn send(record: &Record, sums: &DaySums, wide: bool, reads: bool, hidden: bool) 
         withheld: hidden,
         ..Default::default()
     };
+    sent(receipt, record, sums)
+}
+
+fn sent(mut receipt: Receipt, record: &Record, sums: &DaySums) -> Value {
     let mut scope = info();
     scope.identity.repository_hash = Some("a".repeat(64));
     receipt.freeze(record, sums, KEY, &scope).unwrap();
@@ -515,6 +519,54 @@ fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
     }
     // The shorter list has no path of it.
     assert_eq!(costs.reads(), [(None, Some("md".into()), 1, 400)]);
+}
+
+/// [safety] No part of a home folder path leaves without the server's yes, or
+/// while names are off, also when they were on as the file was read.
+#[test]
+fn no_part_of_a_home_folder_path_leaves_without_both_yeses() {
+    let (index, mut state) = enabled();
+    let record = &mut state.counts[0];
+    request_with_input(record.window.as_mut().unwrap(), 1);
+    finish(std::slice::from_mut(record), 7, false);
+    let mut costs = Costs::default();
+    let path = Some(":private/plan.md".into());
+    let name = Name(Some(Place::Outside), path, Some("md".into()));
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    record.units.get_mut(&10).unwrap().1.file_costs = Some(costs);
+    let body = |record: &Record, home_files, withheld| {
+        let receipt = Receipt {
+            revision: 7,
+            by_column: true,
+            instruction_paths: true,
+            file_costs: true,
+            file_reads: true,
+            home_files,
+            withheld,
+            ..Default::default()
+        };
+        sent(receipt, record, &record.units[&10].1)
+    };
+    let shows = |sent: &Value| {
+        let text = sent.to_string();
+        ["private", "plan"].map(|part| text.contains(part))
+    };
+    assert_eq!(shows(&body(record, true, false)), [true, true]);
+    let without = body(record, false, false);
+    assert_eq!(shows(&without), [false, false]);
+    assert_eq!(without[0]["file_reads"][0][1], "outside");
+
+    // Names turned off after the file was read: nothing of it is kept either,
+    // and the server's yes changes nothing.
+    let mut off = index.gate.clone();
+    off.current.labels_on_since = None;
+    assert!(record.apply_labels(&off));
+    assert_eq!(shows(&json!(record)), [false, false]);
+    for home_files in [true, false] {
+        let hidden = body(record, home_files, true);
+        assert_eq!(shows(&hidden), [false, false]);
+        assert_eq!(hidden[0]["file_reads"], json!([[null, "md", 1, 400]]));
+    }
 }
 
 /// [cap] The name of a home folder file that has no space goes back to the
