@@ -37,11 +37,6 @@ pub fn contains_home_root(lowered: &str) -> bool {
     lowered.contains(users()) || lowered.contains(home())
 }
 
-/// Whether already lower-cased text starts with either forward-slash home root.
-pub fn starts_with_home_root(lowered: &str) -> bool {
-    lowered.starts_with(users()) || lowered.starts_with(home())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,11 +64,6 @@ mod tests {
             assert_eq!(
                 contains_home_root(text),
                 text.contains("/users/") || text.contains("/home/"),
-                "{text}"
-            );
-            assert_eq!(
-                starts_with_home_root(text),
-                text.starts_with("/users/") || text.starts_with("/home/"),
                 "{text}"
             );
         }

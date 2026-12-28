@@ -4976,6 +4976,7 @@ fn is_safe_backend_text_without_email_guard(value: &str) -> bool {
         "\\users\\",
         path_roots::home(),
         "\\home\\",
+        "/volumes/",
         "/.codex",
         "\\.codex",
         "/.claude",
@@ -6644,6 +6645,12 @@ mod tests {
         let decoded: AgentStatusDiagnostic =
             serde_json::from_value(serde_json::to_value(upload).unwrap()).unwrap();
         assert_eq!(decoded, current);
+    }
+
+    #[test]
+    fn backend_text_rejects_a_path_on_another_disk() {
+        assert!(!is_safe_backend_text("cannot read /Volumes/Work/plan.md"));
+        assert!(is_safe_backend_text("cannot list volumes"));
     }
 
     #[test]
