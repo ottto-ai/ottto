@@ -1615,6 +1615,10 @@ fn a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository() {
     let link = links.join(repo.file_name().unwrap());
     std::os::unix::fs::symlink(&repo, &link).unwrap();
     assert_eq!(workspace_label(&link), label);
+    let account = ottto_core::session_launch::launch_user().unwrap().home;
+    let link = links.join(account.file_name().unwrap());
+    std::os::unix::fs::symlink(&account, &link).unwrap();
+    assert_eq!(workspace_label(&link), label);
     for folder in [&repo, &inside] {
         let found = resolve_repository_identity(folder, true);
         assert_eq!(

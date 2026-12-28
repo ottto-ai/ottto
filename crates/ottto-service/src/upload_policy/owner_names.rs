@@ -16,9 +16,10 @@ pub(crate) fn stays_local(path: &str) -> bool {
 
 /// Whether a path shows the owner. Also true while the account is not known.
 pub(crate) fn in_path(path: &str) -> bool {
-    user().is_none_or(|user| {
+    owner().is_none_or(|owner| {
         let home = crate::snapshot_sync::home_dir();
-        shows(path, &user.name, home.as_ref().unwrap_or(&user.home))
+        let home = home.as_ref().unwrap_or(&owner.user.home);
+        shows(path, &owner.user.name, home)
     })
 }
 
@@ -46,64 +47,75 @@ fn shows(path: &str, account: &str, home: &Path) -> bool {
 /// goes out: its own name is a person's. With `None` it goes without a name.
 pub(crate) const HOME_LABEL: Option<&str> = Some("Home folder");
 
-/// The name a folder goes by. One inside a home folder keeps its own.
+/// The name a folder goes by. One inside a home folder keeps its own. The disk
+/// is asked only about a folder with a name of the owner: it can be a link.
 pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
-    if is_home(folder) {
-        return HOME_LABEL;
+    let name = folder.file_name()?.to_str()?;
+    let at_home = is_home(folder)
+        || (names_owner(name) && folder.canonicalize().is_ok_and(|real| is_home(&real)));
+    if at_home {
+        HOME_LABEL
+    } else {
+        Some(name)
     }
-    folder.file_name()?.to_str()
 }
 
-/// Whether a folder is the home folder of this process or of any account. The
-/// disk is asked only about a folder that has a name of the owner.
+/// Whether a name is the account's or a home folder's. Also true while the
+/// account is not known.
+fn names_owner(name: &str) -> bool {
+    owner().is_none_or(|owner| {
+        shows(name, &owner.user.name, &owner.user.home)
+            || own_homes().any(|home| shows(name, &owner.user.name, &home))
+    })
+}
+
+/// Whether a folder is the home folder of this process or of any account, by
+/// its path alone.
 pub(crate) fn is_home(folder: &Path) -> bool {
     use ottto_protocol::path_roots::{home, users};
-    let is_home = |folder: &Path| {
-        let (folder, on_disk) = places(folder);
-        let of_account = |place: &Path| {
-            let root = place.parent();
-            [users(), home()]
-                .iter()
-                .any(|top| root == Some(Path::new(top)))
-                && !place.ends_with("shared")
-        };
-        of_account(&folder)
-            || on_disk.as_deref().is_some_and(of_account)
-            || own_homes().any(|own| places(&own).0 == folder)
+    let (folder, on_disk) = places(folder);
+    let of_account = |place: &Path| {
+        let root = place.parent();
+        let in_users = [users(), home()]
+            .iter()
+            .any(|top| root == Some(Path::new(top)));
+        in_users && place.file_name().is_some_and(|name| name != "shared")
     };
-    let name = folder.file_name().and_then(|name| name.to_str());
-    is_home(folder)
-        || (name.is_some_and(in_path) && folder.canonicalize().is_ok_and(|real| is_home(&real)))
+    of_account(&folder)
+        || on_disk.as_deref().is_some_and(of_account)
+        || own_homes().any(|own| places(&own).0 == folder)
 }
 
-/// The home folder this process was given and the one of its account, each as
-/// it is written and as it is on the disk.
+/// The home folder this process was given and those of its account.
 fn own_homes() -> impl Iterator<Item = PathBuf> {
-    let homes = [
-        crate::snapshot_sync::home_dir().ok(),
-        user().map(|user| user.home.clone()),
-    ];
-    let homes = homes.into_iter().flatten();
-    homes
-        .filter(|home| home.parent().is_some())
-        .flat_map(|home| [home.canonicalize().ok(), Some(home)])
-        .flatten()
+    let given = crate::snapshot_sync::home_dir().ok();
+    let homes = owner().map_or(&[][..], |owner| &owner.homes);
+    let homes = given.into_iter().chain(homes.iter().cloned());
+    homes.filter(|home| home.parent().is_some())
 }
 
-/// A name saved with a repository's id, as it goes out. The repository of a home
-/// folder is known by its id, also when it is no longer there.
+/// A saved name of a folder as it goes out. None goes while the account is not
+/// known.
+pub(crate) fn saved_name(saved: Option<String>, home: bool) -> Option<String> {
+    owner()?;
+    if home {
+        saved.and(HOME_LABEL.map(str::to_string))
+    } else {
+        saved
+    }
+}
+
+/// `saved_name` for a repository's. One in a home folder is known by its id, also
+/// when it is no longer there.
 pub(crate) fn repository_name(saved: Option<String>, hash: Option<&str>) -> Option<String> {
-    saved.and_then(|saved| match hash.is_some_and(is_home_repository) {
-        true => HOME_LABEL.map(str::to_string),
-        false => Some(saved),
-    })
-}
-
-fn is_home_repository(hash: &str) -> bool {
-    own_homes().any(|home| {
-        let git = home.join(".git");
-        crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
-    })
+    let of_home = |hash: &str| {
+        own_homes().any(|home| {
+            let git = home.join(".git");
+            crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
+        })
+    };
+    let home = saved.is_some() && hash.is_some_and(of_home);
+    saved_name(saved, home)
 }
 
 /// A folder in lower case, as the disk compares it, without the system's own
@@ -123,29 +135,47 @@ pub(crate) fn places(folder: &Path) -> (PathBuf, Option<PathBuf>) {
 
 /// The name of the account this process runs under, when the system tells it.
 pub(crate) fn account() -> Option<&'static str> {
-    user().map(|user| user.name.as_str())
+    owner().map(|owner| owner.user.name.as_str())
+}
+
+struct Owner {
+    user: LaunchUser,
+    /// The account's home folder as it is written, and it and the one this
+    /// process was given as they are on the disk.
+    homes: Vec<PathBuf>,
+}
+
+impl Owner {
+    fn ask() -> Option<Self> {
+        let user = launch_user()?;
+        let given = crate::snapshot_sync::home_dir().ok();
+        let mut homes = vec![user.home.clone()];
+        homes.extend(user.home.canonicalize().ok());
+        homes.extend(given.and_then(|given| given.canonicalize().ok()));
+        Some(Self { user, homes })
+    }
 }
 
 /// The account by the system and not by `USER`, which can be missing or another
-/// one's. The system, which can be slow, is asked in a thread of its own, once
-/// at a time. Nobody waits longer than a moment, and without an answer it is
-/// asked again after a while.
-fn user() -> Option<&'static LaunchUser> {
-    static USER: OnceLock<LaunchUser> = OnceLock::new();
+/// one's. The system and the disk, which can be slow, are asked in a thread of
+/// its own, once at a time. Nobody waits longer than a moment, and without an
+/// answer they are asked again after a while.
+fn owner() -> Option<&'static Owner> {
+    static OWNER: OnceLock<Owner> = OnceLock::new();
     static ASKED: Mutex<Option<(Instant, Receiver<()>)>> = Mutex::new(None);
     const LONGEST_WAIT: Duration = Duration::from_secs(2);
     const ASK_AGAIN: Duration = Duration::from_secs(60);
-    if USER.get().is_none() {
+    if OWNER.get().is_none() {
         let mut asked = ASKED.lock().ok()?;
         let ask = asked.as_ref().is_none_or(|(at, answer)| {
             at.elapsed() >= ASK_AGAIN && answer.try_recv() != Err(TryRecvError::Empty)
         });
-        if USER.get().is_none() && ask {
+        if OWNER.get().is_none() && ask {
             let (done, answer) = channel();
             // Without a thread there is no answer, as when the system has none.
             let _ = std::thread::Builder::new().spawn(move || {
-                if let Some(user) = launch_user() {
-                    let _ = USER.set(user);
+                if let Some(owner) = Owner::ask() {
+                    let _ = OWNER.set(owner);
                 }
                 let _ = done.send(());
             });
@@ -153,7 +183,7 @@ fn user() -> Option<&'static LaunchUser> {
             *asked = Some((Instant::now(), answer));
         }
     }
-    USER.get()
+    OWNER.get()
 }
 
 #[cfg(test)]
@@ -221,7 +251,9 @@ mod tests {
         ] {
             assert_eq!(folder_name(Path::new(&folder)), Some(name), "{folder}");
         }
-        assert!(!is_home(Path::new("")) && !is_home(Path::new("/")));
+        for folder in ["", "/", &format!("{users}..")] {
+            assert!(!is_home(Path::new(folder)), "{folder}");
+        }
     }
 
     /// [safety] `USER` is not asked, and a missing `HOME` hides nothing else.
