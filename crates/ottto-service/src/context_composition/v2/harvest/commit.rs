@@ -1156,6 +1156,7 @@ fn process_scope(
     // Changed shards as saved, for this pass's send.
     let mut saved = Vec::new();
     let mut ack = None;
+    let mut dropped = 0;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -1305,10 +1306,10 @@ fn process_scope(
                 let (receipts, _) =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
                 let counts = &mut checkpoint.parse.counts;
-                let unsent = index.gate.clear(counts, receipts, caught_up);
-                if unsent > 0 {
-                    stats.count("days_dropped_unsent", unsent);
-                }
+                dropped += index
+                    .gate
+                    .dropped_unsent(counts, receipts, stats.upload_start);
+                index.gate.clear(counts, receipts, caught_up);
             }
             let can_settle = || {
                 if pin.restart_at_end || failed_reads.contains(key) {
@@ -1424,6 +1425,10 @@ fn process_scope(
         }
     }
     stats.scopes_committed += 1;
+    // Only now are those days gone: a folder that could not be saved keeps them.
+    if dropped > 0 {
+        stats.count("days_dropped_unsent", dropped);
+    }
     scope.clean_shards(&path);
     index.quarantined_scopes.remove(scope_id);
     for (key, pin) in updates {

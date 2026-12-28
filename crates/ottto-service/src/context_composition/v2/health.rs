@@ -79,6 +79,13 @@ pub(super) struct HealthEntry {
     /// an old time (`replay`). Suspects found while re-reading a file whole
     /// stay on the pass log: a re-read of old history is not a new event.
     pub(super) replay_suspect_requests: u64,
+    /// Session days held for their size, given up after refusals, or dropped
+    /// for their age without an answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) session_days_not_sent: Option<u64>,
+    /// Age in UTC days of the oldest session day still waiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) session_days_oldest_unsent_days: Option<u64>,
 }
 
 impl HealthEntry {
@@ -118,6 +125,13 @@ impl HealthEntry {
             agent_resets: stats.agent_resets,
             checkpoint_restarts: stats.checkpoint_restarts,
             replay_suspect_requests: stats.lines.replay_suspect_requests,
+            session_days_not_sent: Some(
+                ["days_held_for_size", "days_given_up", "days_dropped_unsent"]
+                    .iter()
+                    .filter_map(|name| stats.windows.get(*name))
+                    .sum::<usize>() as u64,
+            ),
+            session_days_oldest_unsent_days: stats.oldest_unsent_day_age.map(u64::from),
         }
     }
 }
@@ -221,7 +235,7 @@ pub(super) fn body(
         .ok()?
         .format(&Rfc3339)
         .ok()?;
-    Some(json!({
+    let mut body = json!({
         "agent_source": entry.agent_source,
         "machine_id": machine_id,
         "run_date": super::super::measure::date_ymd(run_date),
@@ -243,7 +257,20 @@ pub(super) fn body(
         "worker_timeouts": worker.timeouts.min(MAX_INT),
         "worker_failures": worker.failures.min(MAX_INT),
         "replay_suspect_requests": entry.replay_suspect_requests.min(MAX_INT),
-    }))
+    });
+    // A number the run does not know is left out.
+    for (name, days) in [
+        ("session_days_not_sent", entry.session_days_not_sent),
+        (
+            "session_days_oldest_unsent_days",
+            entry.session_days_oldest_unsent_days,
+        ),
+    ] {
+        if let Some(days) = days {
+            body[name] = json!(days.min(MAX_INT));
+        }
+    }
+    Some(body)
 }
 
 pub(super) trait HealthPoster {

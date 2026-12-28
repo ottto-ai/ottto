@@ -2,6 +2,7 @@
 mod columns;
 mod file_costs;
 mod skills_cache;
+mod unsent;
 use skills_cache::{project_key, projected_sums};
 
 use super::aggregate::{day_of, Day};
@@ -164,6 +165,9 @@ pub(super) struct Gate {
     erased_through: BTreeMap<String, u64>,
     erased_all_through: u64,
     checked_at: i64,
+    // The day of the last answer before this pass, in days since 1970.
+    #[serde(skip)]
+    answered_before: i32,
     #[serde(skip)]
     fresh_hint: bool,
     #[serde(skip)]
@@ -949,9 +953,12 @@ impl Gate {
     fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
         self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
+        let settings = fetched.settings.as_ref();
+        self.answered_before =
+            self.day(settings.map_or(&self.current.destination, |h| &h.destination));
         // Only a fresh hint caps the saved mark. An unknown or unreadable mark
         // counts as the cap.
-        let limit = (fetched.settings.as_ref()).map_or(i64::MAX, |h| clock_limit(h.at));
+        let limit = settings.map_or(i64::MAX, |h| clock_limit(h.at));
         let bound = now.max(match sample {
             ClockSample::Known(mark) => mark.min(limit),
             ClockSample::Unknown | ClockSample::Unreadable => limit,
@@ -1025,6 +1032,11 @@ impl Gate {
     fn day(&self, dest: &str) -> i32 {
         (self.latest.get(dest).copied().unwrap_or_default() / 86_400_000_000_000) as i32
     }
+}
+
+/// Session days count from 1970, an account's start is a Julian day.
+fn day_from_1970(day: Day) -> i32 {
+    day.saturating_sub(OffsetDateTime::UNIX_EPOCH.date().to_julian_day())
 }
 
 fn day_start(day: Day) -> i128 {
@@ -1633,9 +1645,7 @@ impl Gate {
         )
     }
 
-    /// Returns the days dropped because they grew too old before an answer.
-    pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) -> usize {
-        let mut unsent = 0;
+    pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
         for r in records {
             // Request days never decrease. A pending reply can still credit
             // the latest day on measurement or cold close, even at EOF.
@@ -1652,7 +1662,6 @@ impl Gate {
                     .is_some_and(|a| a.answered && a.revision == *revision);
                 // Too old for the server. The floor stays: it would move late credit.
                 if day + super::SESSION_DAYS <= today {
-                    unsent += usize::from(!confirmed);
                     return false;
                 }
                 if confirmed && day < today && (caught_up || latest > Some(day)) {
@@ -1668,7 +1677,6 @@ impl Gate {
             }
             r.starts.retain(r.window.as_deref(), &r.units);
         }
-        unsent
     }
 }
 
@@ -2503,10 +2511,8 @@ impl Sender<'_> {
         if ack.windows.values().any(|a| a.legacy.is_some()) {
             stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
         }
-        // Session days count from 1970, the start is a Julian day.
-        let epoch = OffsetDateTime::UNIX_EPOCH.date().to_julian_day();
         let mut staged = Projections {
-            first_day: self.start.map(|first| first.saturating_sub(epoch)),
+            first_day: self.start.map(day_from_1970),
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
@@ -2789,6 +2795,9 @@ pub(super) fn send(
         "units": []
     });
     let overhead = body.to_string().len();
+    let today = gate.day(&gate.current.destination);
+    let mut oldest = 0;
+    stats.oldest_unsent_day_age = Some(oldest);
     for id in index.owed_windows.clone() {
         if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
             continue;
@@ -2946,8 +2955,13 @@ pub(super) fn send(
             let receipt = &delivery.ack.windows[key];
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);
+                if receipt.invalid_build.is_none() {
+                    let day = key.rsplit('/').next()?.parse().ok()?;
+                    oldest = oldest.max(today.saturating_sub(day).max(0) as u32);
+                }
             }
         }
+        stats.oldest_unsent_day_age = Some(oldest);
         if delivery.dirty {
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
