@@ -257,13 +257,10 @@ impl RepositoryIdentity {
         self.repository_hash.is_some()
     }
 
-    /// A saved identity as it goes out: a repository in the home folder has the
-    /// name of any home folder, whatever name was saved with it.
+    /// A saved identity as it goes out.
     pub(crate) fn with_home_label(mut self) -> Self {
-        let home = (self.repository_hash.as_deref()).is_some_and(owner_names::is_home_repository);
-        if home && self.repository_label.is_some() {
-            self.repository_label = owner_names::HOME_LABEL.map(str::to_string);
-        }
+        let hash = self.repository_hash.as_deref();
+        self.repository_label = owner_names::repository_name(self.repository_label.take(), hash);
         self
     }
 }

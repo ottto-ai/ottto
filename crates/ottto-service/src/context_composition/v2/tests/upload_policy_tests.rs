@@ -62,16 +62,29 @@ fn a_saved_scope_of_the_home_folder_goes_by_one_name() {
     scope.info.identity.workspace_label = Some("alex".into());
     let other = super::details::payload(&scope, true, true);
     assert_eq!(other["workspace_label"], "alex");
-    let home = crate::snapshot_sync::home_dir().unwrap();
+    let home = ottto_core::session_launch::launch_user().unwrap().home;
     scope.info.workspace_path = home.to_str().unwrap().into();
+    let label = json!(crate::upload_policy::owner_names::HOME_LABEL);
     let mut expected = other;
-    expected["workspace_label"] = json!(crate::upload_policy::owner_names::HOME_LABEL);
+    expected["workspace_label"] = label.clone();
     assert_eq!(super::details::payload(&scope, true, true), expected);
-    // A repository of another folder keeps its name.
-    scope.info.identity.repository_label = Some("tools".into());
-    scope.info.identity.repository_hash = Some("a".repeat(64));
-    let sent = super::details::payload(&scope, true, true);
-    assert_eq!(sent["repository_label"], "tools");
+    // As a repository it is known by its folder or by its id.
+    let git = home.canonicalize().unwrap().join(".git");
+    let own = crate::context_footprint::sha256_hex(&[git.to_str().unwrap()]);
+    let another = "a".repeat(64);
+    let elsewhere = home.join("tools");
+    for (folder, hash, expected) in [
+        (&home, &another, &label),
+        (&elsewhere, &own, &label),
+        (&elsewhere, &another, &json!("alex")),
+    ] {
+        scope.info.workspace_path = folder.to_str().unwrap().into();
+        scope.info.identity.repository_label = Some("alex".into());
+        scope.info.identity.repository_hash = Some(hash.clone());
+        let sent = super::details::payload(&scope, true, true);
+        assert_eq!(&sent["repository_label"], expected);
+        assert_eq!(&sent["workspace_label"], expected);
+    }
 }
 
 /// [safety] A saved file whose path has a name of the owner stays off the list.

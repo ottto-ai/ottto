@@ -23,3 +23,25 @@ fn a_folder_with_a_name_of_the_owner_is_listed_without_its_path() {
     assert_eq!(own.stores[0].notes, plain.stores[0].notes);
     assert_eq!(own.coverage.skipped, vec![]);
 }
+
+/// [safety] A repository's name kept from an earlier upload goes out as the home
+/// folder's when its id is that of the home folder.
+#[test]
+fn a_kept_name_of_the_home_folder_goes_by_one_name() {
+    let home = ottto_core::session_launch::launch_user().unwrap().home;
+    let git = home.canonicalize().unwrap().join(".git");
+    let own = sha256_hex(&[git.to_str().unwrap()]);
+    let sent = |repository_hash: String| {
+        let kept = LedgerBinding {
+            repository_hash,
+            display_name: Some("alex".to_string()),
+            roots: Vec::new(),
+        };
+        let ledger = BTreeMap::from([("store".to_string(), kept)]);
+        let bound = merge_bindings(&["store".to_string()], &BTreeMap::new(), &ledger, true);
+        bound[0].as_ref().unwrap().display_name.clone()
+    };
+    let label = crate::upload_policy::owner_names::HOME_LABEL;
+    assert_eq!(sent(own).as_deref(), label);
+    assert_eq!(sent("f".repeat(64)).as_deref(), Some("alex"));
+}

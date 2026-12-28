@@ -1609,6 +1609,12 @@ fn a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository() {
     assert_eq!(workspace_label(&inside).as_deref(), Some("backend"));
     let git = repo.join(".git").canonicalize().unwrap();
     let hash = Some(sha256_hex(&[git.to_str().unwrap()]));
+    // Written another way: a link with the same name.
+    let links = repo.join("links");
+    fs::create_dir_all(&links).unwrap();
+    let link = links.join(repo.file_name().unwrap());
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    assert_eq!(workspace_label(&link), label);
     for folder in [&repo, &inside] {
         let found = resolve_repository_identity(folder, true);
         assert_eq!(
@@ -1622,6 +1628,10 @@ fn a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository() {
         saved.repository_hash = Some("f".repeat(64));
         assert_eq!(saved.clone().with_home_label(), saved);
     }
+    // Also when the repository is no longer there.
+    fs::remove_dir_all(&git).unwrap();
+    let saved = Some("alex".to_string());
+    assert_eq!(owner_names::repository_name(saved, hash.as_deref()), label);
 }
 
 #[test]

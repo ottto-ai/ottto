@@ -54,35 +54,54 @@ pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
     folder.file_name()?.to_str()
 }
 
-/// Whether a folder is the home folder of this process or of any account.
+/// Whether a folder is the home folder of this process or of any account. The
+/// disk is asked only about a folder that has a name of the owner.
 pub(crate) fn is_home(folder: &Path) -> bool {
     use ottto_protocol::path_roots::{home, users};
-    let (folder, on_disk) = places(folder);
-    let of_account = |place: &Path| {
-        let root = place.parent();
-        [users(), home()]
-            .iter()
-            .any(|top| root == Some(Path::new(top)))
-            && !place.ends_with("shared")
+    let is_home = |folder: &Path| {
+        let (folder, on_disk) = places(folder);
+        let of_account = |place: &Path| {
+            let root = place.parent();
+            [users(), home()]
+                .iter()
+                .any(|top| root == Some(Path::new(top)))
+                && !place.ends_with("shared")
+        };
+        of_account(&folder)
+            || on_disk.as_deref().is_some_and(of_account)
+            || own_homes().any(|own| places(&own).0 == folder)
     };
-    if of_account(&folder) || on_disk.as_deref().is_some_and(of_account) {
-        return true;
-    }
-    let own = crate::snapshot_sync::home_dir().ok();
-    own.filter(|own| own.parent().is_some()).is_some_and(|own| {
-        let real = own.canonicalize().ok();
-        [Some(own), real]
-            .iter()
-            .flatten()
-            .any(|own| places(own).0 == folder)
+    let name = folder.file_name().and_then(|name| name.to_str());
+    is_home(folder)
+        || (name.is_some_and(in_path) && folder.canonicalize().is_ok_and(|real| is_home(&real)))
+}
+
+/// The home folder this process was given and the one of its account, each as
+/// it is written and as it is on the disk.
+fn own_homes() -> impl Iterator<Item = PathBuf> {
+    let homes = [
+        crate::snapshot_sync::home_dir().ok(),
+        user().map(|user| user.home.clone()),
+    ];
+    let homes = homes.into_iter().flatten();
+    homes
+        .filter(|home| home.parent().is_some())
+        .flat_map(|home| [home.canonicalize().ok(), Some(home)])
+        .flatten()
+}
+
+/// A name saved with a repository's id, as it goes out. The repository of a home
+/// folder is known by its id, also when it is no longer there.
+pub(crate) fn repository_name(saved: Option<String>, hash: Option<&str>) -> Option<String> {
+    saved.and_then(|saved| match hash.is_some_and(is_home_repository) {
+        true => HOME_LABEL.map(str::to_string),
+        false => Some(saved),
     })
 }
 
-/// Whether a repository's id is that of one in the home folder of this process.
-pub(crate) fn is_home_repository(hash: &str) -> bool {
-    let git = crate::snapshot_sync::home_dir().map(|home| home.join(".git"));
-    let git = git.ok().and_then(|git| git.canonicalize().ok());
-    git.is_some_and(|git| {
+fn is_home_repository(hash: &str) -> bool {
+    own_homes().any(|home| {
+        let git = home.join(".git");
         crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
     })
 }
