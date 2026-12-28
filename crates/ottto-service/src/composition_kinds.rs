@@ -901,11 +901,7 @@ pub(crate) fn user() -> u32 {
 /// drive. Compared without case, as the disk does.
 fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let folder = lower(folder);
-    let folder = match folder.strip_prefix("/system/volumes/data") {
-        Ok(rest) => Path::new("/").join(rest),
-        Err(_) => folder,
-    };
+    let (folder, on_disk) = crate::owner_names::places(folder);
     let home = home.map(lower);
     if folder.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&folder)) {
         return true;
@@ -924,10 +920,6 @@ fn names_an_owner(folder: &Path, home: Option<&Path>) -> bool {
     let account = |place: &Path| {
         of_account(place, path_roots::users()) || of_account(place, path_roots::home())
     };
-    let on_disk = folder.strip_prefix("/volumes").ok().map(|rest| {
-        let inside: PathBuf = rest.components().skip(1).collect();
-        Path::new("/").join(inside)
-    });
     if account(&folder) || on_disk.as_deref().is_some_and(account) {
         return true;
     }

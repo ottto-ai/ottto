@@ -849,8 +849,18 @@ pub(super) fn build_request(
         dropped.unsafe_text += u64::from(safe.is_none());
         safe
     };
-    let repository_label = checked(identity.repository_label.as_ref(), safe_repository_label);
-    let directory_label = checked(identity.workspace_label.as_ref(), |raw| {
+    // The names are saved when the folder is first seen.
+    let home = crate::owner_names::is_home(Path::new(&scope.info.workspace_path))
+        || (identity.repository_hash.as_deref())
+            .is_some_and(crate::owner_names::is_home_repository);
+    let named = |saved: &Option<String>| match home {
+        true => (saved.as_ref()).and(crate::owner_names::HOME_LABEL.map(str::to_string)),
+        false => saved.clone(),
+    };
+    let repository_label = named(&identity.repository_label);
+    let repository_label = checked(repository_label.as_ref(), safe_repository_label);
+    let directory_label = named(&identity.workspace_label);
+    let directory_label = checked(directory_label.as_ref(), |raw| {
         safe_text(raw, MAX_LABEL_CHARS)
     });
     let (workspace_label, workspace_label_source) = match (&repository_label, directory_label) {

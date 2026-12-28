@@ -631,7 +631,8 @@ impl OwnedJsonlParser {
             .repository_binding
             .as_ref()
             .filter(|saved| saved.is_repository())
-            .cloned();
+            .cloned()
+            .map(crate::context_footprint::RepositoryIdentity::with_home_label);
         let repository_identity = saved_git.or_else(|| {
             let live = repository_identity.or_else(|| {
                 accumulator

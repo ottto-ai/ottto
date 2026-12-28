@@ -1,6 +1,7 @@
 //! The one check for the names of the owner of this Mac: the account's and the
 //! home folder's. The two can differ.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,60 @@ pub(crate) fn in_path(path: &str) -> bool {
         || (home.len() > 1 && (path.contains(&home) || path.contains(&written)))
 }
 
+/// What a home folder is called where the name of a folder or of a repository
+/// goes out: its own name is a person's. With `None` it goes without a name.
+pub(crate) const HOME_LABEL: Option<&str> = Some("Home folder");
+
+/// The name a folder goes by. One inside a home folder keeps its own.
+pub(crate) fn folder_name(folder: &Path) -> Option<&str> {
+    if is_home(folder) {
+        return HOME_LABEL;
+    }
+    folder.file_name()?.to_str()
+}
+
+/// Whether a folder is the home folder of this process or of another account.
+pub(crate) fn is_home(folder: &Path) -> bool {
+    use ottto_protocol::path_roots::{home, users};
+    let own = crate::snapshot_sync::home_dir().ok();
+    let own = own.filter(|own| own.parent().is_some());
+    let (folder, on_disk) = places(folder);
+    let of_account = |place: &Path| {
+        [users(), home()]
+            .into_iter()
+            .any(|root| place.parent() == Some(Path::new(root)) && !place.ends_with("shared"))
+    };
+    of_account(&folder)
+        || on_disk.as_deref().is_some_and(of_account)
+        || own.is_some_and(|own| {
+            places(&own).0 == folder || own.canonicalize().is_ok_and(|own| places(&own).0 == folder)
+        })
+}
+
+/// Whether a repository's id is that of one in the home folder of this process.
+pub(crate) fn is_home_repository(hash: &str) -> bool {
+    let git = crate::snapshot_sync::home_dir().map(|home| home.join(".git"));
+    let git = git.ok().and_then(|git| git.canonicalize().ok());
+    git.is_some_and(|git| {
+        crate::context_footprint::sha256_hex(&[git.to_string_lossy().as_ref()]) == hash
+    })
+}
+
+/// A folder in lower case, as the disk compares it, without the system's own
+/// prefix, and what it is below the top folder of another disk.
+pub(crate) fn places(folder: &Path) -> (PathBuf, Option<PathBuf>) {
+    let folder = PathBuf::from(folder.to_string_lossy().to_lowercase());
+    let folder = match folder.strip_prefix("/system/volumes/data") {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => folder,
+    };
+    let on_disk = folder.strip_prefix("/volumes").ok().map(|rest| {
+        let inside: PathBuf = rest.components().skip(1).collect();
+        Path::new("/").join(inside)
+    });
+    (folder, on_disk)
+}
+
 /// The name of the account this process runs under. By the system and not by
 /// `USER`, which can be missing or another one's. An answer is kept while the
 /// process runs. Without one the system, which can be slow, is asked again
@@ -48,7 +103,7 @@ pub(crate) fn account() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{account, in_path};
+    use super::{account, folder_name, in_path, is_home, HOME_LABEL};
     use std::path::Path;
 
     /// [safety] Either name as a whole part, and the path of the home folder.
@@ -84,6 +139,28 @@ mod tests {
         for path in ["", "AGENTS.md", "docs/plan.md", "someoneelse/a.md"] {
             assert!(!in_path(path), "{path}");
         }
+        // As a folder: this home folder and that of any account, not one inside.
+        let users = ottto_protocol::path_roots::users();
+        let server = ottto_protocol::path_roots::home();
+        for home in [
+            "/nowhere/home.of_work".to_string(),
+            "/nowhere/Home.Of_Work/".to_string(),
+            format!("{users}alex"),
+            format!("{server}alex"),
+            format!("/System/Volumes/Data{users}alex"),
+            format!("/Volumes/Disk{users}alex"),
+        ] {
+            assert_eq!(folder_name(Path::new(&home)), HOME_LABEL, "{home}");
+        }
+        for (folder, name) in [
+            ("/nowhere/Home.Of_Work/project".to_string(), "project"),
+            ("/nowhere/Home.Of_Work/git/alex".to_string(), "alex"),
+            (format!("{users}alex/project"), "project"),
+            (format!("{users}Shared"), "Shared"),
+        ] {
+            assert_eq!(folder_name(Path::new(&folder)), Some(name), "{folder}");
+        }
+        assert!(!is_home(Path::new("")) && !is_home(Path::new("/")));
     }
 
     /// [safety] The folder an app keeps its settings in goes by its path below

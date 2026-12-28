@@ -54,6 +54,21 @@ fn source_methodology_hashes_include_rendered_additions_and_codex_surfaces() {
     );
 }
 
+/// [safety] A scope keeps the names of the day it was first seen. That of a
+/// home folder goes out as any home folder, with the ids of the scope.
+#[test]
+fn a_saved_scope_of_the_home_folder_goes_by_one_name() {
+    let mut scope = scope_with_file();
+    scope.info.identity.workspace_label = Some("alex".into());
+    let other = super::details::payload(&scope, true, true);
+    assert_eq!(other["workspace_label"], "alex");
+    let home = crate::snapshot_sync::home_dir().unwrap();
+    scope.info.workspace_path = home.to_str().unwrap().into();
+    let mut expected = other;
+    expected["workspace_label"] = json!(crate::owner_names::HOME_LABEL);
+    assert_eq!(super::details::payload(&scope, true, true), expected);
+}
+
 /// [safety] A saved file whose path has a name of the owner stays off the list.
 #[test]
 fn a_file_with_a_name_of_the_owner_is_not_listed() {

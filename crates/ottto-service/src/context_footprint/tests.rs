@@ -1580,6 +1580,47 @@ fn an_all_failed_pass_keeps_its_refusal_retry() {
     }
 }
 
+/// [safety] The home folder of the process, here also a repository, has no name
+/// of its own. Its ids and the names of the folders in it stay.
+#[test]
+fn a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository() {
+    const INSIDE: &str = "HOME_LABEL_TEST";
+    let Some(repo) = std::env::var_os(INSIDE).map(PathBuf::from) else {
+        let repo = init_git_repo("alex");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["a_home_folder_goes_by_one_name_as_a_folder_and_as_a_repository"])
+            .env(INSIDE, &repo)
+            .env("HOME", &repo)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        fs::remove_dir_all(repo).unwrap();
+        return;
+    };
+    let label = owner_names::HOME_LABEL.map(str::to_string);
+    let inside = repo.join("backend");
+    fs::create_dir_all(&inside).unwrap();
+    assert_eq!(workspace_label(&repo), label);
+    assert_eq!(workspace_label(&inside).as_deref(), Some("backend"));
+    let git = repo.join(".git").canonicalize().unwrap();
+    let hash = Some(sha256_hex(&[git.to_str().unwrap()]));
+    for folder in [&repo, &inside] {
+        let found = resolve_repository_identity(folder, true);
+        assert_eq!(
+            (&found.repository_label, &found.repository_hash),
+            (&label, &hash)
+        );
+        // A name saved with this repository, and one saved with another.
+        let mut saved = found;
+        saved.repository_label = Some("alex".to_string());
+        assert_eq!(saved.clone().with_home_label().repository_label, label);
+        saved.repository_hash = Some("f".repeat(64));
+        assert_eq!(saved.clone().with_home_label(), saved);
+    }
+}
+
 #[test]
 fn repository_identity_groups_root_and_subdir_without_raw_paths() {
     let repo = init_git_repo("repo-identity-root");

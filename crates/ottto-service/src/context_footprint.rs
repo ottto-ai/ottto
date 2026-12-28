@@ -256,6 +256,16 @@ impl RepositoryIdentity {
     pub(crate) fn is_repository(&self) -> bool {
         self.repository_hash.is_some()
     }
+
+    /// A saved identity as it goes out: a repository in the home folder has the
+    /// name of any home folder, whatever name was saved with it.
+    pub(crate) fn with_home_label(mut self) -> Self {
+        let home = (self.repository_hash.as_deref()).is_some_and(owner_names::is_home_repository);
+        if home && self.repository_label.is_some() {
+            self.repository_label = owner_names::HOME_LABEL.map(str::to_string);
+        }
+        self
+    }
 }
 
 impl SpawnEnv {
@@ -1289,7 +1299,7 @@ pub(crate) fn resolve_repository_identity(
     RepositoryIdentity {
         repository_hash: Some(sha256_hex(&[common_text.as_ref()])),
         repository_label: labels_enabled
-            .then(|| label_basis.file_name()?.to_str())
+            .then(|| owner_names::folder_name(label_basis))
             .flatten()
             .and_then(|name| safe_text(name, 255)),
         repository_label_source: labels_enabled.then(|| "git_root".to_string()),
@@ -2449,9 +2459,7 @@ fn org_disabled_marker_path(support_dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
-    workspace
-        .file_name()
-        .and_then(|name| name.to_str())
+    owner_names::folder_name(workspace)
         .and_then(|name| safe_text(name, 255))
         .or_else(|| {
             workspace
