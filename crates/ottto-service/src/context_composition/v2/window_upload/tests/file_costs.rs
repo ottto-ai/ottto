@@ -243,7 +243,7 @@ fn both_forms_hold_every_read_and_its_size_by_type() {
     assert!(!wide.to_string().contains("refused"));
 
     // Without a repository no path can go out: its reads go by type too.
-    let bare = super::super::file_costs::cut(&costs, false, 80, |_| true).unwrap();
+    let bare = super::super::file_costs::cut(&costs, (false, false), 80, |_| true).unwrap();
     assert!(!bare.to_string().contains("told.rs"));
     assert_eq!(bare[0], 4);
 }
@@ -352,7 +352,8 @@ fn cut_is_per_send_and_group_weight_takes_no_part() {
         costs.add(name, parent(), [1, 3, n, 0, 0, 0]);
     }
     let bytes = serde_json::to_vec(&costs).unwrap();
-    let cut = |percent| super::super::file_costs::cut(&costs, true, percent, |_| true).unwrap();
+    let cut =
+        |percent| super::super::file_costs::cut(&costs, (true, false), percent, |_| true).unwrap();
     // The group's weight neither fills the share nor makes it larger.
     assert_eq!(cut(70)[5], json!(["a.rs", null, null]));
     assert_eq!(cut(80)[5], json!(["a.rs", "b.rs", null, null]));
@@ -464,4 +465,54 @@ fn a_file_of_another_repository_is_sent_with_its_id_and_name() {
     let hidden = record.units[&10].1.clone();
     let sent = send(record, &hidden, true, true, true);
     assert_eq!(sent[0]["file_reads"], json!([[null, "rs", 2, 700]]));
+}
+
+/// [behaviour] A file of the home folder: with its path only after the server's
+/// yes, else with its cost in the group it is in today.
+#[test]
+fn a_file_of_the_home_folder_is_sent_with_its_path_when_the_server_takes_it() {
+    // An earlier version refuses the saved text, which leaves the reads by type.
+    assert!(checked_file_path(":notes/plan.md").is_none());
+    let mut costs = Costs::default();
+    let name = Name(
+        Some(Place::Outside),
+        Some(":notes/plan.md".into()),
+        Some("md".into()),
+    );
+    assert!(name.elsewhere().is_none());
+    costs.add(name, parent(), [1, 400, 5, 0, 0, 100]);
+    let saved = serde_json::to_string(&costs).unwrap();
+    assert!(serde_json::from_str::<Costs>(&saved).unwrap() == costs);
+    let row = |place: &str, path: Value| {
+        json!([
+            "file",
+            place,
+            null,
+            null,
+            path,
+            "md",
+            "model",
+            "file_tool",
+            "Read",
+            null,
+            1,
+            400,
+            5,
+            0,
+            0,
+            100
+        ])
+    };
+    // With and without a repository of the session's own.
+    for repository in [true, false] {
+        let cut = |home| {
+            let cut = super::super::file_costs::cut(&costs, (repository, home), 80, |_| true);
+            cut.unwrap()
+        };
+        let table = |row| columns::table(&[row]).unwrap();
+        assert_eq!(cut(true), table(row("home", json!("notes/plan.md"))));
+        assert_eq!(cut(false), table(row("outside", Value::Null)));
+    }
+    // The shorter list has no path of it.
+    assert_eq!(costs.reads(), [(None, Some("md".into()), 1, 400)]);
 }

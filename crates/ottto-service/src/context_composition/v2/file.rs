@@ -136,8 +136,8 @@ impl Names<'_> {
 
     /// A file of the scope's repository has its path, wherever the repository
     /// lies. Outside the agent and temporary folders, a file of another one has
-    /// that repository's name and its path there. Any other file goes by the
-    /// group it is in. A missing one can only be told from its folder: outside
+    /// that repository's name and its path there, and a file of none its path
+    /// below the home folder. Any other file goes by the group it is in. A missing one can only be told from its folder: outside
     /// the agent and temporary ones it has none.
     pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
         let mut name = Name(None, None, Some(file_type(Some(raw))));
@@ -166,6 +166,9 @@ impl Names<'_> {
             Some(FilePlace::Temporary)
         } else if let Some(found) = self.in_another_repository(&full) {
             name.1 = Some(found);
+            Some(FilePlace::Outside)
+        } else if let Some(path) = self.in_home(&full) {
+            name.1 = Some(path);
             Some(FilePlace::Outside)
         } else {
             let there = match self {
@@ -200,6 +203,29 @@ impl Names<'_> {
             && checked_file_path(path).is_some();
         sent.then(|| format!("{}:{folder}:{path}", repository.hash).into())
     }
+
+    /// `Name::in_home` for a file of no repository.
+    fn in_home(&mut self, full: &str) -> Option<Box<str>> {
+        let Self::Resolve { cache, .. } = self else {
+            return None;
+        };
+        let path = checked_home_path(cache.file_in_home(full)?)?;
+        Some(format!(":{path}").into())
+    }
+}
+
+/// The path below the home folder of a file in no repository, when it may go
+/// out. `Library` holds the data of apps, and cloud folders there are named by
+/// an account. The name of the home folder may stand nowhere in it, also not
+/// inside a longer word.
+pub(super) fn checked_home_path(path: &str) -> Option<Box<str>> {
+    let first = path.split('/').next()?;
+    let home = crate::snapshot_sync::home_dir().ok()?;
+    let user = home.file_name()?.to_str()?.to_lowercase();
+    if first.eq_ignore_ascii_case("library") || path.to_lowercase().contains(&user) {
+        return None;
+    }
+    checked_file_path(path)
 }
 
 /// A temporary folder of the system, also by its real path under `/private`.

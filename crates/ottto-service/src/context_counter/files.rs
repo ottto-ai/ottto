@@ -53,7 +53,8 @@ pub(crate) fn take_limits() -> impl Iterator<Item = (&'static str, usize)> {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Place {
     Agent,
-    /// With a path: a file of another repository, see `Name::elsewhere`.
+    /// With a path: a file of another repository or of the home folder, see
+    /// `Name::elsewhere` and `Name::in_home`.
     Outside,
     Smaller,
     /// Only as sent: reads without a name or group that may go out.
@@ -81,6 +82,13 @@ impl Name {
         let text = self.1.as_deref().filter(|_| self.0.is_some())?;
         let mut cells = text.splitn(3, ':');
         Some([cells.next()?, cells.next()?, cells.next()?])
+    }
+
+    /// The path below the home folder of a file in no repository. The colon
+    /// before it does what those of `elsewhere` do.
+    pub(crate) fn in_home(&self) -> Option<&str> {
+        self.0.as_ref()?;
+        self.1.as_deref()?.strip_prefix(':')
     }
 
     fn bytes(&self) -> usize {

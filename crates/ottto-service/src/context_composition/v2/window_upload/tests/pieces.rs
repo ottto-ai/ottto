@@ -1,5 +1,6 @@
 //! Pieces are byte-identical to the envelope-of-values pieces they replace.
 use super::*;
+use crate::context_composition::v2::window_upload::columns::split_pieces;
 
 /// The earlier split: every row a value inside its piece.
 fn split_by_values<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Vec<String> {

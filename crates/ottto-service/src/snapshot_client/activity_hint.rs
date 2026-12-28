@@ -66,6 +66,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
     hint.session_days_file_reads_ok = flag("session_days_file_reads_ok") == Some(true);
     hint.session_days_file_costs_ok = flag("session_days_file_costs_ok") == Some(true);
+    hint.session_days_home_files_ok = flag("session_days_home_files_ok") == Some(true);
     hint.session_days_large_outputs_ok = flag("session_days_large_outputs_ok") == Some(true);
     hint.session_days_extra_calls_ok = flag("session_days_extra_calls_ok") == Some(true);
     hint.session_days_skill_list_cut_ok = flag("session_days_skill_list_cut_ok") == Some(true);
@@ -200,6 +201,7 @@ mod tests {
             value["session_days_skills_cache_ok"] = flag.clone();
             value["session_days_file_reads_ok"] = flag.clone();
             value["session_days_file_costs_ok"] = flag.clone();
+            value["session_days_home_files_ok"] = flag.clone();
             value["session_days_large_outputs_ok"] = flag.clone();
             value["session_days_extra_calls_ok"] = flag.clone();
             value["session_days_skill_list_cut_ok"] = flag.clone();
@@ -208,6 +210,7 @@ mod tests {
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
             assert_eq!(hint.session_days_file_reads_ok, flag == true);
             assert_eq!(hint.session_days_file_costs_ok, flag == true);
+            assert_eq!(hint.session_days_home_files_ok, flag == true);
             assert_eq!(hint.session_days_large_outputs_ok, flag == true);
             assert_eq!(hint.session_days_extra_calls_ok, flag == true);
             assert_eq!(hint.session_days_skill_list_cut_ok, flag == true);
