@@ -430,8 +430,9 @@ fn start_reply(
         names: since.unwrap_or(i128::MAX)..=now,
     };
     if let Some(place) = &mut out.place {
-        // A request's lines are earlier in the file, each read at most twice:
-        // for its own text and for the fields that cut another line's text.
+        // A request's lines are earlier in the file. One is read for its own
+        // text and for the fields that cut another line's text, those once for
+        // each list they cut. Twice the file so far leaves room for both.
         let mut left = 2 * place.at.offset;
         let read = |at: At| {
             left = left.checked_sub(at.len)?;
