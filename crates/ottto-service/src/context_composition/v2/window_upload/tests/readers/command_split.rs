@@ -386,6 +386,54 @@ fn programs_of_a_direct_codex_call_count_with_it() {
     }
 }
 
+/// [behaviour] The item of a direct Codex call that ends after its result, in
+/// the next call: its programs were counted, and are not again.
+#[test]
+fn programs_of_a_late_direct_call_count_once() {
+    let numbered = |line: String, ordinal: u32| {
+        let mut line: Value = serde_json::from_str(&line).unwrap();
+        line["ordinal"] = json!(ordinal);
+        line.to_string()
+    };
+    let call = |second, id: &str, script: &str| {
+        let arguments = json!({"cmd":script}).to_string();
+        item(
+            second,
+            json!({"type":"function_call","name":"exec_command","call_id":id,"arguments":arguments}),
+        )
+    };
+    let output = |second, id: &str| {
+        let output = json!({"type":"function_call_output","call_id":id,"output":"a.rs"});
+        numbered(item(second, output), second)
+    };
+    let script = "git status | head -30; rg x";
+    for in_a_cell in [false, true] {
+        let (next, ended, result) = if in_a_cell {
+            let result = numbered(cell_output(8, "b", &["a.rs"]), 8);
+            (cell(4, "b"), "exec-1", result)
+        } else {
+            (call(4, "b", "ls"), "b", output(8, "b"))
+        };
+        let day = codex_days([
+            call(1, "a", script),
+            usage(2, 1, 100, 10, 0),
+            output(3, "a"),
+            next,
+            usage(5, 2, 200, 10, 0),
+            inner(6, with(command("ls", "a.rs"), "id", json!(ended))),
+            inner(7, with(command(script, "clean"), "id", json!("a"))),
+            result,
+            usage(9, 3, 300, 0, 0),
+        ]);
+        let extra = day.extra_calls.iter().flatten().flat_map(|(_, rows)| rows);
+        let extra: Vec<_> = extra
+            .map(|row| (row.0 .2.as_deref().unwrap(), row.2))
+            .collect();
+        assert_eq!(extra, [("rg", 1)], "{in_a_cell}");
+        assert_eq!(cell_sum(&day, 0), 2, "{in_a_cell}");
+    }
+}
+
 /// [money] The files a program shows are in its own row, with its tokens.
 #[test]
 fn a_file_has_the_lines_its_program_printed() {

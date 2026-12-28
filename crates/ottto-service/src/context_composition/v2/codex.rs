@@ -498,6 +498,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 };
                 // Each row with its item, and the size of that item's output.
                 let mut shares: Vec<(ResultRow, usize, u64)> = Vec::new();
+                // The programs beside the main one of the call that counts here.
                 let mut ran: Vec<Key> = Vec::new();
                 let mut status = CallStatus::Unknown;
                 // The call of the first share's item, and the item of this result's call.
@@ -519,7 +520,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     if shares.is_empty() || screen {
                         (first, status) = (item.call(), item.status());
                     }
-                    if own.is_none() && item.call() == ItemCall::Result {
+                    let is_own = own.is_none() && item.call() == ItemCall::Result;
+                    if is_own {
                         own = Some((key.clone(), item.status()));
                     }
                     let lines = part.output_lines();
@@ -527,8 +529,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let rows = result_rows(&class, key, lines, sizes, files);
                     // Rows that divide one output are not measured on their own.
                     whole &= rows.len() == 1;
-                    // Another item's programs count when it completes.
-                    if item.call() == ItemCall::Result {
+                    if is_own {
                         ran.extend(beside(&rows));
                     }
                     let at = if screen { 0 } else { shares.len() };
@@ -576,10 +577,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let counted = items.iter().any(|item| item.call() == ItemCall::Counted);
                 // The first share has the call, unless its item is another one.
                 let (status, apart) = if viewed {
+                    ran.clear();
                     (Some(status), None)
                 } else if is_cell(&class) && counted {
+                    ran.clear();
                     (None, None)
                 } else if running || (is_cell(&class) && first != ItemCall::Result) {
+                    ran.clear();
                     let cell = kinds::codex_call(&ctx, Some("exec"), "");
                     let key = result_key(&cell, labels, None, 0);
                     (None, Some((key, CallStatus::Unknown)))
