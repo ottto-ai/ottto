@@ -274,6 +274,41 @@ fn every_source(git: bool) {
     ], git);
 }
 
+/// [regress] While no name can be looked for, a session has its repository's id
+/// but doesn't keep the repository. An ordinary read keeps it with its name later.
+#[test]
+fn a_repository_is_kept_once_its_name_can_be_looked_for() {
+    use crate::snapshots::scan::accumulator::repository_identity_cache;
+    let mut route = route_for(Source::Claude);
+    let cwd = route.dir.join("workspace");
+    git_init(&cwd);
+    let whole = resolve_repository_identity(&cwd, true);
+    assert_eq!(whole.repository_label.as_deref(), Some("workspace"));
+    let mut early = whole.clone();
+    early.repository_label = None;
+    early.repository_label_source = None;
+    let mut cache = repository_identity_cache().lock().unwrap();
+    cache.insert(cwd.clone(), (std::time::SystemTime::now(), early));
+    drop(cache);
+    let (tail, native) = route.complete("session.jsonl", &claude::tests::lines(2), None, |acc| {
+        acc.workspace_path = Some(cwd.clone());
+    });
+    let item = &native.as_ref().unwrap().snapshots[0];
+    assert_eq!(item.repository_hash, whole.repository_hash);
+    assert_eq!(item.repository_label, None);
+    assert_eq!(staged_workspace_version(&tail), Some(1));
+    assert!(tail.publish(&native));
+    route.save(false);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    repository_identity_cache().lock().unwrap().remove(&cwd);
+    let path = route.dir.join("session.jsonl");
+    let (tail, native) = unchanged_finish::<claude::Claude>(&route, &path);
+    let item = &native.as_ref().unwrap().snapshots[0];
+    assert_eq!(item.repository_hash, whole.repository_hash);
+    assert_eq!(item.repository_label, whole.repository_label);
+    assert_eq!(staged_workspace_version(&tail), Some(2));
+}
+
 /// [behaviour] Folder labels use the shared sanitizer and current upload policy.
 /// Missing cwd evidence stays retryable, so ordinary selected work can bind later;
 /// a non-Git folder is pinned like a repository.

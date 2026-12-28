@@ -68,6 +68,11 @@ fn shows(path: &str, account: &str, home: &Path) -> bool {
 /// goes out: its own name is a person's. With `None` it goes without a name.
 pub(crate) const HOME_LABEL: Option<&str> = Some("Home folder");
 
+/// Whether the owner is known, so that a missing name is an answer.
+pub(crate) fn known() -> bool {
+    owner().is_some()
+}
+
 /// The name a folder goes by. One inside a home folder keeps its own. The disk
 /// is asked only about a folder with a name of the owner, which can be a link.
 /// Such a one has no name when the disk doesn't tell, and none has one while

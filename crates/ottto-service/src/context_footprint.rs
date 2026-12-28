@@ -257,6 +257,12 @@ impl RepositoryIdentity {
         self.repository_hash.is_some()
     }
 
+    /// Whether a repository can be kept with the name it has here. Without the
+    /// source of a name nobody could look for one.
+    pub(crate) fn has_its_name(&self) -> bool {
+        self.is_repository() && self.repository_label_source.is_some()
+    }
+
     /// A saved identity as it goes out.
     pub(crate) fn with_home_label(mut self) -> Self {
         let hash = self.repository_hash.as_deref();
@@ -1293,13 +1299,14 @@ pub(crate) fn resolve_repository_identity(
     } else {
         &toplevel
     };
+    let named = labels_enabled && owner_names::known();
     RepositoryIdentity {
         repository_hash: Some(sha256_hex(&[common_text.as_ref()])),
-        repository_label: labels_enabled
+        repository_label: named
             .then(|| owner_names::folder_name(label_basis))
             .flatten()
             .and_then(|name| safe_text(name, 255)),
-        repository_label_source: labels_enabled.then(|| "git_root".to_string()),
+        repository_label_source: named.then(|| "git_root".to_string()),
         repository_identity_source: Some(
             if linked_worktree {
                 "git_worktree"
