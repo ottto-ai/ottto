@@ -6,12 +6,12 @@ fn shared() -> String {
     sha256_hex(&["composition", "other-folders"])
 }
 
-fn shared_scope(env: &Env, source: Source) -> scope::Scope {
+fn shared_scope(env: &Env, source: Source) -> Counted {
     let id = shared();
     let path = scope_path(&env.state, source, &id);
     let mut scope = load_scope(&path, source, &id).unwrap().unwrap();
     scope.load_all_shards(&path).unwrap();
-    scope
+    Counted::of(scope)
 }
 
 fn session(env: &Env, source: Source, day: Date, id: &str) -> (PathBuf, Vec<Value>) {
@@ -39,16 +39,12 @@ fn a_restored_folder_takes_new_sessions_and_the_shared_workspace_keeps_its_count
             let (path, lines) = session(&env, source, now.date(), id);
             write_records(&path, &lines);
         }
-        let mut sent = Capture::default();
+        let mut sent = Capture;
         let read = env.run(source, now, Some(&mut sent));
         assert_eq!((read.files_read, read.scopes_committed), (2, 1));
-        assert_eq!(sent.payloads.len(), 1);
-        let body = &sent.payloads[0];
-        assert_eq!(body["workspace_hash"], shared());
-        for field in ["repository_hash", "workspace_label", "repository_label"] {
-            assert!(body.get(field).is_none());
-        }
         let saved = shared_scope(&env, source);
+        assert_eq!(saved.info.workspace_hash, shared());
+        assert_eq!(saved.info.identity, Default::default());
         assert!(saved.info.workspace_path.is_empty());
         assert_eq!(saved.files.len(), 2);
         assert!(total_tokens(&saved.agg) > 0);
@@ -60,15 +56,10 @@ fn a_restored_folder_takes_new_sessions_and_the_shared_workspace_keeps_its_count
             (idle.bytes_new, idle.bytes_repair, idle.files_read),
             (0, 0, 0)
         );
-        assert_eq!(sent.payloads.len(), 1);
         let (path, lines) = session(&env, source, now.date(), "three");
         write_records(&path, &lines);
         assert_eq!(env.run(source, now, Some(&mut sent)).files_read, 1);
         assert_eq!(shared_scope(&env, source).agg, saved.agg);
-        assert_eq!(
-            sent.payloads[1]["workspace_hash"],
-            sha256_hex(&[&env.cwd()])
-        );
         assert!(env.scope(source).files.contains_key("three.jsonl"));
         let index = read_index(&env.state, source);
         assert_eq!(index.files["two.jsonl"].scope.as_ref(), Some(&shared()));
@@ -91,30 +82,25 @@ fn relative_reads_in_a_continued_session_keep_their_tokens_without_file_names() 
             env.file(name);
         }
         append_records(&path, &lines[1..]);
-        let mut sent = Capture::default();
+        let mut sent = Capture;
         env.run(source, now, Some(&mut sent));
-        let body = &sent.payloads[0];
-        assert_eq!(body["workspace_hash"], shared());
-        assert_eq!(body["top_files"], json!([]));
         let saved = shared_scope(&env, source);
         assert!(saved.agg.all_files.is_empty() && saved.agg.day_files.is_empty());
-        let tokens = |body: &Value| {
-            body["parts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["part"] == "shell_read")
-                .map(|row| row["tokens_entered_est"].as_u64().unwrap())
-                .sum::<u64>()
+        let tokens = |saved: &Counted| -> u64 {
+            let parts = saved.agg.all_parts.iter();
+            parts
+                .filter(|(slot, _)| slot.part == crate::composition_kinds::Part::ShellRead)
+                .map(|(_, sums)| sums.tokens)
+                .sum()
         };
-        let counted = tokens(body);
+        let counted = tokens(&saved);
         assert!(counted > 0);
         let (path, lines) = session(&env, source, now.date(), "local");
         write_records(&path, &lines);
         env.run(source, now, Some(&mut sent));
-        let local = &sent.payloads[1];
-        assert!(!local["top_files"].as_array().unwrap().is_empty());
-        assert_eq!(tokens(local), counted);
+        let local = env.scope(source);
+        assert!(!local.agg.all_files.is_empty());
+        assert_eq!(tokens(&local), counted);
         env.cleanup();
     }
 }
@@ -136,19 +122,13 @@ impl Uploader for Settings {
         }))?
         .into())
     }
-    fn daily_names(&self) -> upload::DailyNames {
-        upload::DailyNames::Off
-    }
-    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-        self.sent.upload(request)
-    }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.sent.post_windows(body)
     }
 }
 
 #[test]
-fn the_contract_controls_session_days_and_readable_labels_control_both_requests() {
+fn the_contract_controls_session_days_and_readable_labels_control_their_names() {
     for source in [Source::Claude, Source::Codex] {
         let env = Env::uninstalled("shared-settings");
         let now = base_now();
@@ -172,7 +152,7 @@ fn the_contract_controls_session_days_and_readable_labels_control_both_requests(
             fs::metadata(&path).unwrap().len()
         );
         let sent = &settings.sent;
-        assert_eq!((sent.payloads.len(), sent.session_days.len()), (1, 1));
+        assert_eq!(sent.session_days.len(), 1);
         let posted: Value = serde_json::from_slice(&sent.session_days[0]).unwrap();
         let unit = &posted["units"][0];
         assert_eq!(unit["workspace_hash"], shared());
@@ -183,15 +163,13 @@ fn the_contract_controls_session_days_and_readable_labels_control_both_requests(
             Source::Claude => "search_code",
             Source::Codex => "list_issues",
         };
-        assert_eq!(sent.payloads[0]["tools"], json!([]));
         assert!(!posted.to_string().contains(tool));
-        assert!(!sent.payloads[0].to_string().contains(tool));
 
         settings.days = false;
         let (path, lines) = session(&env, source, now.date(), "daily");
         write_records(&path, &lines);
         let read = env.run(source, now, Some(&mut settings));
-        assert_eq!((read.files_read, read.uploaded), (1, 1));
+        assert_eq!(read.files_read, 1);
         assert_eq!(settings.sent.session_days.len(), 1);
         assert!(shared_scope(&env, source).files["daily.jsonl"]
             .parse
@@ -271,12 +249,11 @@ fn every_folder_must_be_provably_gone() {
             }));
             write_records(&env.root.join(format!("p/s{i}.jsonl")), &rows);
         }
-        let mut sent = Capture::default();
+        let mut sent = Capture;
         let stats = env.run(source, base_now(), Some(&mut sent));
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(stats.unscoped, cases.len() as u64);
         assert_eq!(stats.files_read, 0);
-        assert!(sent.payloads.is_empty());
         env.cleanup();
     }
 }
@@ -353,7 +330,6 @@ fn unscoped(source: Source, sessions: &[&str], ages: &[i64]) -> (Env, Settings) 
 }
 
 fn idle(env: &Env, source: Source, settings: &mut Settings) {
-    settings.sent.payloads.clear();
     settings.sent.session_days.clear();
     checkpoint::TRANSCRIPT_BYTES.set(0);
     let stats = env.run(source, settings.server, Some(settings));
@@ -365,7 +341,7 @@ fn idle(env: &Env, source: Source, settings: &mut Settings) {
         ),
         (0, 0, 0)
     );
-    assert!(settings.sent.payloads.is_empty() && settings.sent.session_days.is_empty());
+    assert!(settings.sent.session_days.is_empty());
 }
 
 fn continued(env: &Env, source: Source, settings: &mut Settings, id: &str) -> PathBuf {
@@ -388,10 +364,6 @@ fn read_changed(env: &Env, source: Source, settings: &mut Settings, id: &str) ->
     let target = UploadTarget {
         uploader: settings,
         machine_id: "machine-test",
-        destination: "device|machine|api",
-        policy: Default::default(),
-        details_enabled: false,
-        names_withheld: false,
         start: saved.start(None).map(crate::backfill::first_whole_day),
     };
     let mut run = Run {
@@ -429,24 +401,11 @@ fn read_changed(env: &Env, source: Source, settings: &mut Settings, id: &str) ->
     path
 }
 
-/// Check both uploads, including every session-day request count.
-fn sent_days(settings: &Settings, id: &str, daily: &[i64], days: &[i64]) -> BTreeMap<String, u64> {
+/// Check the one upload, including every session-day request count.
+fn sent_days(settings: &Settings, id: &str, days: &[i64]) {
     let date = |age: &i64| (settings.server.date() - time::Duration::days(*age)).to_string();
     let sent = &settings.sent;
-    assert_eq!((sent.payloads.len(), sent.session_days.len()), (1, 1));
-    let body = &sent.payloads[0];
-    assert_eq!(body["workspace_hash"], shared());
-    let mut tokens = BTreeMap::<String, u64>::new();
-    for row in body["daily_aggregates"].as_array().unwrap() {
-        *tokens
-            .entry(row["date"].as_str().unwrap().to_owned())
-            .or_default() += row["tokens_entered_est"].as_u64().unwrap();
-    }
-    assert_eq!(
-        tokens.keys().cloned().collect::<Vec<_>>(),
-        daily.iter().map(date).collect::<Vec<_>>()
-    );
-    assert!(tokens.values().all(|&n| n > 0));
+    assert_eq!(sent.session_days.len(), 1);
     let post: Value = serde_json::from_slice(&sent.session_days[0]).unwrap();
     let mut posted = Vec::new();
     for unit in post["units"].as_array().unwrap() {
@@ -458,7 +417,6 @@ fn sent_days(settings: &Settings, id: &str, daily: &[i64], days: &[i64]) -> BTre
     }
     posted.sort();
     assert_eq!(posted, days.iter().map(date).collect::<Vec<_>>());
-    tokens
 }
 
 #[test]
@@ -475,13 +433,10 @@ fn unscoped_sessions_count_once_on_continuation_and_add_to_published_days() {
             .unwrap();
         idle(&env, source, &mut settings);
         let first = continued(&env, source, &mut settings, "one");
-        let sent = sent_days(&settings, "one", &[91, 14, 13, 0], &[13, 0]);
+        sent_days(&settings, "one", &[13, 0]);
         idle(&env, source, &mut settings);
         let second = continued(&env, source, &mut settings, "two");
-        let raised = sent_days(&settings, "two", &[91, 14, 13, 0], &[13, 0]);
-        for (date, n) in sent {
-            assert_eq!(raised[&date], 2 * n);
-        }
+        sent_days(&settings, "two", &[13, 0]);
         let mut expected = v2_rows(&read_whole(source, &[&first, &second]).agg);
         expected.retain(|(day, _), _| *day >= day_of(settings.server.date()) - 91);
         assert_eq!(v2_rows(&shared_scope(&env, source).agg), expected);
@@ -522,7 +477,7 @@ fn a_deleted_folder_session_sends_only_days_from_the_account_start_date() {
             .days
             .keys()
             .any(|(d, _)| *d < day_of(cutoff.date())));
-        sent_days(&settings, "resumed", &[1, 0], &[1, 0]);
+        sent_days(&settings, "resumed", &[1, 0]);
         env.cleanup();
     }
 }
@@ -559,7 +514,7 @@ fn replaced_and_truncated_unscoped_files_count_once_then_only_the_appended_turn(
             };
 
             read_changed(&env, source, &mut settings, "saved");
-            let sent = sent_days(&settings, "saved", days, days);
+            sent_days(&settings, "saved", days);
             let check_totals = || {
                 assert_eq!(
                     v2_rows(&shared_scope(&env, source).agg),
@@ -583,13 +538,7 @@ fn replaced_and_truncated_unscoped_files_count_once_then_only_the_appended_turn(
             );
             check_totals();
 
-            // Open items gain residency on their own days without entering again.
-            let mut daily = days.to_vec();
-            daily.push(0);
-            let updated = sent_days(&settings, "saved", &daily, &[0]);
-            for (date, tokens) in sent {
-                assert_eq!(updated[&date], tokens);
-            }
+            sent_days(&settings, "saved", &[0]);
             idle(&env, source, &mut settings);
             env.cleanup();
         }

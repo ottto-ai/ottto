@@ -22,7 +22,7 @@ use super::harvest::{begin_run, run_source, Run, SourceStats};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
 use super::scope::{load_scope, scope_path, ScopeInfo, ScopeResolver};
-use super::upload::{UploadReceipt, UploadTarget, Uploader};
+use super::upload::{UploadTarget, Uploader};
 use super::*;
 use crate::composition_kinds::{GitRootCache, Kind};
 use crate::context_footprint::sha256_hex;
@@ -731,19 +731,32 @@ impl ScopeResolver for FolderResolver {
     }
 }
 
-#[derive(Default)]
-struct Capture {
-    payloads: Vec<Value>,
-    fail: bool,
+/// An uploader for runs that only have to have one.
+struct Capture;
+
+impl Uploader for Capture {}
+
+/// A saved scope, with what its files counted added up.
+struct Counted {
+    scope: super::scope::Scope,
+    agg: Aggregate,
 }
 
-impl Uploader for Capture {
-    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-        if self.fail {
-            anyhow::bail!("offline");
+impl Counted {
+    fn of(scope: super::scope::Scope) -> Self {
+        let mut agg = Aggregate::default();
+        for checkpoint in scope.files.values() {
+            agg.add_share(checkpoint.contribution.clone().into_share().unwrap());
         }
-        self.payloads.push(request.clone());
-        Ok(UploadReceipt::default())
+        Self { scope, agg }
+    }
+}
+
+impl std::ops::Deref for Counted {
+    type Target = super::scope::Scope;
+
+    fn deref(&self) -> &Self::Target {
+        &self.scope
     }
 }
 
@@ -853,22 +866,18 @@ impl Env {
         let target = capture.map(|capture| UploadTarget {
             uploader: capture,
             machine_id: "machine-test",
-            destination: "device|machine|api",
-            policy: crate::snapshots::SnapshotUploadPolicy::default(),
-            details_enabled: false,
-            names_withheld: false,
             start: self.start,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)
     }
 
-    fn scope(&self, source: Source) -> super::scope::Scope {
+    fn scope(&self, source: Source) -> Counted {
         let scope_id = sha256_hex(&[self.cwd().as_str()]);
         let path = scope_path(&self.state, source, &scope_id);
         let mut scope = load_scope(&path, source, &scope_id).unwrap().unwrap();
         scope.load_all_shards(&path).unwrap();
-        scope
+        Counted::of(scope)
     }
 
     fn cleanup(self) {
@@ -978,7 +987,7 @@ fn fresh_opening_without_verdict_waits_then_reads_all_new_bytes() {
                 );
             }
             let (path, born, mut records) = opening_verdict_fixture(&env, source);
-            let mut capture = Capture::default();
+            let mut capture = Capture;
             let stats = env.run(
                 source,
                 born + time::Duration::seconds(1),
@@ -994,7 +1003,6 @@ fn fresh_opening_without_verdict_waits_then_reads_all_new_bytes() {
                 ),
                 (0, 0, 0, 0)
             );
-            assert!(capture.payloads.is_empty());
             let index = read_index(&env.state, source);
             assert!(index.files.is_empty(), "no pin on deferral");
             assert!(
@@ -1024,7 +1032,6 @@ fn fresh_opening_without_verdict_waits_then_reads_all_new_bytes() {
             assert!(opening_tokens(&scope.agg) > 0);
             let checkpoint = scope.files.values().next().unwrap();
             assert_eq!(checkpoint.offset, stats.bytes_new);
-            assert_eq!(capture.payloads.len(), 1);
             // Late activity keeps its original day when read tomorrow.
             assert!(scope
                 .agg
@@ -1380,7 +1387,7 @@ fn assert_same_totals(actual: &Aggregate, expected: &Aggregate) {
             agg.all_tools
                 .iter()
                 .filter(|(_, totals)| totals.calls > 0 || totals.tokens > 0)
-                .map(|(key, totals)| (key.clone(), (totals.calls, totals.tokens, totals.sessions)))
+                .map(|(key, totals)| (key.clone(), (totals.calls, totals.tokens)))
                 .collect::<BTreeMap<_, _>>(),
         )
     };
@@ -1404,7 +1411,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
     let mut records = claude_turn(&cwd, day, 1);
     records.extend(claude_read_turn(&cwd, day, 2, &env.file("src/a.rs")));
     write_records(&path, &records);
-    let mut capture = Capture::default();
+    let mut capture = Capture;
     env.run(Source::Claude, now, Some(&mut capture));
 
     // Different bytes, a new inode (via rename), other files and tools.
@@ -1429,8 +1436,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
     whole.read(Source::Claude, &path, 1, &[]);
     assert_same_totals(&env.scope(Source::Claude).agg, &whole.agg);
 
-    // A shrink is a rewrite too. The kinds it no longer holds go up as
-    // zero rows, replacing the earlier upload.
+    // A shrink is a rewrite too.
     write_records(&path, &claude_turn(&cwd, day, 9)[..1]);
     let stats = env.run(
         Source::Claude,
@@ -1441,24 +1447,6 @@ fn rewritten_files_are_read_again_within_the_budget() {
     let mut whole = Reading::looking_up_names();
     whole.read(Source::Claude, &path, 1, &[]);
     assert_same_totals(&env.scope(Source::Claude).agg, &whole.agg);
-    let last = capture.payloads.last().unwrap();
-    let row = |kind: &str| {
-        last["daily_aggregates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["category"] == kind)
-            .cloned()
-    };
-    for emptied in ["command_output", "files_read"] {
-        let zero = row(emptied).expect("zero row for the emptied kind");
-        assert_eq!(
-            (zero["events"].as_u64(), zero["tokens_entered_est"].as_u64()),
-            (Some(0), Some(0)),
-            "{emptied}"
-        );
-    }
-    assert!(row("automatic_additions").is_some());
     env.cleanup();
 }
 
@@ -1592,34 +1580,6 @@ fn codex_archive_move_and_compression_never_read_again() {
     env.cleanup();
 }
 
-#[test]
-fn a_scope_without_pins_for_the_window_is_no_longer_refreshed() {
-    let env = Env::new("composition-v2-retired-scope");
-    let now = base_now();
-    let path = env.root.join("p/s.jsonl");
-    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    fs::remove_file(&path).unwrap();
-    // The pins forget the file; the week-old upload is still refreshed.
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(40),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 2);
-    let index = read_index(&env.state, Source::Claude);
-    assert!(index.files.is_empty() && index.cwd_scopes.is_empty());
-    // No pin for the whole window: left alone.
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(100),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 2);
-    env.cleanup();
-}
-
 fn whole_rows(path: &Path) -> Rows {
     let mut whole = Reading::default();
     whole.read(Source::Claude, path, 1, &[]);
@@ -1656,11 +1616,6 @@ fn state_files(manifest: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn sha_of(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
-}
-
 /// Damage a scope's newest committed state as named.
 fn damage_scope_state(manifest: &Path, damage: &str) {
     let mut stored: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
@@ -1669,32 +1624,6 @@ fn damage_scope_state(manifest: &Path, damage: &str) {
     match damage {
         "bad_manifest" => fs::write(manifest, b"{not json").unwrap(),
         "missing_manifest" => fs::remove_file(manifest).unwrap(),
-        "totals_sha" => fs::write(&totals, b"not the committed totals").unwrap(),
-        "missing_totals" => fs::remove_file(&totals).unwrap(),
-        "malformed_totals" => {
-            fs::write(&totals, b"{not json").unwrap();
-            stored["totals"]["sha"] = json!(sha_of(&totals));
-            fs::write(manifest, serde_json::to_vec(&stored).unwrap()).unwrap();
-        }
-        "unknown_totals_id" => {
-            // A kind id this build does not know, with a matching hash.
-            fn rename_one_kind(value: &mut Value) -> bool {
-                match value {
-                    Value::String(text) if kind_from_str(text).is_some() => {
-                        *text = "future_id".to_string();
-                        true
-                    }
-                    Value::Array(items) => items.iter_mut().any(rename_one_kind),
-                    Value::Object(fields) => fields.values_mut().any(rename_one_kind),
-                    _ => false,
-                }
-            }
-            let mut value: Value = super::checkpoint::read_json(&totals).unwrap().unwrap();
-            assert!(rename_one_kind(&mut value));
-            super::checkpoint::write_packed(&totals, &value).unwrap();
-            stored["totals"]["sha"] = json!(sha_of(&totals));
-            fs::write(manifest, serde_json::to_vec(&stored).unwrap()).unwrap();
-        }
         "inline_manifest" => {
             // [format] The unsharded layout builds before the first public
             // release wrote: checkpoints, totals and members inline in the
@@ -1790,95 +1719,6 @@ fn file_created_after_install_is_read_in_full_and_once_after_a_crash() {
         v2_rows(&env.scope(Source::Claude).agg),
         whole_rows_of(&[&a, &b, &c])
     );
-    env.cleanup();
-}
-
-#[test]
-fn changed_days_upload() {
-    let env = Env::new("composition-v2-upload");
-    let now = base_now();
-    let day = now.date();
-    let cwd = env.cwd();
-    let path = env.root.join("p/s.jsonl");
-    write_records(&path, &claude_turn(&cwd, day, 1));
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    assert_eq!(capture.payloads.len(), 1);
-    let first = &capture.payloads[0];
-    assert_eq!(first["kinds_version"], 2);
-    assert_eq!(first["upload_mode"], "changed_days");
-    let ymd = |date: Date| super::super::measure::date_ymd(date);
-    assert_eq!(
-        first["retention_floor"],
-        ymd(day - time::Duration::days(91))
-    );
-    assert_eq!(first["window_end"], ymd(day));
-    assert!(first["daily_aggregates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|row| row["date"] == ymd(day)));
-    assert_eq!(first["workspace_hash"], sha256_hex(&[cwd.as_str()]));
-
-    // Nothing changed: no upload.
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(1),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 1);
-
-    // A new session on a later day: only that day's rows. (New turns in
-    // the first session would also change the first day: its open lines
-    // gain residency.)
-    let later = day + time::Duration::days(2);
-    write_records(&env.root.join("p/s2.jsonl"), &claude_turn(&cwd, later, 2));
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(2),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 2);
-    let rows = capture.payloads[1]["daily_aggregates"].as_array().unwrap();
-    assert!(!rows.is_empty());
-    assert!(rows.iter().all(|row| row["date"] == ymd(later)));
-    assert_eq!(capture.payloads[1]["window_start"], ymd(later));
-
-    // A failed upload is retried by a later run (here the next day) with the
-    // same days.
-    write_records(
-        &env.root.join("p/s3.jsonl"),
-        &claude_turn(&cwd, later + time::Duration::days(1), 3),
-    );
-    capture.fail = true;
-    let stats = env.run(
-        Source::Claude,
-        now + time::Duration::days(3),
-        Some(&mut capture),
-    );
-    assert_eq!(stats.upload_failed, 1);
-    capture.fail = false;
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(4),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 3);
-    let dates: Vec<&str> = capture.payloads[2]["daily_aggregates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["date"].as_str().unwrap())
-        .collect();
-    assert!(dates.contains(&ymd(later + time::Duration::days(1)).as_str()));
-
-    // A week later, unchanged: a refresh upload.
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(12),
-        Some(&mut capture),
-    );
-    assert_eq!(capture.payloads.len(), 4);
     env.cleanup();
 }
 
@@ -2010,58 +1850,17 @@ fn scope_key_is_stable_across_worktrees() {
     // Names resolve when the line is read: a file read while its worktree
     // existed keeps its repo-relative name; one read after it was removed
     // has none. State never holds the absolute path.
-    let scope = load_scope(
-        &scope_path(&state, Source::Claude, &main_scope),
-        Source::Claude,
-        &main_scope,
-    )
-    .unwrap()
-    .unwrap();
+    let manifest = scope_path(&state, Source::Claude, &main_scope);
+    let mut scope = load_scope(&manifest, Source::Claude, &main_scope)
+        .unwrap()
+        .unwrap();
+    scope.load_all_shards(&manifest).unwrap();
+    let scope = Counted::of(scope);
     let names: BTreeSet<&str> = scope.agg.all_files.keys().map(|key| &*key.path).collect();
     assert_eq!(names, BTreeSet::from(["src/w.rs"]));
-    let stored = serde_json::to_string(&super::aggregate::StoredAggregate::from_aggregate(
-        &scope.agg,
-    ))
-    .unwrap();
+    let stored = serde_json::to_string(&scope.files).unwrap();
     assert!(!stored.contains(&in_worktree("src")));
     fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
-fn totals_are_written_as_stored_without_a_copy() {
-    let dir = scratch("composition-v2-aggregate-ref");
-    let (claude, codex) = every_family("/w", fallback_date());
-    for (source, records) in [(Source::Claude, claude), (Source::Codex, codex)] {
-        let path = dir.join(format!("{}.jsonl", source.label()));
-        write_records(&path, &records);
-        let mut agg = read_whole(source, &[&path]).agg;
-        agg.day_generation.insert(day_of(fallback_date()), 3);
-        let copied = super::aggregate::StoredAggregate::from_aggregate(&agg);
-        let written = |generations| {
-            serde_json::to_string(&super::aggregate::AggregateRef {
-                agg: &agg,
-                generations,
-            })
-            .unwrap()
-        };
-        assert_eq!(written(true), serde_json::to_string(&copied).unwrap());
-        // Without generations: the same rows, no generations.
-        let mut copied = copied;
-        let mut value = serde_json::to_value(&copied).unwrap();
-        value["day_generation"] = json!([]);
-        assert_eq!(
-            serde_json::from_str::<Value>(&written(false)).unwrap(),
-            value
-        );
-        // And it loads back as the same totals.
-        copied = serde_json::from_str(&written(true)).unwrap();
-        let back = copied.into_aggregate();
-        assert_eq!(v2_rows(&back), v2_rows(&agg));
-    }
-    // A stored kind or part id this build does not know is bad state.
-    assert!(serde_json::from_str::<super::aggregate::Id<Kind>>("\"files_read\"").is_ok());
-    assert!(serde_json::from_str::<super::aggregate::Id<Kind>>("\"no_such_kind\"").is_err());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2193,64 +1992,6 @@ fn tokens_for(text: &str) -> u64 {
     super::decode::tokens_for_chars(text.chars().count())
 }
 
-#[test]
-fn top_files_count_the_sessions_that_read_them() {
-    let env = Env::new("composition-v2-file-sessions");
-    let now = base_now();
-    let day = now.date();
-    let cwd = env.cwd();
-    let file = env.file("src/shared.rs");
-    let session = |name: &str, reads: u32| -> Vec<Value> {
-        (0..reads)
-            .flat_map(|n| claude_read_turn(&cwd, day, 10 + n, &file))
-            .map(|mut record| {
-                record["sessionId"] = json!(name);
-                record["uuid"] = json!(format!("{name}-{}", record["uuid"].as_str().unwrap()));
-                record
-            })
-            .collect()
-    };
-    // Two sessions read it; one of them five times; a subagent of the
-    // first counts as that session.
-    write_records(&env.root.join("p/one.jsonl"), &session("one", 5));
-    write_records(&env.root.join("p/two.jsonl"), &session("two", 1));
-    write_records(
-        &env.root.join("p/one/subagents/agent-x.jsonl"),
-        &session("one", 1),
-    );
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    let row = capture.payloads[0]["top_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["relative_path_or_name"] == "shared.rs")
-        .cloned()
-        .unwrap();
-    assert_eq!(row["events"], 7);
-    assert_eq!(
-        (&row["session_count"], &row["session_count_30d"]),
-        (&json!(2), &json!(2))
-    );
-    // One session alone: 1, however often it read the file.
-    let env_one = Env::new("composition-v2-file-sessions-one");
-    let cwd_one = env_one.cwd();
-    let file_one = env_one.file("src/shared.rs");
-    let records: Vec<Value> = (0..5)
-        .flat_map(|n| claude_read_turn(&cwd_one, day, 10 + n, &file_one))
-        .collect();
-    write_records(&env_one.root.join("p/only.jsonl"), &records);
-    let mut capture = Capture::default();
-    env_one.run(Source::Claude, now, Some(&mut capture));
-    let row = &capture.payloads[0]["top_files"][0];
-    assert_eq!(
-        (&row["events"], &row["session_count"]),
-        (&json!(5), &json!(1))
-    );
-    env.cleanup();
-    env_one.cleanup();
-}
-
 /// `records` as another session's.
 fn as_session(records: Vec<Value>, session: &str) -> Vec<Value> {
     records
@@ -2280,17 +2021,9 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
         .files
         .values()
         .all(|checkpoint| checkpoint.cold.is_none()));
-    let day_tokens = |agg: &Aggregate| -> u64 {
-        agg.days
-            .iter()
-            .filter(|((row_day, _), _)| *row_day == day_of(day))
-            .map(|(_, bucket)| bucket.tokens)
-            .sum()
-    };
-
     // Days later another session reads the same file. The idle file (its
-    // file unchanged for over two days) goes cold: its totals stay, its
-    // share is dropped, and it still counts as a session that read the file.
+    // file unchanged for over two days) goes cold: its
+    // share is dropped.
     let later = now + time::Duration::days(13);
     let same_shard = (0..10_000)
         .map(|n| format!("other{n}.jsonl"))
@@ -2301,7 +2034,7 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
         &other,
         &as_session(claude_read_turn(&cwd, later.date(), 3, &file), "s2"),
     );
-    let mut capture = Capture::default();
+    let mut capture = Capture;
     let stats = env.run(Source::Claude, later, Some(&mut capture));
     assert_eq!(stats.cold_compacted, 1);
     let scope = env.scope(Source::Claude);
@@ -2316,20 +2049,6 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
     let checkpoint = cold(&scope);
     assert!(checkpoint.cold.is_some());
     assert_eq!(checkpoint.contribution.file_days().count(), 0);
-    assert_eq!(checkpoint.contribution.session(), Some("s1"));
-    assert_eq!(day_tokens(&scope.agg), day_tokens(&first.agg));
-    let row = capture.payloads[0]["top_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["relative_path_or_name"] == "shared.rs")
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        (&row["session_count"], &row["session_count_30d"]),
-        (&json!(2), &json!(2))
-    );
-    let totals = total_tokens(&scope.agg);
 
     // A cold file rewritten is never read again: it restarts at its end,
     // counted, and nothing changes.
@@ -2341,16 +2060,14 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
         (stats.cold_restarted, stats.bytes_repair, stats.bytes_new),
         (1, 0, 0)
     );
-    let scope = env.scope(Source::Claude);
-    assert_eq!(total_tokens(&scope.agg), totals);
-    assert!(cold(&scope).cold.is_some());
+    assert!(cold(&env.scope(Source::Claude)).cold.is_some());
 
     // Lines appended to it later count as new lines.
     let more = claude_turn(&cwd, later.date(), 8);
     append_records(&idle, &more);
     let stats = env.run(Source::Claude, later + time::Duration::days(2), None);
     assert_eq!(stats.bytes_new as usize, body(&more).len());
-    assert!(total_tokens(&env.scope(Source::Claude).agg) > totals);
+    assert!(total_tokens(&env.scope(Source::Claude).agg) > 0);
     env.cleanup();
 }
 
@@ -2679,44 +2396,6 @@ fn codex_turn_end_closes_open_calls() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_re_read_that_changes_nothing_does_not_upload() {
-    let env = Env::new("composition-v2-same-content");
-    let now = base_now();
-    let cwd = env.cwd();
-    let path = env.root.join("p/s.jsonl");
-    let records = claude_turn(&cwd, now.date(), 1);
-    write_records(&path, &records);
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    assert_eq!(capture.payloads.len(), 1);
-    // Same records, other bytes: a full re-read with the same totals.
-    let spaced: String = records
-        .iter()
-        .map(|record| format!("{record} \n"))
-        .collect();
-    fs::write(&path, spaced).unwrap();
-    let stats = env.run(
-        Source::Claude,
-        now + time::Duration::days(1),
-        Some(&mut capture),
-    );
-    assert!(stats.bytes_repair > 0);
-    assert_eq!((stats.upload_unchanged, capture.payloads.len()), (1, 1));
-    let scope = env.scope(Source::Claude);
-    let ack: super::upload::UploadAck = serde_json::from_slice(
-        &fs::read(super::upload::ack_path(
-            &env.state,
-            Source::Claude,
-            &scope.scope_id,
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ack.generation, scope.generation);
-    env.cleanup();
-}
-
 /// Lines of every family the reader classifies: tool calls (a shell
 /// command with several parts, reads, an add-on tool), attachments (an
 /// instructions reload of several files, a nested instruction file),
@@ -2797,7 +2476,7 @@ fn wire_ids() -> (BTreeSet<String>, BTreeMap<String, String>, BTreeSet<String>) 
 }
 
 #[test]
-fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
+fn every_counted_id_is_in_the_shared_fixture() {
     let now = base_now();
     let (kinds, part_kind, file_parts) = wire_ids();
     for source in [Source::Claude, Source::Codex] {
@@ -2814,53 +2493,27 @@ fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
                 &codex,
             ),
         }
-        let mut capture = Capture::default();
+        let mut capture = Capture;
         let stats = env.run(source, now, Some(&mut capture));
         assert_eq!(stats.files_read, 1, "{source:?}");
-        assert_eq!(
-            (stats.upload_dropped_non_v2, stats.upload_dropped_unsafe),
-            (0, 0),
-            "{source:?}"
-        );
         assert_eq!(stats.lines.unnamed_files, 0, "{source:?}");
-        let payload = &capture.payloads[0];
-        assert_eq!(payload["kinds_version"], 2);
-        let rows = |list: &str| payload[list].as_array().unwrap().clone();
-        let kind_of = |row: &Value, key: &str| row[key].as_str().unwrap().to_string();
-        for row in rows("daily_aggregates") {
-            assert!(kinds.contains(&kind_of(&row, "category")), "{row}");
-        }
-        for row in rows("sessions") {
-            assert!(kinds.contains(&kind_of(&row, "top_kind")), "{row}");
-        }
-        for row in rows("tools") {
-            assert!(kinds.contains(&kind_of(&row, "kind")), "{row}");
-        }
-        for row in rows("parts") {
-            assert_eq!(
-                part_kind.get(&kind_of(&row, "part")),
-                Some(&kind_of(&row, "kind")),
-                "{row}"
-            );
-        }
-        let files = rows("top_files");
-        assert!(!files.is_empty(), "{source:?}");
-        for row in &files {
-            let part = kind_of(row, "part");
-            assert!(file_parts.contains(&part), "{row}");
-            assert_eq!(part_kind.get(&part), Some(&kind_of(row, "category")));
-            // Repo-relative names, never a path.
-            let name = row["relative_path_or_name"].as_str().unwrap();
-            assert!(!name.starts_with('/'), "{name}");
-        }
-        check_server_rules(payload).unwrap();
         // Every kind the fixture lines reach is a kinds_version 2 kind.
         let scope = env.scope(source);
         assert!(scope
             .agg
             .days
             .keys()
-            .all(|(_, kind)| Kind::V2.contains(kind)));
+            .all(|(_, kind)| Kind::V2.contains(kind) && kinds.contains(kind.as_str())));
+        for slot in scope.agg.all_parts.keys() {
+            let kind = part_kind.get(slot.part.as_str()).map(String::as_str);
+            assert_eq!(kind, Some(slot.kind.as_str()));
+        }
+        assert!(!scope.agg.all_files.is_empty(), "{source:?}");
+        for file in scope.agg.all_files.keys() {
+            assert!(file_parts.contains(file.part.as_str()));
+            // Repo-relative names, never a path.
+            assert!(!file.path.starts_with('/'), "{}", file.path);
+        }
         env.cleanup();
     }
 }
@@ -2868,536 +2521,6 @@ fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
 // The server's field rules for a kinds_version 2 upload, copied (not
 // imported) from its request schema: wire ids, part to kind, display-safe
 // text, lengths, caps and uniqueness.
-
-const SERVER_PART_KIND: [(&str, &str); 31] = [
-    ("shell_read", "files_read"),
-    ("file_tool", "files_read"),
-    ("skill_file", "files_read"),
-    ("instructions_later", "files_read"),
-    ("memory_file", "files_read"),
-    ("git", "command_output"),
-    ("search", "command_output"),
-    ("tests_builds", "command_output"),
-    ("other_commands", "command_output"),
-    ("app_control", "computer_use"),
-    ("screenshots", "computer_use"),
-    ("web", "web_and_browser"),
-    ("browser", "web_and_browser"),
-    ("addon", "other_tools"),
-    ("agent_reports", "other_tools"),
-    ("background_reports", "other_tools"),
-    ("built_in_other", "other_tools"),
-    ("tool_descriptions_later", "automatic_additions"),
-    ("lists_updated", "automatic_additions"),
-    ("instructions_reloaded", "automatic_additions"),
-    ("memory_reloaded", "automatic_additions"),
-    ("compaction_summary", "automatic_additions"),
-    ("reminders", "automatic_additions"),
-    ("environment", "automatic_additions"),
-    ("hook_output", "automatic_additions"),
-    ("files_mentioned", "automatic_additions"),
-    ("files_changed", "automatic_additions"),
-    ("start_not_measured", "automatic_additions"),
-    ("other", "automatic_additions"),
-    ("by_you", "your_prompts"),
-    ("by_agent", "your_prompts"),
-];
-
-const SERVER_FILE_FIELDS: [&str; 10] = [
-    "relative_path_or_name",
-    "category",
-    "events",
-    "tokens_entered_est",
-    "last_accessed_at",
-    "part",
-    "events_30d",
-    "tokens_entered_est_30d",
-    "session_count",
-    "session_count_30d",
-];
-
-const SERVER_KINDS: [&str; 7] = [
-    "files_read",
-    "command_output",
-    "computer_use",
-    "web_and_browser",
-    "other_tools",
-    "automatic_additions",
-    "your_prompts",
-];
-
-const SERVER_FORBIDDEN_TEXT: [&str; 14] = [
-    "/users/",
-    "\\users\\",
-    "/home/",
-    "\\home\\",
-    "file://",
-    "transcript_path",
-    "workspace_path",
-    "full_transcript_path",
-    "authorization:",
-    "bearer ",
-    "otdev_",
-    "otsi_",
-    "otsr_",
-    "otrelay_",
-];
-
-/// Display-safe text the server keeps as sent: normalized whitespace, no
-/// forbidden fragment, within `max` characters.
-fn server_text(field: &str, value: &Value, max: usize) -> Result<String, String> {
-    let text = value.as_str().ok_or(format!("{field}: not text"))?;
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || normalized != text {
-        return Err(format!("{field}: blank or not normalized: {text:?}"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{field}: longer than {max}"));
-    }
-    let lowered = text.to_lowercase();
-    if let Some(fragment) = SERVER_FORBIDDEN_TEXT.iter().find(|f| lowered.contains(**f)) {
-        return Err(format!("{field}: contains {fragment:?}"));
-    }
-    if crate::key_shapes::holds_ingest_key_start(&lowered) {
-        return Err(format!("{field}: contains the start of a key"));
-    }
-    Ok(text.to_string())
-}
-
-fn ymd_date(text: &str) -> Option<Date> {
-    let mut parts = text.splitn(3, '-').map(str::parse::<u32>);
-    let (year, month, day) = (
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    );
-    Date::from_calendar_date(year as i32, Month::try_from(month as u8).ok()?, day as u8).ok()
-}
-
-fn check_server_rules(payload: &Value) -> Result<(), String> {
-    let kinds: BTreeSet<&str> = SERVER_KINDS.into_iter().collect();
-    let part_kind: BTreeMap<&str, &str> = SERVER_PART_KIND.into_iter().collect();
-    let date = |field: &str| -> Result<Date, String> {
-        let text = payload[field].as_str().ok_or(format!("{field} missing"))?;
-        ymd_date(text).ok_or(format!("{field}: {text}"))
-    };
-    if payload["kinds_version"] != 2 {
-        return Err("kinds_version".into());
-    }
-    let (start, end, floor) = (
-        date("window_start")?,
-        date("window_end")?,
-        date("retention_floor")?,
-    );
-    if end < start || (end - start).whole_days() + 1 > 92 || floor > end {
-        return Err("window".into());
-    }
-    for (field, min, max) in [("machine_id", 1, 128), ("workspace_hash", 16, 128)] {
-        let len = payload[field].as_str().map_or(0, str::len);
-        if len < min || len > max {
-            return Err(format!("{field} length"));
-        }
-    }
-    for (label, source) in [
-        ("workspace_label", "workspace_label_source"),
-        ("repository_label", "repository_label_source"),
-    ] {
-        if !payload[label].is_null() {
-            let text = server_text(label, &payload[label], 255)?;
-            if payload[source].is_null() {
-                return Err(format!("{source} missing"));
-            }
-            if label == "repository_label" && (text.contains('/') || text.contains("://")) {
-                return Err("repository_label".into());
-            }
-        }
-    }
-    let rows = |list: &str| payload[list].as_array().cloned().unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    let daily = rows("daily_aggregates");
-    if daily.len() > 92 * 10 {
-        return Err("daily cap".into());
-    }
-    for row in &daily {
-        let day = ymd_date(row["date"].as_str().unwrap_or("")).ok_or("daily date")?;
-        let kind = row["category"].as_str().unwrap_or("");
-        if day < start
-            || day > end
-            || !kinds.contains(kind)
-            || !seen.insert((day, kind.to_string()))
-        {
-            return Err(format!("daily row {row}"));
-        }
-    }
-    let files = rows("top_files");
-    if files.len() > 100 {
-        return Err("files cap".into());
-    }
-    for row in &files {
-        let name = server_text("relative_path_or_name", &row["relative_path_or_name"], 512)?;
-        if name.starts_with(['/', '\\', '~'])
-            || name.contains(":/")
-            || name.contains(":\\")
-            || name.replace('\\', "/").split('/').any(|part| part == "..")
-        {
-            return Err(format!("file name {name}"));
-        }
-        let kind = row["category"].as_str().unwrap_or("");
-        if !kinds.contains(kind) {
-            return Err(format!("file kind {kind}"));
-        }
-        if let Some(part) = row["part"].as_str() {
-            if part_kind.get(part) != Some(&kind) {
-                return Err(format!("file part {part}"));
-            }
-        }
-        // The file input forbids other fields; the session counts are the
-        // optional non-negative integers the server adds for kinds_version 2.
-        for (field, value) in row.as_object().into_iter().flatten() {
-            if !SERVER_FILE_FIELDS.contains(&field.as_str()) {
-                return Err(format!("file field {field}"));
-            }
-            if field.starts_with("session_count") && value.as_u64().is_none() {
-                return Err(format!("file {field} {value}"));
-            }
-        }
-    }
-    let sessions = rows("sessions");
-    if sessions.len() > 200 {
-        return Err("sessions cap".into());
-    }
-    for row in &sessions {
-        let hash = row["session_id_hash"].as_str().unwrap_or("");
-        let kind = row["top_kind"].as_str().unwrap_or("");
-        if hash.len() < 8
-            || hash.len() > 128
-            || !kinds.contains(kind)
-            || !row["top_category"].is_null()
-        {
-            return Err(format!("session {row}"));
-        }
-    }
-    let mut per_period: BTreeMap<(String, &str), usize> = BTreeMap::new();
-    let mut unique = BTreeSet::new();
-    let parts = rows("parts");
-    for row in &parts {
-        let (kind, part) = (
-            row["kind"].as_str().unwrap_or(""),
-            row["part"].as_str().unwrap_or(""),
-        );
-        if part_kind.get(part) != Some(&kind) {
-            return Err(format!("part {part} under {kind}"));
-        }
-        let server = if row["server"].is_null() {
-            None
-        } else {
-            if part != "addon" {
-                return Err("server off the addon part".into());
-            }
-            Some(server_text("part server", &row["server"], 64)?)
-        };
-        let window = row["window"].as_str().unwrap_or("").to_string();
-        if !unique.insert((window.clone(), part.to_string(), server)) {
-            return Err(format!("repeated part {row}"));
-        }
-        *per_period.entry((window, "parts")).or_default() += 1;
-    }
-    for row in &rows("tools") {
-        let label = server_text("tool label", &row["label"], 64)?;
-        let server = if row["server"].is_null() {
-            None
-        } else {
-            let server = server_text("tool server", &row["server"], 64)?;
-            if !label.starts_with(&format!("{server}/")) {
-                return Err(format!("tool label {label} without its server"));
-            }
-            Some(server)
-        };
-        if !kinds.contains(row["kind"].as_str().unwrap_or("")) {
-            return Err(format!("tool kind {row}"));
-        }
-        let window = row["window"].as_str().unwrap_or("").to_string();
-        if !unique.insert((window.clone(), label, server)) {
-            return Err(format!("repeated tool {row}"));
-        }
-        *per_period.entry((window, "tools")).or_default() += 1;
-    }
-    for ((window, list), count) in per_period {
-        let cap = if list == "parts" { 48 } else { 20 };
-        if count > cap || !["7d", "30d", "all"].contains(&window.as_str()) {
-            return Err(format!("{list} in {window}: {count}"));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn upload_labels_need_a_fetched_hint_that_allows_them() {
-    use super::aggregate::Bucket;
-    use super::scope::{SavedIdentity, Scope};
-    use crate::snapshot_client::decode_activity_hint;
-    use crate::snapshots::SnapshotUploadPolicy;
-    let now = base_now();
-    let today = day_of(now.date());
-    let window = Window::ending(today);
-    let mut scope = Scope::new(
-        "scope",
-        ScopeInfo {
-            workspace_hash: "f".repeat(64),
-            workspace_path: "/w/repo".into(),
-            identity: SavedIdentity {
-                repository_hash: Some("e".repeat(64)),
-                repository_label: Some("repo".into()),
-                repository_label_source: Some("git_root".into()),
-                repository_identity_source: Some("git_common_dir".into()),
-                workspace_kind: Some("repository_root".into()),
-                workspace_label: Some("repo".into()),
-            },
-            common_dir: None,
-        },
-    );
-    let bucket = Bucket {
-        events: 1,
-        tokens: 10,
-        residency: 10,
-        images: 0,
-    };
-    scope.agg.days.insert((today, Kind::FilesRead), bucket);
-    scope.agg.day_generation.insert(today, 1);
-    let payload = |policy: SnapshotUploadPolicy| {
-        let mut capture = Capture::default();
-        let target = UploadTarget {
-            uploader: &mut capture,
-            machine_id: "machine-test",
-            destination: "device|machine|api",
-            policy,
-            details_enabled: false,
-            names_withheld: false,
-            start: None,
-        };
-        let (request, _) =
-            super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
-        serde_json::to_value(&request).unwrap()
-    };
-    let hint = |labels: bool| {
-        decode_activity_hint(json!({
-            "source": "claude-code", "server_time": "2026-10-25T10:00:00Z",
-            "record_count_15m": 0, "record_count_24h": 0,
-            "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-            "workspace_labels_enabled": labels,
-            "recommended_scan_after": "2026-10-25T10:05:00Z",
-        }))
-        .unwrap()
-    };
-
-    // Policy ON keeps today's labelled payload.
-    let on = payload(SnapshotUploadPolicy::from_hint(&hint(true)));
-    assert_eq!(on, payload(SnapshotUploadPolicy::default()));
-    assert_eq!(on["workspace_label"], "repo");
-    assert_eq!(on["repository_label"], "repo");
-    // Policy OFF and a failed hint fetch both withhold every label.
-    let withheld = payload(SnapshotUploadPolicy::MOST_PRIVATE);
-    assert_eq!(
-        payload(SnapshotUploadPolicy::from_hint(&hint(false))),
-        withheld
-    );
-    for field in [
-        "workspace_label",
-        "workspace_label_source",
-        "repository_label",
-        "repository_label_source",
-    ] {
-        assert!(withheld[field].is_null(), "{field} must be withheld");
-    }
-    assert_eq!(withheld["repository_hash"], on["repository_hash"]);
-}
-
-#[test]
-fn a_maximal_upload_meets_the_server_field_rules() {
-    use super::aggregate::{Bucket, FileKey, FileTotals, Slot, ToolTotals};
-    use super::scope::{SavedIdentity, Scope};
-    use crate::composition_kinds::Part;
-    // Every Rust part maps to the server's kind.
-    let server_parts: BTreeMap<&str, &str> = SERVER_PART_KIND.into_iter().collect();
-    for part in ALL_PARTS.iter().filter(|part| part.kind().is_some()) {
-        assert_eq!(
-            server_parts.get(part.as_str()).copied(),
-            part.kind().map(|kind| kind.as_str()),
-            "{}",
-            part.as_str()
-        );
-    }
-    let now = base_now();
-    let today = day_of(now.date());
-    let window = Window::ending(today);
-    let mut scope = Scope::new(
-        "scope",
-        ScopeInfo {
-            workspace_hash: "f".repeat(64),
-            workspace_path: "/w/repo".into(),
-            identity: SavedIdentity {
-                repository_hash: Some("e".repeat(64)),
-                repository_label: Some("repo".into()),
-                repository_label_source: Some("git_root".into()),
-                repository_identity_source: Some("git_common_dir".into()),
-                workspace_kind: Some("linked_worktree".into()),
-                workspace_label: Some("repo".into()),
-            },
-            common_dir: None,
-        },
-    );
-    let bucket = |tokens: u64| Bucket {
-        events: 1,
-        tokens,
-        residency: tokens,
-        images: 0,
-    };
-    let agg = &mut scope.agg;
-    for day in window.floor..=today {
-        for kind in Kind::V2.iter().copied().chain([Kind::ShellOutput]) {
-            agg.days.insert((day, kind), bucket(10));
-        }
-        agg.day_generation.insert(day, 1);
-    }
-    let mut slots: Vec<(Slot, u64)> = ALL_PARTS
-        .iter()
-        .filter_map(|part| Some((Slot::plain(part.kind()?, *part), 10)))
-        .collect();
-    slots.push((Slot::plain(Kind::ShellOutput, Part::Unsplit), 10));
-    let long_server = "s".repeat(70);
-    let named = "otel_4318|otel_collector|two  spaces|two spaces".split('|');
-    let servers: Vec<String> = (0..14)
-        .map(|n| format!("server{n}"))
-        .chain(named.chain([&*long_server]).map(str::to_string))
-        .collect();
-    for (n, server) in servers.iter().enumerate() {
-        let slot = Slot {
-            kind: Kind::OtherTools,
-            part: Part::Addon,
-            server: Some(server.as_str().into()),
-        };
-        slots.push((slot, 10_000 + n as u64));
-    }
-    for (slot, tokens) in slots {
-        agg.day_parts.insert((today, slot.clone()), bucket(tokens));
-        agg.all_parts.insert(slot, bucket(tokens));
-    }
-    let long_label = format!("server1/{}", "t".repeat(80));
-    let long_server_tool = format!("{long_server}/tool");
-    let tools: Vec<String> = (0..30)
-        .map(|n| format!("tool{n}"))
-        .chain(
-            [
-                "otel_4318/tool",
-                "/Users/me/tool",
-                "bearer abc",
-                long_label.as_str(),
-                long_server_tool.as_str(),
-                "two  spaces/tool",
-                "two spaces/tool",
-                // The cap would end this label in a space.
-                &format!("s/{} y", "x".repeat(61)),
-            ]
-            .map(str::to_string),
-        )
-        .collect();
-    for (n, tool) in tools.iter().enumerate() {
-        let totals = ToolTotals {
-            calls: 1,
-            // The special labels rank first, so the top 20 holds them.
-            tokens: if n >= 30 {
-                2_000 + n as u64
-            } else {
-                1_000 - n as u64
-            },
-            sessions: 1,
-            kind: Some(Kind::CommandOutput),
-        };
-        agg.day_tools.insert((today, tool.as_str().into()), totals);
-        agg.all_tools.insert(tool.as_str().into(), totals);
-    }
-    agg.all_tools.insert(
-        "legacy".into(),
-        ToolTotals {
-            calls: 1,
-            tokens: 5_000,
-            sessions: 1,
-            kind: Some(Kind::ShellOutput),
-        },
-    );
-    for n in 0..150 {
-        let key = FileKey {
-            path: format!("src/file{n}.rs").into(),
-            kind: Kind::FilesRead,
-            part: Part::FileTool,
-        };
-        let totals = FileTotals {
-            events: 1,
-            tokens: 1_000 + n,
-            last: Some(now.unix_timestamp()),
-        };
-        agg.day_files.insert((today, key.clone()), totals);
-        agg.all_files.insert(key, totals);
-    }
-    for n in 0..300u64 {
-        let kind = if n == 0 {
-            Kind::ShellOutput
-        } else {
-            Kind::FilesRead
-        };
-        let totals = agg
-            .sessions
-            .entry(format!("session-{n}").into())
-            .or_default();
-        totals.started = Some(now.unix_timestamp());
-        totals.days.push((today, vec![(kind, 10 + n)]));
-    }
-    let mut capture = Capture::default();
-    let target = UploadTarget {
-        uploader: &mut capture,
-        machine_id: "machine-test",
-        destination: "device|machine|api",
-        policy: crate::snapshots::SnapshotUploadPolicy::default(),
-        details_enabled: false,
-        names_withheld: false,
-        start: None,
-    };
-    let (request, dropped) =
-        super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
-    let payload = serde_json::to_value(&request).unwrap();
-    check_server_rules(&payload).unwrap();
-    // Unsafe and long servers join "other add-ons"; unsafe tools drop.
-    let part_servers: BTreeSet<&str> = payload["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|row| row["server"].as_str())
-        .collect();
-    assert!(part_servers.contains("two spaces") && part_servers.contains("otel_collector"));
-    assert!(!part_servers.contains("otel_4318"));
-    assert!(!part_servers.iter().any(|server| server.len() > 64));
-    assert!(payload["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| row["part"] == "addon" && row["server"].is_null()));
-    let labels: BTreeSet<&str> = payload["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|row| row["label"].as_str())
-        .collect();
-    assert!(labels.contains(long_label.chars().take(64).collect::<String>().as_str()));
-    assert!(labels.contains(format!("s/{}", "x".repeat(61)).as_str()));
-    for gone in ["otel_4318/tool", "/Users/me/tool", "bearer abc", "legacy"] {
-        assert!(!labels.contains(gone), "{gone}");
-    }
-    assert!(!labels.iter().any(|label| label.starts_with(&long_server)));
-    // 92 daily rows, the unsplit part (twice), the legacy tool and session.
-    assert_eq!(dropped.non_v2, 92 + 2 + 1 + 1);
-    // Servers (otel and long, per period) and tools (four per period).
-    assert_eq!(dropped.unsafe_text, 2 * 2 + 4 * 2);
-}
 
 #[test]
 fn incremental_scope_totals_equal_full_recompute_after_appends() {
@@ -3434,13 +2557,6 @@ fn incremental_scope_totals_equal_full_recompute_after_appends() {
     }
     let scope = env.scope(Source::Claude);
     assert_same_totals(&scope.agg, &full.agg);
-    let mut recomputed: Vec<_> = scope
-        .files
-        .values()
-        .flat_map(super::scope::checkpoint_members)
-        .collect();
-    recomputed.sort_unstable();
-    assert_eq!(scope.file_sessions, recomputed);
     env.cleanup();
 }
 
@@ -3451,7 +2567,7 @@ fn shard_write_before_manifest_commit_keeps_old_checkpoint_recoverable() {
     let path = env.root.join("p/s.jsonl");
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     env.run(Source::Claude, now, None);
-    let mut scope = env.scope(Source::Claude);
+    let mut scope = env.scope(Source::Claude).scope;
     let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
     let old_offset = scope.files["s.jsonl"].offset;
     scope.files.get_mut("s.jsonl").unwrap().offset += 123;
@@ -3498,7 +2614,7 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
             write_records(path, &records);
         }
         env.run(Source::Claude, now, None);
-        let mut scope = env.scope(Source::Claude);
+        let mut scope = env.scope(Source::Claude).scope;
         let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
         let checkpoint = scope.files.get_mut("a.jsonl").unwrap();
         let mut encoded = serde_json::to_value(&*checkpoint).unwrap();
@@ -3532,11 +2648,9 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
             .save_shard(&manifest, id, scope.generation, |_, _| {})
             .unwrap();
         super::scope::save_scope(&manifest, Source::Claude, &scope, &mut 0).unwrap();
-        let members = env.scope(Source::Claude).file_sessions;
         append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
         let more = claude_turn(&env.cwd(), now.date(), 4);
         append_records(&other, &more);
-        let before = total_tokens(&env.scope(Source::Claude).agg);
         let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
         assert_eq!(
             (
@@ -3549,18 +2663,13 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
         );
         assert_eq!(stats.bytes_new, body(&more).len() as u64, "{field}");
         let after = env.scope(Source::Claude);
-        assert_eq!(
-            total_tokens(&after.agg),
-            before + tokens_of(&[&other], &more),
-            "{field}"
-        );
+        // The other file keeps all it counted; the restarted one holds none.
+        assert_eq!(v2_rows(&after.agg), whole_rows(&other), "{field}");
         assert_eq!(
             after.files["a.jsonl"].offset,
             fs::metadata(&path).unwrap().len()
         );
         assert!(after.files["a.jsonl"].ids_known());
-        // Its counted files keep their session counts.
-        assert!(members.iter().all(|row| after.file_sessions.contains(row)));
 
         // Its history can never be replaced, so a rewrite never adds it twice.
         let mut rewritten = claude_turn(&env.cwd(), now.date(), 5);
@@ -3576,26 +2685,6 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
         assert_eq!(total_tokens(&env.scope(Source::Claude).agg), before);
         env.cleanup();
     }
-}
-
-/// Tokens `records` add when appended to the files at `paths`, as one read.
-fn tokens_of(paths: &[&Path], records: &[Value]) -> u64 {
-    let read = |with: bool| {
-        let dir = scratch("composition-tokens-of");
-        let mut reading = Reading::default();
-        for (n, path) in paths.iter().enumerate() {
-            let copy = dir.join(format!("{n}.jsonl"));
-            let mut text = fs::read(path).unwrap();
-            if !with {
-                text.truncate(text.len() - body(records).len());
-            }
-            fs::write(&copy, text).unwrap();
-            reading.read(Source::Claude, &copy, n as u32 + 1, &[]);
-        }
-        fs::remove_dir_all(dir).unwrap();
-        total_tokens(&reading.agg)
-    };
-    read(true) - read(false)
 }
 
 #[test]
@@ -3631,36 +2720,6 @@ fn request_one_is_unmeasured_until_the_first_model_response_including_splits() {
             .any(|slot| slot.kind == Kind::FilesRead));
         fs::remove_dir_all(dir).unwrap();
     }
-}
-
-#[test]
-fn local_open_call_paths_never_appear_in_uploads() {
-    let env = Env::new("composition-open-path-privacy");
-    let now = base_now();
-    let secret_path = env.file("private-scratch/src/example.rs");
-    let records = claude_read_turn(&env.cwd(), now.date(), 1, &secret_path);
-    let path = env.root.join("p/s.jsonl");
-    // Persist a call whose result has not arrived yet.
-    write_records(&path, &records[..1]);
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    let scope = env.scope(Source::Claude);
-    let stored = serde_json::to_string(&scope.files["s.jsonl"]).unwrap();
-    assert!(stored.contains(&secret_path));
-    assert!(!serde_json::to_string(&capture.payloads)
-        .unwrap()
-        .contains(&env.cwd()));
-    append_records(&path, &records[1..]);
-    env.run(
-        Source::Claude,
-        now + time::Duration::days(1),
-        Some(&mut capture),
-    );
-    let wire = serde_json::to_string(&capture.payloads).unwrap();
-    assert!(!wire.contains(&secret_path));
-    assert!(!wire.contains(&env.cwd()));
-    assert!(wire.contains("example.rs"));
-    env.cleanup();
 }
 
 #[test]
@@ -3813,10 +2872,6 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
     for damage in [
         "bad_manifest",
         "missing_manifest",
-        "totals_sha",
-        "missing_totals",
-        "malformed_totals",
-        "unknown_totals_id",
         "inline_manifest",
         "missing_shard",
         "truncated_shard",
@@ -3831,7 +2886,7 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
         for (path, scope) in [(&a, &cwd), (&b, &cwd), (&other, &other_cwd)] {
             write_records(path, &claude_turn(scope, now.date(), 1));
         }
-        let mut capture = Capture::default();
+        let mut capture = Capture;
         env.run(Source::Claude, now, Some(&mut capture));
         append_records(&a, &claude_turn(&cwd, now.date(), 2));
         env.run(
@@ -3878,6 +2933,7 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
             .unwrap()
             .unwrap();
         scope.load_all_shards(&manifest).unwrap();
+        let scope = Counted::of(scope);
         for (key, path) in [
             ("a.jsonl", &a),
             (b.file_name().unwrap().to_str().unwrap(), &b),
@@ -3896,103 +2952,14 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
         );
         assert_eq!(stats.bytes_new, body(&tail).len() as u64);
         assert_eq!(stats.bytes_repair, 0);
-        let counted = total_tokens(
-            &load_scope(&manifest, Source::Claude, &scope_id)
-                .unwrap()
-                .unwrap()
-                .agg,
-        );
+        let counted = total_tokens(&env.scope(Source::Claude).agg);
         assert!(counted > 0);
         let stats = env.run(Source::Claude, now + time::Duration::days(5), None);
         assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
-        assert_eq!(
-            total_tokens(
-                &load_scope(&manifest, Source::Claude, &scope_id)
-                    .unwrap()
-                    .unwrap()
-                    .agg
-            ),
-            counted
-        );
+        assert_eq!(total_tokens(&env.scope(Source::Claude).agg), counted);
         assert_eq!(state_files(&manifest_of(&env, &other_cwd)), before);
         env.cleanup();
     }
-}
-
-#[test]
-fn bad_unchanged_scope_on_due_upload_is_quarantined_and_counted() {
-    for damage in [
-        "bad_manifest",
-        "missing_manifest",
-        "totals_sha",
-        "missing_totals",
-        "malformed_totals",
-        "unknown_totals_id",
-        "inline_manifest",
-    ] {
-        let env = Env::new(&format!("composition-upload-reset-{damage}"));
-        let now = base_now();
-        let path = env.root.join("p/a.jsonl");
-        write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
-        let mut capture = Capture::default();
-        env.run(Source::Claude, now, Some(&mut capture));
-        let manifest = manifest_of(&env, &env.cwd());
-        damage_scope_state(&manifest, damage);
-        let stats = env.run(
-            Source::Claude,
-            now + time::Duration::days(8),
-            Some(&mut capture),
-        );
-        assert_eq!(
-            (
-                stats.bad_state,
-                stats.scopes_quarantined,
-                stats.files_quarantined
-            ),
-            (1, 1, 1),
-            "{damage}"
-        );
-        assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
-        assert_eq!(capture.payloads.len(), 1);
-        env.cleanup();
-    }
-}
-
-/// A due upload is built from the totals alone (their hash is checked); a
-/// damaged shard is found and counted when a read first loads it.
-#[test]
-fn due_upload_sends_verified_totals_and_shard_damage_waits_for_a_read() {
-    let env = Env::new("composition-upload-shard-damage");
-    let now = base_now();
-    let path = env.root.join("p/a.jsonl");
-    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    let manifest = manifest_of(&env, &env.cwd());
-    damage_shard(&manifest, "a.jsonl", "missing");
-    let stats = env.run(
-        Source::Claude,
-        now + time::Duration::days(8),
-        Some(&mut capture),
-    );
-    assert_eq!((stats.bad_state, stats.uploaded), (0, 1));
-    assert_eq!(capture.payloads.len(), 2);
-    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
-    let stats = env.run(
-        Source::Claude,
-        now + time::Duration::days(9),
-        Some(&mut capture),
-    );
-    assert_eq!(
-        (
-            stats.bad_state,
-            stats.scopes_quarantined,
-            stats.files_quarantined
-        ),
-        (1, 1, 1)
-    );
-    assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
-    env.cleanup();
 }
 
 #[test]
@@ -4091,7 +3058,6 @@ fn missing_pin_never_authorizes_history_reads() {
     let path = harvest::index_path(&env.state, Source::Claude);
     let mut index = read_index(&env.state, Source::Claude);
     append_records(&a, &claude_turn(&env.cwd(), now.date(), 2));
-    let before = total_tokens(&env.scope(Source::Claude).agg);
     lose_pins_of_files_seen_by_the_last_scan(&mut index);
     super::checkpoint::write_json(&path, &index).unwrap();
     let stats = env.run(Source::Claude, now + time::Duration::days(1), None);
@@ -4100,18 +3066,17 @@ fn missing_pin_never_authorizes_history_reads() {
     append_records(&a, &claude_turn(&env.cwd(), now.date(), 3));
     let stats = env.run(Source::Claude, now + time::Duration::days(2), None);
     assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
-    assert_eq!(total_tokens(&env.scope(Source::Claude).agg), before);
+    // It starts again at its end, so it holds none of the lines before.
+    assert_eq!(total_tokens(&env.scope(Source::Claude).agg), 0);
     let tail = claude_turn(&env.cwd(), (now + time::Duration::days(3)).date(), 4);
     append_records(&a, &tail);
     let stats = env.run(Source::Claude, now + time::Duration::days(3), None);
     assert_eq!(stats.bytes_new, body(&tail).len() as u64);
-    let counted = total_tokens(&env.scope(Source::Claude).agg);
-    assert!(counted > before);
+    assert!(total_tokens(&env.scope(Source::Claude).agg) > 0);
     // A later rewrite cannot turn the saved EOF boundary into a full read.
     write_records(&a, &claude_turn(&env.cwd(), now.date(), 5));
     let stats = env.run(Source::Claude, now + time::Duration::days(4), None);
     assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
-    assert_eq!(total_tokens(&env.scope(Source::Claude).agg), counted);
     env.cleanup();
 }
 
@@ -4476,7 +3441,6 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
     let path = env.root.join("p/a.jsonl");
     write_records(&path, &claude_turn(&cwd, now.date(), 1));
     env.run(Source::Claude, now, None);
-    let before = total_tokens(&env.scope(Source::Claude).agg);
     let mut index = read_index(&env.state, Source::Claude);
     lose_pins_of_files_seen_by_the_last_scan(&mut index);
     super::checkpoint::write_json(&harvest::index_path(&env.state, Source::Claude), &index)
@@ -4493,7 +3457,7 @@ fn failed_missing_pin_reset_with_equal_offset_stays_pending_after_crash() {
     let stats = env.run(Source::Claude, now + time::Duration::days(3), None);
     assert_eq!(stats.bytes_new + stats.bytes_repair, 0);
     assert!(stats.checkpoint_restarts > 0);
-    assert_eq!(total_tokens(&env.scope(Source::Claude).agg), before);
+    assert_eq!(total_tokens(&env.scope(Source::Claude).agg), 0);
     env.cleanup();
 }
 
@@ -4610,13 +3574,11 @@ mod session_ids_and_openings;
 mod claude_copies;
 mod claude_replays;
 mod codex_compaction;
-mod details;
 mod fixture_readings;
 mod full_reads;
 mod line_reads;
 mod runs;
 mod send_check;
-mod upload_policy_tests;
 
 mod counting;
 mod write_bytes;

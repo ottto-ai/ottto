@@ -1043,17 +1043,12 @@ takes the slot's initial clock write. Each source takes its own hint and
 gate samples. If no source takes the initial sample, the worker logs any
 pending clock bytes and errors once under `source=none`, outside product ratios.
 
-The daily totals take their names from the same settings answer
-(`upload::DailyNames`). A result names its tool and file only when the times on
-its line and on its call's line fall on the same UTC day, and an open call
-keeps its day in the checkpoint. The line that named the working folder must be
-from that day too, because a path can hang on it, so its day is kept as well.
-The answer can give a first day for names. Lists by day then start there, a
-file list goes by name once every day in it may, and the all-time lists, which
-hold no days, go without names. The receipt keeps the day, so a later one sends
-a folder once more. Without an answer the daily totals wait, counted as
-`daily_waited_no_answer` in `counts` on the `session_days` line. Session days
-go on under their own check.
+A result names its tool and file only when the times on its line and on its
+call's line fall on the same UTC day, and an open call keeps its day in the
+checkpoint. The line that named the working folder must be from that day too,
+because a path can hang on it, so its day is kept as well. Without a settings
+answer at the start of a pass nothing is sent in it, also when a later request
+is answered.
 
 For Codex, incoming text shares measured growth by estimated token count
 where available. The first counted group in a user or developer message
@@ -1239,7 +1234,6 @@ each are listed in this form. Other reads count by type. A path needs
 permission on the result and its call, including every command in a cell.
 A failed or refused Claude Code call supplies no path. The reader resolves
 `..` in the text before checking the file in the session's repository.
-The separate daily list (`top_files`) can still use a bare file name outside it.
 
 With `session_days_file_costs_ok`, labels and path permission, a typed day
 can send 16 columns. Each row identifies a file or group, its type and
@@ -1445,8 +1439,8 @@ Names come from two places. A start takes those of the instruction updates its
 request shows, then those of the file. The file's own updates, on lines that may
 give a name, fill a table in its counting record (`v2/connectors.rs`). A call
 logged under an id is read as the same tool of that named server, so its call,
-its result and its daily totals count like those of a terminal session, and a
-loaded definition goes by the same name. The name is fixed at the call. A
+its result and its definition count like those of a terminal session, under
+the same name. The name is fixed at the call. A
 definition keeps its first name until a compaction. Two ids with one name are
 one server. Without a name, with one that cannot be sent, or with a tool whose
 name reads as a public product's, the row keeps the words it has for an id. The
@@ -1600,8 +1594,9 @@ limit ranks as 20 lines and the first wins a tie, with `other`, or one of the
 fixed pairs. A program that usually prints one line gives way to a listed one
 that prints more.
 Counting continues at the same offset and generation. The sender publishes changed checkpoint
-shards through the existing manifest before saving the projection, preserving
-the composition totals and generation even when the source file is absent.
+shards through the existing manifest before saving the projection, keeping the
+generation even when the source file is absent. Each generation also has a
+totals file that holds nothing; a build that sends daily totals needs it.
 A withheld receipt from an older writer invalidates the record's label
 confirmation before counting or sending, including on subsequent days.
 Before staging replacements under the worker lease, it removes unpublished
@@ -1613,7 +1608,7 @@ first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
 
 Each publication adds changed session-day shards to the scope's outstanding
-set. The sender loads the manifest without totals and reads only those
+set. The sender loads the manifest and reads only those
 shards. A missing, empty or invalid set, a generation or label mismatch,
 or an unknown or conflicting receipt owner triggers a scan of every shard
 in that scope and increments `full_scan` once. The label check includes

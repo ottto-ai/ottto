@@ -97,7 +97,7 @@ fn sent(name: &str, labels: bool, fill: fn(&mut Window)) -> Relay {
         labels_on_since: labels.then_some(0),
         ..hint("a", TODAY)
     });
-    example.pass(false);
+    example.pass();
     assert_eq!(example.relay.bodies.len(), 1, "{name}");
     example.relay
 }
@@ -210,7 +210,7 @@ fn send_days(
         skills_cache,
         ..hint("a", TODAY)
     });
-    example.pass(false);
+    example.pass();
     assert_eq!(example.relay.bodies.len(), 1);
     example
 }
@@ -256,7 +256,7 @@ fn saved_types_leave_original_post_bytes_unchanged_without_permission() {
         let mut example = send_days("whole", [day], false, false);
         assert_eq!(example.relay.last_body.as_slice(), expected);
         example.relay.live.as_mut().unwrap().token_types = true;
-        example.pass(false);
+        example.pass();
         assert_eq!(example.relay.bodies.len(), 1);
     }
 }

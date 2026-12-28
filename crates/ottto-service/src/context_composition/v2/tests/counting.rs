@@ -1,7 +1,6 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
-mod busy_server;
 mod compressed;
 mod connectors;
 mod deleted_folders;
@@ -15,7 +14,6 @@ mod unsent_days;
 pub(super) struct Flip {
     at: Option<OffsetDateTime>,
     pub(super) hints: usize,
-    payloads: Vec<Value>,
     accept: bool,
     pub(super) session_days: Vec<Vec<u8>>,
 }
@@ -40,11 +38,6 @@ impl Uploader for Flip {
             }))
             .unwrap(),
         ))
-    }
-    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-        assert!(!crate::start_token_meter::lent_for_test());
-        self.payloads.push(request.clone());
-        Ok(UploadReceipt::default())
     }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         assert!(!crate::start_token_meter::lent_for_test());
@@ -96,10 +89,6 @@ fn upload_pass(
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",
-        destination: "device|machine|api",
-        policy: crate::snapshots::SnapshotUploadPolicy::default(),
-        details_enabled: false,
-        names_withheld: false,
         start: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), cutoff)
@@ -194,8 +183,6 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
         (1, 0, 0)
     );
     assert_eq!(env.scope(source).files.len(), 1);
-    assert_eq!(uploader.payloads.len(), 1);
-    assert!(!uploader.payloads[0].to_string().contains("outside-session"));
     assert_eq!(uploader.session_days.len(), 1);
     let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
     let units = posted["units"].as_array().unwrap();
@@ -210,8 +197,9 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
         let stats = upload_pass(&env, now, &roots, Some(roster), &mut uploader, None);
         assert_eq!((stats.bytes_new, stats.moved), (0, 0));
     }
-    let sent = serde_json::to_string(&uploader.payloads).unwrap();
-    assert!(!sent.contains("outside-session"));
+    for sent in &uploader.session_days {
+        assert!(!String::from_utf8_lossy(sent).contains("outside-session"));
+    }
     env.cleanup();
 }
 
@@ -655,51 +643,24 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     assert!(!serde_json::to_string(&cp.parse.counts)
         .unwrap()
         .contains("masked_name"));
-    assert!(!uploader.payloads.is_empty());
     env.cleanup();
 }
 
 #[test]
-fn receipts_keyed_by_destination_survive_another_accounts_upload() {
-    let env = Env::new("counting-acks");
-    let now = base_now();
-    let source = Source::Claude;
-    write_session(&env, source, "a", now.date());
-    let mut capture = Capture::default();
-    env.run(source, now, Some(&mut capture));
-    let scope = env.scope(source);
-    let path = upload::ack_path(&env.state, source, &scope.scope_id);
-    let mut ack = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
-    ack["destination"] = json!("another-account");
-    ack["windows"] = json!({"another/1/12":{"revision":3,"answered":true,"invalid_build":null,
-        "withheld":true,"folder":null}});
-    checkpoint::write_json(&path, &ack).unwrap();
-    env.run(source, now + time::Duration::days(1), Some(&mut capture));
-    let saved = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
-    assert_ne!(saved["destination"], ack["destination"]);
-    assert_eq!(saved["windows"], ack["windows"]);
-    env.cleanup();
+fn unreadable_clock_allows_reading_with_counting_off() {
+    reading_with_failed_clock(false);
 }
 
 #[test]
-fn unreadable_clock_allows_due_composition_uploads_with_counting_off() {
-    composition_with_failed_clock(false);
+fn failed_clock_writes_allow_reading_with_counting_off() {
+    reading_with_failed_clock(true);
 }
 
-#[test]
-fn failed_clock_writes_allow_due_composition_uploads_with_counting_off() {
-    composition_with_failed_clock(true);
-}
-
-fn composition_with_failed_clock(fail_write: bool) {
-    struct Off(Capture);
+fn reading_with_failed_clock(fail_write: bool) {
+    struct Off;
     impl Uploader for Off {
         fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
             Ok(window_upload::Hint::default().into())
-        }
-
-        fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-            self.0.upload(request)
         }
     }
 
@@ -721,21 +682,12 @@ fn composition_with_failed_clock(fail_write: bool) {
         }
         assert!(begin_run(&env.state, now, &env.clock).unwrap().is_some());
         write_session(&env, source, "a", now.date());
-        let mut off = Off(Capture::default());
-        let mut stats = env.run(source, now, Some(&mut off));
+        let mut stats = env.run(source, now, Some(&mut Off));
         assert_eq!(stats.windows["clock_unreadable"], 1);
         env.clock.finish_source(&mut stats);
         assert_eq!(stats.windows["clock_unreadable"], 2);
         assert!(stats.session_days(source).contains(" clock=0 "));
-        assert_eq!(
-            (stats.scan_errors, stats.files_read, stats.uploaded),
-            (0, 1, 1)
-        );
-        assert_eq!(off.0.payloads.len(), 1);
-        assert!(!off.0.payloads[0]["daily_aggregates"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert_eq!((stats.scan_errors, stats.files_read), (0, 1));
         assert!(env
             .scope(source)
             .files
@@ -804,9 +756,6 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
         }
         fn binding_current(&self, _: &str) -> bool {
             false
-        }
-        fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
-            panic!("read was not skipped")
         }
     }
     let env = Env::new("local-pass-failure");
@@ -880,7 +829,7 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
     assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
     assert_eq!(keys(), original);
 
-    let mut scope = env.scope(Source::Claude);
+    let mut scope = env.scope(Source::Claude).scope;
     let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
     let cp = scope.files.get_mut("session.jsonl").unwrap();
     let mut encoded = json!(&cp.parse);
@@ -961,7 +910,7 @@ fn codex_resumes_after_compression_and_sends_only_the_new_day() {
                 assert_eq!(scope.files[key].status, Status::Done);
                 assert!(scope.files[key].cold.is_some());
             }
-            assert!(uploader.session_days.is_empty() && uploader.payloads.is_empty());
+            assert!(uploader.session_days.is_empty());
         }
         let new = body(&turn).len() as u64;
         lines.extend(turn);
@@ -995,16 +944,11 @@ fn codex_resumes_after_compression_and_sends_only_the_new_day() {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0]["day"], day.to_string());
         assert_eq!(units[0]["requests"], 1);
-        assert_eq!(uploader.payloads.len(), 1);
-        let daily = uploader.payloads.pop().unwrap();
-        let rows = daily["daily_aggregates"].as_array().unwrap();
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|row| row["date"] == day.to_string()));
 
         TRANSCRIPT_BYTES.set(0);
         let quiet = env.run(source, now, Some(&mut uploader));
         assert_eq!((quiet.files_read, TRANSCRIPT_BYTES.get()), (0, 0));
-        assert!(uploader.session_days.is_empty() && uploader.payloads.is_empty());
+        assert!(uploader.session_days.is_empty());
     }
     env.cleanup();
 }
@@ -1014,12 +958,13 @@ fn codex_after_compression_changes_no_day_before_its_limits() {
     let now = base_now();
     let day = |ago| now.date() - time::Duration::days(ago);
     let days = [92, 91, 14, 13, 12, 0].map(day);
-    let expected = |age| BTreeSet::from_iter(days.into_iter().filter(|&d| d >= day(age)));
+    let expected =
+        |age| BTreeSet::from_iter(days.iter().filter(|&&d| d >= day(age)).map(Date::to_string));
     let posted = |rows: &Value, key: &str| {
-        let date = |r: &Value| ymd_date(r[key].as_str().unwrap()).unwrap();
+        let date = |r: &Value| r[key].as_str().unwrap().to_owned();
         BTreeSet::from_iter(rows.as_array().unwrap().iter().map(date))
     };
-    for (start, daily, sessions) in [(None, 91, 13), (Some(day_of(day(12))), 12, 12)] {
+    for (start, sessions) in [(None, 13), (Some(day_of(day(12))), 12)] {
         let mut env = Env::uninstalled("codex-compression-limits");
         env.start = start;
         let path = env.root.join("a.jsonl");
@@ -1032,7 +977,6 @@ fn codex_after_compression_changes_no_day_before_its_limits() {
         write_records(&path, &lines[..1]);
         let header = pass(&mut uploader);
         assert_eq!(header.bytes_new, body(&lines[..1]).len() as u64);
-        uploader.payloads.clear();
         fs::rename(&path, path.with_extension("jsonl.zst")).unwrap();
         assert_eq!(pass(&mut uploader).archived, 1);
 
@@ -1043,12 +987,10 @@ fn codex_after_compression_changes_no_day_before_its_limits() {
         let stats = pass(&mut uploader);
         assert_eq!(stats.bytes_new, body(&lines[1..]).len() as u64);
         assert_eq!((stats.bytes_head, stats.bytes_repair), (0, 0));
-        let totals = uploader.payloads.pop().unwrap();
         let post: Value = serde_json::from_slice(&uploader.session_days.pop().unwrap()).unwrap();
-        assert_eq!(posted(&totals["daily_aggregates"], "date"), expected(daily));
         assert_eq!(posted(&post["units"], "day"), expected(sessions));
         pass(&mut uploader);
-        assert!(uploader.payloads.is_empty() && uploader.session_days.is_empty());
+        assert!(uploader.session_days.is_empty());
         env.cleanup();
     }
 }
@@ -1064,7 +1006,6 @@ fn codex_meter_ends_before_checkpoint_and_upload_even_after_a_failed_read() {
     };
     let (path, _) = write_session(&env, Source::Codex, "c1", now.date());
     env.run(Source::Codex, now, Some(&mut uploader));
-    uploader.payloads.clear();
     let stamp = ts(now.date(), 10);
     append_records(
         &path,
@@ -1084,7 +1025,6 @@ fn codex_meter_ends_before_checkpoint_and_upload_even_after_a_failed_read() {
     assert_eq!(counts()[2], before[2] + 1);
     let retried = env.run(Source::Codex, now, Some(&mut uploader));
     assert_eq!(retried.scopes_committed, 1);
-    assert!(!uploader.payloads.is_empty());
     assert!(!uploader.session_days.is_empty());
     let after = counts();
     assert_eq!(after[0], before[0] + 2);
@@ -1193,5 +1133,39 @@ fn unreadable_saved_verdicts_are_counted_on_the_pass() {
     fs::write(env.state.join("composition-start-verdicts.jsonl"), "torn\n").unwrap();
     let stats = env.run(Source::Claude, born, None);
     assert_eq!(stats.windows["verdicts_unreadable"], 1);
+    env.cleanup();
+}
+
+/// [format] A build that also sends daily totals reads its own fields of the
+/// receipts file back as it wrote them.
+#[test]
+fn a_saved_receipt_keeps_the_fields_of_an_older_build() {
+    let env = Env::new("counting-acks");
+    let (now, source) = (base_now(), Source::Claude);
+    let path = env.root.join("p/session.jsonl");
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(source, now, Some(&mut uploader));
+    let file = upload::ack_path(&env.state, source, &env.scope(source).scope_id);
+    let older = json!({"generation":7, "state_sha":"sha", "posted_at":5, "destination":"d"});
+    let mut saved = older.clone();
+    saved["names_enabled"] = json!(true);
+    checkpoint::write_json(&file, &saved).unwrap();
+    append_records(
+        &path,
+        &[json!({"type":"system","subtype":"compact_boundary","uuid":"closed"})],
+    );
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    env.run(source, now + time::Duration::hours(1), Some(&mut uploader));
+    assert_eq!(uploader.session_days.len(), 1);
+    let saved = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    for field in ["generation", "state_sha", "posted_at", "destination"] {
+        assert_eq!(saved[field], older[field], "{field}");
+    }
+    assert_eq!(saved["windows"].as_object().unwrap().len(), 1);
     env.cleanup();
 }

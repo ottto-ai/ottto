@@ -1,41 +1,21 @@
-//! Which account a changed-days upload belongs to when the signed-in account
-//! changes during a pass, and between two passes.
+//! Which account a session day belongs to when the signed-in account changes
+//! during a pass, and between two passes.
 use super::*;
-use crate::context_composition::v2::upload::{DailyNames, ALL_DAYS};
 use std::{cell::Cell, rc::Rc};
 
 /// Tools used before and after the change; each shows up only as a name.
 const BEFORE: &str = "amber";
 const AFTER: &str = "cedar";
-const AGAIN: &str = "maple";
-
-/// One upload: the account whose credential it carries, the account signed in
-/// when it goes out, and its body.
-struct Sent {
-    credential: &'static str,
-    signed_in: &'static str,
-    body: Value,
-}
 
 /// Like `ClientUploader`: one credential for the whole pass, and the
 /// signed-in account read again only when it is asked for.
 struct Pass {
     credential: &'static str,
     signed_in: Rc<Cell<&'static str>>,
-    sent: Vec<Sent>,
     /// The bodies with session days, in the order sent.
     session_days: Vec<Value>,
     /// The days of every session day body, in the order sent.
     days_sent: Vec<String>,
-    /// Uploads fail.
-    refuse: bool,
-    /// The app is paused once this many uploads went out, while the next one
-    /// waits for its turn.
-    pause_after: Option<usize>,
-    paused: Cell<bool>,
-    /// Uploads tried, failed ones too.
-    attempts: usize,
-    names: DailyNames,
     /// The server names a start at noon of this day.
     named: Option<i64>,
 }
@@ -52,13 +32,7 @@ impl Uploader for Pass {
         ))
     }
     fn binding_current(&self, _destination: &str) -> bool {
-        if self.pause_after.is_some_and(|n| self.sent.len() >= n) {
-            self.paused.set(true);
-        }
         self.signed_in.get() == self.credential
-    }
-    fn source_on(&self) -> bool {
-        !self.paused.get()
     }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         let body: Value = serde_json::from_slice(body)?;
@@ -67,21 +41,6 @@ impl Uploader for Pass {
             .extend(units.map(|unit| unit["day"].as_str().unwrap().to_owned()));
         self.session_days.push(body);
         anyhow::bail!("not answered")
-    }
-    fn daily_names(&self) -> DailyNames {
-        self.names
-    }
-    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
-        self.attempts += 1;
-        if self.refuse {
-            anyhow::bail!("offline");
-        }
-        self.sent.push(Sent {
-            credential: self.credential,
-            signed_in: self.signed_in.get(),
-            body: request.clone(),
-        });
-        Ok(UploadReceipt::default())
     }
 }
 
@@ -143,13 +102,7 @@ fn run_at<'a>(
 }
 
 /// One pass on day `n`, with the start found as a real pass finds it.
-fn run_pass(
-    env: &Env,
-    source: Source,
-    n: i64,
-    destination: &str,
-    uploader: &mut Pass,
-) -> SourceStats {
+fn run_pass(env: &Env, source: Source, n: i64, uploader: &mut Pass) -> SourceStats {
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
     let start = saved
@@ -160,14 +113,6 @@ fn run_pass(
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",
-        destination,
-        policy: crate::snapshots::SnapshotUploadPolicy {
-            session_titles_enabled: true,
-            workspace_labels_enabled: true,
-            ..Default::default()
-        },
-        details_enabled: true,
-        names_withheld: true,
         start,
     };
     let snapshots = match source {
@@ -182,21 +127,10 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
     Pass {
         credential: account,
         signed_in: signed_in.clone(),
-        sent: Vec::new(),
         session_days: Vec::new(),
         days_sent: Vec::new(),
-        refuse: false,
-        pause_after: None,
-        paused: Cell::new(false),
-        attempts: 0,
-        names: DailyNames::From(ALL_DAYS),
         named: None,
     }
-}
-
-/// Every total this Mac keeps for the folder.
-fn kept(env: &Env, source: Source) -> aggregate::Aggregate {
-    env.scope(source).agg
 }
 
 /// The answer to the account question, as signing in saves it for `account`:
@@ -220,19 +154,8 @@ fn rfc(n: i64) -> String {
         .unwrap()
 }
 
-/// Whether a body has totals of day `n`, and whether it names `word`.
-fn has(body: &Value, n: i64, word: &str) -> (bool, bool) {
-    let date = crate::context_composition::measure::date_ymd(day(n).date());
-    let days = body["daily_aggregates"].as_array().unwrap();
-    (
-        days.iter()
-            .any(|row| row["date"] == json!(date) && row["events"] != json!(0)),
-        body.to_string().contains(word),
-    )
-}
-
-/// Two folders changed. The account changes once the first one is uploaded,
-/// and the second one's transcript grows after that.
+/// Two folders changed. The account changes once the first one is saved, and
+/// the second one's transcript grows after that.
 fn change_during_a_pass(source: Source) {
     let env = Env::new(&format!("send-check-during-{}", source.label()));
     let other = env.workspace.with_file_name("other");
@@ -245,7 +168,7 @@ fn change_during_a_pass(source: Source) {
     write_records(&second, &work(source, &other, 0, BEFORE));
     write_records(&first, &work(source, &env.cwd(), 0, BEFORE));
     let signed_in = Rc::new(Cell::new("a"));
-    run_pass(&env, source, 0, "device-a", &mut pass_for("a", &signed_in));
+    run_pass(&env, source, 0, &mut pass_for("a", &signed_in));
     append_records(&second, &work(source, &other, 1, BEFORE));
     append_records(&first, &work(source, &env.cwd(), 1, BEFORE));
     // The newest folder is read first.
@@ -264,86 +187,30 @@ fn change_during_a_pass(source: Source) {
         account.set("b");
         append_records(&second, &work(source, &late_folder, 2, AFTER));
     }));
-    run_pass(&env, source, 2, "device-a", &mut pass);
+    run_pass(&env, source, 2, &mut pass);
 
-    assert_eq!(pass.sent[0].signed_in, "a");
-    assert_eq!(has(&pass.sent[0].body, 1, BEFORE), (true, true));
-    let days = pass.session_days.len();
-    assert_eq!(days, 0, "session days check the account again");
-    let late: Vec<_> = pass.sent[1..]
-        .iter()
-        .map(|sent| {
-            let (totals, names) = has(&sent.body, 2, AFTER);
-            (sent.credential, sent.signed_in, totals, names)
-        })
-        .collect();
-    assert!(
-        late.is_empty(),
-        "(credential, signed in, totals after the change, names after it): {late:?}"
-    );
+    assert!(pass.session_days.is_empty(), "the account is read again");
 
-    // The next account's own pass takes the rest over from its first day.
+    // The next account's own pass goes on from its first day.
     save_start(&env, "b", Some(2));
     append_records(&grown, &work(source, &other, 3, AFTER));
     let mut pass = pass_for("b", &signed_in);
-    run_pass(&env, source, 3, "device-b", &mut pass);
-    assert_eq!(pass.sent.len(), 1);
-    assert_eq!(has(&pass.sent[0].body, 3, AFTER), (true, true));
-    for n in [0, 1, 2] {
-        assert_eq!(
-            has(&pass.sent[0].body, n, BEFORE),
-            (false, false),
-            "day {n}"
-        );
-    }
+    run_pass(&env, source, 3, &mut pass);
+    let own = day(3).date().to_string();
+    assert!(
+        pass.days_sent.iter().all(|sent| *sent == own),
+        "{:?}",
+        pass.days_sent
+    );
     env.cleanup();
 }
 
-/// [regress] The app is paused between two folders of a pass: the second one is
-/// not sent, and the pass after Resume sends what it held, and only that.
-fn pause_during_a_pass(source: Source) {
-    let env = Env::new(&format!("send-check-pause-{}", source.label()));
-    let other = env.workspace.with_file_name("other");
-    fs::create_dir_all(&other).unwrap();
-    let other = other.to_string_lossy().into_owned();
-    write_records(
-        &transcript(&env, source, "first"),
-        &work(source, &env.cwd(), 0, BEFORE),
-    );
-    write_records(
-        &transcript(&env, source, "second"),
-        &work(source, &other, 0, AFTER),
-    );
-    let signed_in = Rc::new(Cell::new("a"));
-    let mut pass = pass_for("a", &signed_in);
-    pass.pause_after = Some(1);
-    run_pass(&env, source, 0, "device-a", &mut pass);
-    assert_eq!((pass.sent.len(), pass.attempts), (1, 1));
-    assert!(pass.session_days.is_empty());
-    let named = |pass: &Pass| {
-        [BEFORE, AFTER].map(|word| pass.sent.iter().any(|sent| has(&sent.body, 0, word).1))
-    };
-    let before = named(&pass);
-    assert_ne!(before[0], before[1]);
-
-    let mut resumed = pass_for("a", &signed_in);
-    run_pass(&env, source, 0, "device-a", &mut resumed);
-    assert_eq!(resumed.sent.len(), 1);
-    assert_eq!(named(&resumed), before.map(|sent| !sent));
-    env.cleanup();
-}
-
-/// A folder one account counted and uploaded before another one signs in.
+/// A folder one account counted before another one signs in.
 struct Handover {
     env: Env,
     source: Source,
     path: PathBuf,
     signed_in: Rc<Cell<&'static str>>,
-    refuse: Cell<bool>,
-    /// Uploads tried over all passes.
-    attempts: Cell<usize>,
-    /// The start the server names.
-    named: Cell<Option<i64>>,
 }
 
 impl Handover {
@@ -357,15 +224,11 @@ impl Handover {
             source,
             path,
             signed_in,
-            refuse: Cell::new(false),
-            attempts: Cell::new(0),
-            named: Cell::new(None),
         };
         write_records(&handover.path, &handover.work(0, BEFORE));
-        let sent = handover.pass(0, "a", "device-a");
-        assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
+        handover.pass(0, "a");
         append_records(&handover.path, &handover.work(1, BEFORE));
-        assert_eq!(handover.pass(1, "a", "device-a").len(), 1);
+        handover.pass(1, "a");
         // Written before the change, not read by "a".
         append_records(&handover.path, &handover.work(1, BEFORE));
         handover.sign_in("b", start);
@@ -382,314 +245,11 @@ impl Handover {
         work(self.source, &self.env.cwd(), n, word)
     }
 
-    fn pass(&self, n: i64, account: &'static str, device: &str) -> Vec<Sent> {
+    fn pass(&self, n: i64, account: &'static str) -> Pass {
         let mut pass = pass_for(account, &self.signed_in);
-        pass.refuse = self.refuse.get();
-        pass.named = self.named.get();
-        run_pass(&self.env, self.source, n, device, &mut pass);
-        self.attempts.set(self.attempts.get() + pass.attempts);
-        pass.sent
+        run_pass(&self.env, self.source, n, &mut pass);
+        pass
     }
-}
-
-/// The all-time tokens of a body's parts.
-fn all_time(body: &Value) -> u64 {
-    let rows = body["parts"].as_array().unwrap().iter();
-    rows.filter(|row| row["window"] == "all")
-        .map(|row| row["tokens_entered_est"].as_u64().unwrap())
-        .sum()
-}
-
-/// Nothing of the first account's days, in any row, goes to the next one,
-/// which counts on from its own first whole day. This Mac keeps every total.
-fn starts_from_its_own_days(source: Source) {
-    let handover = Handover::new("fresh", source, Some(1));
-    let before = kept(&handover.env, source);
-    assert!(handover.pass(1, "b", "device-b").is_empty());
-    assert!(handover.pass(2, "b", "device-b").is_empty());
-
-    append_records(&handover.path, &handover.work(2, AFTER));
-    let sent = handover.pass(2, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    let body = &sent[0].body;
-    assert_eq!(has(body, 2, AFTER), (true, true));
-    assert_eq!(has(body, 0, BEFORE), (false, false));
-    assert_eq!(has(body, 1, BEFORE), (false, false));
-    // The session is older than this account's start.
-    let sessions = body["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].get("started_at"), None);
-    for (key, bucket) in &before.all_parts {
-        assert!(kept(&handover.env, source).all_parts[key].tokens >= bucket.tokens);
-    }
-
-    // The all-time rows hold the new day alone, as in a folder of its own.
-    let own = Env::new(&format!("send-check-own-{}", source.label()));
-    write_records(
-        &transcript(&own, source, "first"),
-        &work(source, &handover.env.cwd(), 2, AFTER),
-    );
-    save_start(&own, "b", None);
-    let mut pass = pass_for("b", &handover.signed_in);
-    run_pass(&own, source, 2, "device-b", &mut pass);
-    assert_ne!(all_time(body), 0);
-    assert_eq!(all_time(body), all_time(&pass.sent[0].body));
-    // What the server may drop still depends on age only.
-    assert_eq!(
-        body["retention_floor"],
-        pass.sent[0].body["retention_floor"]
-    );
-
-    // The same account on a new registration loses nothing of its own, also
-    // when its start is older than every kept day.
-    append_records(&handover.path, &handover.work(3, AFTER));
-    let sent = handover.pass(3, "b", "device-b2");
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 3, AFTER), (true, true));
-    assert!(all_time(&sent[0].body) > all_time(body));
-    append_records(&handover.path, &handover.work(99, AGAIN));
-    handover.pass(99, "b", "device-b2");
-    append_records(&handover.path, &handover.work(100, AGAIN));
-    let sent = handover.pass(100, "b", "device-b3");
-    assert_eq!(has(&sent[0].body, 99, AGAIN), (true, true));
-    assert_eq!(has(&sent[0].body, 100, BEFORE), (true, false));
-    for env in [handover.env, own] {
-        env.cleanup();
-    }
-}
-
-/// The first account signs in again: only its new days go to it. When it takes
-/// the history over instead, every day is still there, with its totals.
-fn starts_again_when_switched_back(source: Source) {
-    let handover = Handover::new("back", source, Some(1));
-    let (env, idle) = (&handover.env, handover.env.workspace.with_file_name("idle"));
-    append_records(&handover.path, &handover.work(2, AFTER));
-    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
-
-    fs::create_dir_all(&idle).unwrap();
-    let idle = idle.to_string_lossy().into_owned();
-    let quiet = transcript(env, source, "quiet");
-    let mut other = work(source, &idle, 2, AFTER);
-    if source == Source::Codex {
-        other[0]["payload"]["id"] = json!("c2");
-    }
-    write_records(&quiet, &other);
-    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
-
-    handover.sign_in("a", Some(3));
-    assert!(handover.pass(3, "a", "device-a2").is_empty());
-    append_records(&handover.path, &handover.work(4, AGAIN));
-    let sent = handover.pass(4, "a", "device-a2");
-    // The folder used again goes; the one not used since does not.
-    assert_eq!(sent.len(), 1);
-    let body = &sent[0].body;
-    assert_eq!(has(body, 4, AGAIN), (true, true));
-    for (n, word) in [(0, BEFORE), (1, BEFORE), (2, AFTER)] {
-        assert_eq!(has(body, n, word), (false, false), "day {n}");
-    }
-
-    handover.sign_in("a", None);
-    let sent = handover.pass(4, "a", "device-a3");
-    assert_eq!(sent.len(), 2);
-    let full = sent.iter().find(|sent| has(&sent.body, 4, AGAIN).0);
-    let full = &full.unwrap().body;
-    for (n, word) in [(0, BEFORE), (1, BEFORE), (2, AFTER)] {
-        assert_eq!(has(full, n, word), (true, true), "day {n}");
-    }
-    assert!(all_time(full) > all_time(body));
-    handover.env.cleanup();
-}
-
-/// The ways the saved start can be missing on this Mac.
-fn lose_start(env: &Env, how: usize) {
-    let saved = crate::backfill::backfill_state_path(&env.state);
-    fs::remove_file(&saved).unwrap();
-    match how {
-        0 => {}
-        1 => fs::write(saved, b"{ not json").unwrap(),
-        _ => std::os::unix::fs::symlink(env.state.join("unmounted"), saved).unwrap(),
-    }
-}
-
-/// A start that is not on this Mac any more comes from the server: the folder
-/// goes on, also one uploaded under the start before, and no earlier day goes.
-fn a_start_missing_here_comes_from_the_server(source: Source) {
-    for how in 0..3 {
-        let handover = Handover::new("missing", source, Some(1));
-        append_records(&handover.path, &handover.work(2, AFTER));
-        if how > 0 {
-            assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
-        }
-        lose_start(&handover.env, how);
-        handover.named.set(Some(1));
-        append_records(&handover.path, &handover.work(3, AFTER));
-        let sent = handover.pass(3, "b", "device-b");
-        assert_eq!(sent.len(), 1, "{how}");
-        let body = &sent[0].body;
-        assert_eq!(has(body, 3, AFTER), (true, true), "{body}");
-        for n in [0, 1] {
-            assert_eq!(has(body, n, BEFORE), (false, false), "{body}");
-        }
-        handover.env.cleanup();
-    }
-}
-
-/// The later of the two starts counts, and an answer without one takes none
-/// away that is saved here.
-fn the_later_of_two_starts_counts(source: Source) {
-    for (saved, named) in [(1, None), (1, Some(0)), (0, Some(1))] {
-        let handover = Handover::new("later", source, Some(saved));
-        handover.named.set(named);
-        append_records(&handover.path, &handover.work(2, AFTER));
-        let sent = handover.pass(2, "b", "device-b");
-        assert_eq!(sent.len(), 1, "{saved} {named:?}");
-        assert!(has(&sent[0].body, 2, AFTER).0);
-        assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
-        handover.env.cleanup();
-    }
-}
-
-/// A pass without an answer sends nothing and takes nothing away: the next one
-/// sends the days from the start on, once.
-fn a_pass_without_an_answer_sends_nothing(source: Source) {
-    let handover = Handover::new("no-answer", source, Some(1));
-    append_records(&handover.path, &handover.work(2, AFTER));
-    let mut waiting = pass_for("b", &handover.signed_in);
-    waiting.names = DailyNames::Wait;
-    run_pass(&handover.env, source, 2, "device-b", &mut waiting);
-    assert_eq!(waiting.attempts, 0);
-    let sent = handover.pass(2, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
-    assert!(handover.pass(2, "b", "device-b").is_empty(), "sent once");
-    handover.env.cleanup();
-}
-
-/// A start date corrected later on the same registration: the days left out
-/// before go now.
-fn a_corrected_start_sends_the_days_left_out(source: Source) {
-    let handover = Handover::new("corrected", source, Some(3));
-    append_records(&handover.path, &handover.work(2, AFTER));
-    for repeat in [false, true] {
-        let mut pass = pass_for("b", &handover.signed_in);
-        let stats = run_pass(&handover.env, source, 4, "device-b", &mut pass);
-        assert!(pass.sent.is_empty());
-        if repeat {
-            // Settled by the pass before: the folder is not loaded again.
-            assert_eq!(stats.upload_unchanged, 0);
-        }
-        // The pass without a day to send is settled under its own start.
-        let scope = handover.env.scope(source);
-        let file = upload::ack_path(&handover.env.state, source, &scope.scope_id);
-        let ack = checkpoint::read_json::<upload::UploadAck>(&file).unwrap();
-        let ack = ack.expect("a receipt for the pass that sent nothing");
-        assert!(
-            ack.destination.starts_with("device-b|from "),
-            "{}",
-            ack.destination
-        );
-        assert_eq!(ack.generation, scope.generation);
-    }
-    save_start(&handover.env, "b", Some(1));
-    let sent = handover.pass(4, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
-    assert!(handover.pass(4, "b", "device-b").is_empty(), "sent once");
-    handover.env.cleanup();
-}
-
-/// An upload that fails is tried again by the next pass, though nothing new
-/// was read.
-fn a_failed_upload_is_tried_again(source: Source) {
-    let handover = Handover::new("retry", source, Some(1));
-    append_records(&handover.path, &handover.work(2, AFTER));
-    handover.refuse.set(true);
-    let before = handover.attempts.get();
-    assert!(handover.pass(2, "b", "device-b").is_empty());
-    assert_eq!(handover.attempts.get(), before + 1, "it was tried");
-    handover.refuse.set(false);
-    let sent = handover.pass(2, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    handover.env.cleanup();
-}
-
-/// The counter's install record is lost while the folder's state is kept, on
-/// a Mac whose account never changed: the daily upload goes on.
-fn uploads_go_on_without_the_install_record(source: Source) {
-    let env = Env::new(&format!("send-check-no-install-{}", source.label()));
-    let path = transcript(&env, source, "first");
-    let signed_in = Rc::new(Cell::new("a"));
-    let pass = |n: i64| {
-        let mut pass = pass_for("a", &signed_in);
-        run_pass(&env, source, n, "device-a", &mut pass);
-        pass.sent
-    };
-    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
-    assert_eq!(pass(0).len(), 1);
-    fs::remove_file(install_path(&env.state, source.label())).unwrap();
-    append_records(&path, &work(source, &env.cwd(), 1, AFTER));
-    let sent = pass(1);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 1, AFTER), (true, true));
-    env.cleanup();
-}
-
-/// With a start date a file's sessions cover the same 30 days as its reads,
-/// and a period without any use says so with one zero row.
-#[test]
-fn claude_limited_rows_cover_the_same_days() {
-    let handover = Handover::new("rows", Source::Claude, Some(1));
-    let cwd = handover.env.cwd();
-    let file = handover.env.file("src/shared.rs");
-    // One file per session. A pass dated ahead of the real clock takes a file
-    // made after it for an old one, so the later read goes into a file it knows.
-    let read = |name: &str, n: i64| {
-        let mut records = claude_read_turn(&cwd, day(n).date(), n as u32 + 1, &file);
-        for record in &mut records {
-            record["uuid"] = json!(format!("{name}-{}", record["uuid"].as_str().unwrap()));
-            record["sessionId"] = json!(name);
-        }
-        let path = handover.env.root.join(format!("p/{name}.jsonl"));
-        if path.exists() {
-            append_records(&path, &records);
-        } else {
-            write_records(&path, &records);
-        }
-    };
-    read("x", 2);
-    read("y", 2);
-    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
-
-    let sent = handover.pass(42, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    let parts = sent[0].body["parts"].as_array().unwrap();
-    assert_eq!(parts.len(), 1, "{parts:?}");
-    assert_eq!(
-        (&parts[0]["window"], all_time(&sent[0].body)),
-        (&json!("all"), 0)
-    );
-
-    read("x", 45);
-    let sent = handover.pass(45, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    let files = sent[0].body["top_files"].as_array().unwrap();
-    let row = files
-        .iter()
-        .find(|row| row["relative_path_or_name"] == "shared.rs");
-    let row = row.expect("the file is listed");
-    assert_eq!(
-        (
-            &row["events"],
-            &row["session_count"],
-            &row["session_count_30d"]
-        ),
-        (&json!(1), &json!(1), &json!(1))
-    );
-    assert_ne!(all_time(&sent[0].body), 0);
-    handover.env.cleanup();
 }
 
 /// [behaviour] Context days before the start date are left out, also of a
@@ -704,12 +264,12 @@ fn session_days_before_the_start_are_left_out() {
         save_start(&env, "b", start);
         let path = transcript(&env, source, "session");
         write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
-        run_pass(&env, source, 0, "device-b", &mut pass_for("b", &signed_in));
+        run_pass(&env, source, 0, &mut pass_for("b", &signed_in));
         append_records(&path, &work(source, &env.cwd(), 1, AFTER));
         record_opening_verdict(&env, source, &path, day(1), false);
         let mut pass = pass_for("b", &signed_in);
         for _ in 0..2 {
-            run_pass(&env, source, 1, "device-b", &mut pass);
+            run_pass(&env, source, 1, &mut pass);
         }
         let (first, second) = (day(0).date().to_string(), day(1).date().to_string());
         assert!(pass.days_sent.contains(&second), "{:?}", pass.days_sent);
@@ -723,105 +283,47 @@ fn session_days_before_the_start_are_left_out() {
     }
 }
 
-/// [behaviour] Session days go by the server's start too when none is saved.
+/// [behaviour] Session days go by the later of the start saved here and the
+/// one the server names. A saved start that is gone or cannot be read counts as
+/// none.
 #[test]
-fn session_days_go_by_the_start_the_server_names() {
-    let env = Env::uninstalled("send-check-session-days-named");
-    let source = Source::Claude;
-    let signed_in = Rc::new(Cell::new("b"));
-    let days = |n: i64| {
-        let mut pass = pass_for("b", &signed_in);
-        pass.named = Some(0);
-        run_pass(&env, source, n, "device-b", &mut pass);
-        pass.days_sent
+fn session_days_go_by_the_later_of_two_starts() {
+    let removed: fn(&Path) = |path| fs::remove_file(path).unwrap();
+    let damaged: fn(&Path) = |path| fs::write(path, b"{ not json").unwrap();
+    let unmounted: fn(&Path) = |path| {
+        fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(path.with_file_name("unmounted"), path).unwrap();
     };
-    let path = transcript(&env, source, "session");
-    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
-    days(0);
-    append_records(&path, &work(source, &env.cwd(), 1, AFTER));
-    record_opening_verdict(&env, source, &path, day(1), false);
-    let (sent, second) = (days(1), day(1).date().to_string());
-    assert!(!sent.is_empty() && sent.iter().all(|d| *d == second));
-    env.cleanup();
-}
-
-/// The next account takes the history over: every day goes, as before.
-fn brings_the_history(source: Source) {
-    let handover = Handover::new("bring", source, None);
-    let sent = handover.pass(1, "b", "device-b");
-    assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
-    assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
-    handover.env.cleanup();
-}
-
-#[test]
-fn claude_sends_the_days_left_out_once_the_start_is_corrected() {
-    a_corrected_start_sends_the_days_left_out(Source::Claude);
-}
-
-#[test]
-fn codex_sends_the_days_left_out_once_the_start_is_corrected() {
-    a_corrected_start_sends_the_days_left_out(Source::Codex);
-}
-
-#[test]
-fn claude_tries_a_failed_upload_again() {
-    a_failed_upload_is_tried_again(Source::Claude);
-}
-
-#[test]
-fn codex_tries_a_failed_upload_again() {
-    a_failed_upload_is_tried_again(Source::Codex);
-}
-
-#[test]
-fn claude_uploads_go_on_without_the_install_record() {
-    uploads_go_on_without_the_install_record(Source::Claude);
-}
-
-#[test]
-fn codex_uploads_go_on_without_the_install_record() {
-    uploads_go_on_without_the_install_record(Source::Codex);
-}
-
-#[test]
-fn claude_takes_a_missing_start_from_the_server() {
-    a_start_missing_here_comes_from_the_server(Source::Claude);
-}
-
-#[test]
-fn claude_goes_by_the_later_of_two_starts() {
-    the_later_of_two_starts_counts(Source::Claude);
-}
-
-#[test]
-fn claude_sends_nothing_without_an_answer() {
-    a_pass_without_an_answer_sends_nothing(Source::Claude);
-}
-
-#[test]
-fn codex_takes_a_missing_start_from_the_server() {
-    a_start_missing_here_comes_from_the_server(Source::Codex);
-}
-
-#[test]
-fn codex_goes_by_the_later_of_two_starts() {
-    the_later_of_two_starts_counts(Source::Codex);
-}
-
-#[test]
-fn codex_sends_nothing_without_an_answer() {
-    a_pass_without_an_answer_sends_nothing(Source::Codex);
-}
-
-#[test]
-fn claude_sends_nothing_after_a_pause() {
-    pause_during_a_pass(Source::Claude);
-}
-
-#[test]
-fn codex_sends_nothing_after_a_pause() {
-    pause_during_a_pass(Source::Codex);
+    let kept: fn(&Path) = |_| {};
+    for (saved, spoil, named) in [
+        (0, removed, Some(0)),
+        (0, damaged, Some(0)),
+        (0, unmounted, Some(0)),
+        (0, kept, None),
+        (0, kept, Some(-1)),
+        (-1, kept, Some(0)),
+    ] {
+        let env = Env::uninstalled("send-check-two-starts");
+        let source = Source::Claude;
+        save_start(&env, "b", Some(saved));
+        spoil(&crate::backfill::backfill_state_path(&env.state));
+        let signed_in = Rc::new(Cell::new("b"));
+        let days = |n: i64| {
+            let mut pass = pass_for("b", &signed_in);
+            pass.named = named;
+            run_pass(&env, source, n, &mut pass);
+            pass.days_sent
+        };
+        let path = transcript(&env, source, "session");
+        write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+        days(0);
+        append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+        record_opening_verdict(&env, source, &path, day(1), false);
+        let (sent, second) = (days(1), day(1).date().to_string());
+        assert!(!sent.is_empty(), "{saved} {named:?}");
+        assert!(sent.iter().all(|d| *d == second), "{saved} {named:?}");
+        env.cleanup();
+    }
 }
 
 #[test]
@@ -834,38 +336,6 @@ fn codex_sends_nothing_after_the_account_changes() {
     change_during_a_pass(Source::Codex);
 }
 
-#[test]
-fn claude_starts_from_its_own_days() {
-    starts_from_its_own_days(Source::Claude);
-}
-
-#[test]
-fn codex_starts_from_its_own_days() {
-    starts_from_its_own_days(Source::Codex);
-}
-
-#[test]
-fn claude_brings_the_history_when_asked() {
-    brings_the_history(Source::Claude);
-}
-
-#[test]
-fn codex_brings_the_history_when_asked() {
-    brings_the_history(Source::Codex);
-}
-
-#[test]
-fn claude_starts_again_when_switched_back() {
-    starts_again_when_switched_back(Source::Claude);
-}
-
-#[test]
-fn codex_starts_again_when_switched_back() {
-    starts_again_when_switched_back(Source::Codex);
-}
-
-mod counts;
 mod first_read;
-mod lists_first_day;
 mod names_day;
-mod names_from_day;
+mod old_receipts;

@@ -752,9 +752,6 @@ pub struct ActivityHintResponse {
     pub mcp_inventory_harvest_enabled: bool,
     #[serde(default = "default_true")]
     pub context_footprint_harvest_enabled: bool,
-    /// Exact additive composition detail contract; missing/null/unknown stays legacy.
-    #[serde(default)]
-    pub context_composition_details_contract: Option<String>,
     /// Exact additive contract for withheld totals; missing/null/unknown sends none.
     #[serde(default)]
     pub names_withheld_contract: Option<String>,
@@ -1982,24 +1979,6 @@ impl SnapshotApiClient {
             }
             Err(_) => Err(RebindFailure::unavailable()),
         }
-    }
-
-    /// POST a per-day context-composition capture to the composition ingest
-    /// endpoint. Auth is the same source-scoped relay token used for snapshot
-    /// batches; the backend validates the relay principal and enforces the
-    /// agent_source scope. The body holds aggregates only; the backend rejects
-    /// unknown fields and absolute paths with 422.
-    ///
-    /// Sends the serialized body, so the bytes the run counts are the bytes
-    /// sent (identical to what `send_json` would send).
-    pub fn upload_context_composition_body(&self, relay_token: &str, body: &[u8]) -> Result<Value> {
-        let sent = relay_sent(
-            relay_token,
-            self.relay_token_post("/api/v1/context-composition/snapshot", relay_token)
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-        );
-        relay_token_upload_response(sent, "context composition")
     }
 
     /// One agent's composition run health: one request, never retried. A refusal
@@ -4452,7 +4431,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, history_start_at, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, task_epoch, launchd_schedule, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_file_costs_ok, session_days_large_outputs_ok, session_days_skill_list_cut_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, session_days, window_labels_on_since, names_first_day, history_start_at, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, task_epoch, launchd_schedule, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_file_costs_ok, session_days_large_outputs_ok, session_days_skill_list_cut_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

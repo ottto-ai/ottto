@@ -152,9 +152,9 @@ fn refused_session_days_stay_owed_and_only_a_400_resumes_the_detail_lists() {
     };
     for status in [400, 415] {
         let mut e = Example::new(|_| {});
-        // One accepted day confirms the receiver, so the lists stop.
-        assert!(e.pass(true));
-        assert_eq!((e.relay.bodies.len(), e.relay.compositions.len()), (1, 1));
+        // One accepted day confirms the receiver.
+        assert!(e.pass());
+        assert_eq!(e.relay.bodies.len(), 1);
         for (id, day) in folders.iter().zip(10..) {
             let (_, mut state) = counted();
             state.counts[0].units.clear();
@@ -168,14 +168,10 @@ fn refused_session_days_stay_owed_and_only_a_400_resumes_the_detail_lists() {
 
         // The first folder is stored, the second refused, the third waits.
         e.relay.statuses = [200, status].into();
-        let (stats, details) = e.execute(false, Some(true));
-        assert!(!details);
+        let (stats, unconfirmed) = e.execute(false, true);
+        assert!(!unconfirmed);
         assert_eq!(stats.windows.contains_key("refused"), status == 400);
         assert_eq!(dates(&e.relay.bodies[1..]), ["1970-01-11", "1970-01-12"]);
-        // The daily upload of the same pass went out and keeps its receipt.
-        assert_eq!(e.relay.compositions.len(), 2);
-        let daily = e.ack();
-        assert!(!daily.destination.is_empty());
         let owed: Vec<_> = e.index.owed_windows.iter().cloned().collect();
         assert_eq!(owed, folders[1..]);
         for (id, answered) in folders.iter().zip([true, false, false]) {
@@ -187,15 +183,12 @@ fn refused_session_days_stay_owed_and_only_a_400_resumes_the_detail_lists() {
         }
 
         // The stand-in server accepts only gzip, so the resend is compressed.
-        let details = e.pass(true);
-        assert_eq!(details, status == 400, "{status}");
+        let unconfirmed = e.pass();
+        assert_eq!(unconfirmed, status == 400, "{status}");
         assert_eq!(dates(&e.relay.bodies[3..]), ["1970-01-12", "1970-01-13"]);
         assert!(e.index.owed_windows.is_empty());
-        let daily_again = &e.relay.compositions[2..];
-        assert_eq!(daily_again.len(), usize::from(status == 400));
-        assert!(daily_again.iter().all(|d| d.get("sessions_7d").is_some()));
 
-        e.pass(true);
+        e.pass();
         assert_eq!(e.relay.bodies.len(), 5, "every day is settled");
     }
 }

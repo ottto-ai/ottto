@@ -1,4 +1,4 @@
-//! Per-scope totals: daily kind rows, parts, tools, files and sessions, plus
+//! One read's totals: daily kind rows, parts, tools, files and sessions, plus
 //! the residency model over appended lines.
 //!
 //! Residency: a line's tokens stay in context for every request of its own
@@ -88,6 +88,41 @@ pub(super) const ALL_PARTS: [Part; 32] = [
 ];
 
 #[cfg(test)]
+impl Aggregate {
+    /// Add what one file counted.
+    pub(super) fn add_share(&mut self, share: Contribution) {
+        for ((day, slot), bucket) in share.parts {
+            self.days.entry((day, slot.kind)).or_default().add(&bucket);
+            self.all_parts.entry(slot.clone()).or_default().add(&bucket);
+            self.day_parts.entry((day, slot)).or_default().add(&bucket);
+        }
+        for ((day, key), (events, tokens)) in share.files {
+            for totals in [
+                self.all_files.entry(key.clone()).or_default(),
+                self.day_files.entry((day, key)).or_default(),
+            ] {
+                totals.events += events;
+                totals.tokens += tokens;
+            }
+        }
+        for ((day, tool), (calls, tokens)) in share.tools {
+            for totals in [
+                self.all_tools.entry(tool.clone()).or_default(),
+                self.day_tools.entry((day, tool)).or_default(),
+            ] {
+                totals.calls += calls;
+                totals.tokens += tokens;
+            }
+        }
+        for ((day, kind), tokens) in share.sessions {
+            let session = share.session.clone().unwrap_or_default();
+            let totals = self.sessions.entry(session).or_default();
+            totals.add(day, kind, tokens);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn part_position(part: Part) -> usize {
     match part {
         Part::Unsplit => 0,
@@ -160,29 +195,14 @@ pub(super) fn part_from_str(text: &str) -> Option<Part> {
     ALL_PARTS.iter().copied().find(|part| part.as_str() == text)
 }
 
-/// A kind or part held as itself and stored as its wire id, so stored rows
-/// keep no text of their own. An unknown id fails the whole state file
-/// (state from an incompatible build is bad state).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A part held as itself and stored as its wire id, so stored rows keep no
+/// text of their own. An unknown id fails the whole state file (state from an
+/// incompatible build is bad state).
 pub(super) struct Id<T>(pub(super) T);
-
-impl Serialize for Id<Kind> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.as_str())
-    }
-}
 
 impl Serialize for Id<Part> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.0.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Id<Kind> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer
-            .deserialize_str(IdVisitor(kind_from_str))
-            .map(Id)
     }
 }
 
@@ -200,11 +220,11 @@ impl<T> serde::de::Visitor<'_> for IdVisitor<T> {
     type Value = T;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a kind or part id")
+        formatter.write_str("a part id")
     }
 
     fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<T, E> {
-        (self.0)(text).ok_or_else(|| E::custom("unknown kind or part id"))
+        (self.0)(text).ok_or_else(|| E::custom("unknown part id"))
     }
 }
 
@@ -256,17 +276,6 @@ impl Bucket {
         self.images += other.images;
     }
 
-    fn subtract(&mut self, other: &Bucket) {
-        self.events = self.events.saturating_sub(other.events);
-        self.tokens = self.tokens.saturating_sub(other.tokens);
-        self.residency = self.residency.saturating_sub(other.residency);
-        self.images = self.images.saturating_sub(other.images);
-    }
-
-    pub(super) fn is_zero(&self) -> bool {
-        *self == Bucket::default()
-    }
-
     fn as_array(&self) -> [u64; 4] {
         [self.events, self.tokens, self.residency, self.images]
     }
@@ -304,21 +313,6 @@ impl FileTotals {
             self.last = Some(self.last.map_or(ts, |last| last.max(ts)));
         }
     }
-
-    /// Remove a share; true when nothing is left.
-    fn take(&mut self, events: u64, tokens: u64) -> bool {
-        self.events = self.events.saturating_sub(events);
-        self.tokens = self.tokens.saturating_sub(tokens);
-        self.events == 0 && self.tokens == 0
-    }
-
-    fn merge(&mut self, other: &FileTotals) {
-        self.events += other.events;
-        self.tokens += other.tokens;
-        if let Some(ts) = other.last {
-            self.last = Some(self.last.map_or(ts, |last| last.max(ts)));
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -329,22 +323,6 @@ pub(super) struct ToolTotals {
     pub(super) sessions: u64,
     /// The kind of the tool's latest call.
     pub(super) kind: Option<Kind>,
-}
-
-impl ToolTotals {
-    fn add(&mut self, other: &ToolTotals) {
-        self.calls += other.calls;
-        self.tokens += other.tokens;
-        self.sessions += other.sessions;
-        self.kind = other.kind.or(self.kind);
-    }
-
-    /// Remove a share; true when nothing is left.
-    fn take(&mut self, calls: u64, tokens: u64) -> bool {
-        self.calls = self.calls.saturating_sub(calls);
-        self.tokens = self.tokens.saturating_sub(tokens);
-        self.calls == 0 && self.tokens == 0
-    }
 }
 
 type SessionTools = BTreeMap<(Day, Box<str>), (Kind, u64)>;
@@ -376,7 +354,7 @@ impl SessionTotals {
     }
 }
 
-/// One scope's totals. Days are UTC days; the 30-day maps keep only the
+/// One read's totals. Days are UTC days; the 30-day maps keep only the
 /// period, the daily rows keep `KEEP_DAYS`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Aggregate {
@@ -398,11 +376,9 @@ pub(super) struct Aggregate {
     pub(super) day_generation: BTreeMap<Day, u64>,
 }
 
-/// One file's own share of the scope totals, so a full re-read can replace
-/// it: daily rows (from the parts), parts, files, tools and session tokens
-/// for the days of the daily-row window. Latest-access times, distinct
-/// session counts and all-history totals of days past the window stay as
-/// they were.
+/// What one file counted, kept in its checkpoint: daily rows (from the
+/// parts), parts, files, tools and session tokens for the days of the
+/// daily-row window. A full re-read replaces it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Contribution {
     pub(super) parts: BTreeMap<(Day, Slot), Bucket>,
@@ -459,10 +435,9 @@ pub(super) struct Entered<'a> {
 }
 
 /// Writes counted items into one read's own totals and the file's
-/// contribution. The read's totals join the scope's only when the read
-/// succeeds (`Aggregate::merge`), so a failed read leaves the scope as it was.
+/// contribution. The contribution is saved only when the read succeeds.
 pub(super) struct Sink<'a> {
-    /// The scope's committed totals (read only: distinct-session checks).
+    /// Totals counted before this read (read only: distinct-session checks).
     pub(super) base: &'a Aggregate,
     /// This read's totals.
     pub(super) agg: &'a mut Aggregate,
@@ -646,169 +621,6 @@ pub(super) fn stable_hash(bytes: &[u8]) -> u64 {
 }
 
 impl Aggregate {
-    /// Add one successful read's totals (see `Sink`).
-    pub(super) fn merge(&mut self, delta: Aggregate) {
-        for (key, bucket) in delta.days {
-            self.days.entry(key).or_default().add(&bucket);
-        }
-        for (key, bucket) in delta.day_parts {
-            self.day_parts.entry(key).or_default().add(&bucket);
-        }
-        for (key, bucket) in delta.all_parts {
-            self.all_parts.entry(key).or_default().add(&bucket);
-        }
-        for (key, totals) in delta.day_files {
-            self.day_files.entry(key).or_default().merge(&totals);
-        }
-        for (key, totals) in delta.all_files {
-            self.all_files.entry(key).or_default().merge(&totals);
-        }
-        for (key, totals) in delta.day_tools {
-            self.day_tools.entry(key).or_default().add(&totals);
-        }
-        for (key, totals) in delta.all_tools {
-            self.all_tools.entry(key).or_default().add(&totals);
-        }
-        for (key, day) in delta.tool_sessions {
-            let last = self.tool_sessions.entry(key).or_insert(day);
-            *last = (*last).max(day);
-        }
-        for (session, totals) in delta.sessions {
-            if totals.days.is_empty() && !self.sessions.contains_key(&session) {
-                continue;
-            }
-            let into = self
-                .sessions
-                .entry(session)
-                .or_insert_with(|| SessionTotals {
-                    tools: totals.tools.as_ref().map(|_| BTreeMap::new()),
-                    ..SessionTotals::default()
-                });
-            match (&mut into.tools, totals.tools) {
-                (Some(into), Some(tools)) => {
-                    for (key, (kind, tokens)) in tools {
-                        let entry = into.entry(key).or_insert((kind, 0));
-                        entry.0 = kind;
-                        entry.1 += tokens;
-                    }
-                }
-                _ => into.tools = None,
-            }
-            if let Some(ts) = totals.started {
-                into.started = Some(into.started.map_or(ts, |started| started.min(ts)));
-            }
-            for (day, kinds) in totals.days {
-                for (kind, tokens) in kinds {
-                    into.add(day, kind, tokens);
-                }
-            }
-        }
-        for (day, generation) in delta.day_generation {
-            let into = self.day_generation.entry(day).or_insert(generation);
-            *into = (*into).max(generation);
-        }
-    }
-
-    /// Remove a file's earlier contribution before it is read again. Daily
-    /// rows that reach zero are kept (as zeros), so the changed-days upload
-    /// sends them and the server's earlier values are replaced.
-    pub(super) fn subtract(&mut self, share: &Contribution, generation: u64) {
-        for ((day, slot), bucket) in &share.parts {
-            if let Some(row) = self.days.get_mut(&(*day, slot.kind)) {
-                row.subtract(bucket);
-                self.day_generation.insert(*day, generation);
-            }
-            let key = (*day, slot.clone());
-            if let Some(row) = self.day_parts.get_mut(&key) {
-                row.subtract(bucket);
-                if row.is_zero() {
-                    self.day_parts.remove(&key);
-                }
-            }
-            if let Some(row) = self.all_parts.get_mut(slot) {
-                row.subtract(bucket);
-                if row.is_zero() {
-                    self.all_parts.remove(slot);
-                }
-            }
-        }
-        for ((day, key), (events, tokens)) in &share.files {
-            let day_key = (*day, key.clone());
-            if let Some(totals) = self.day_files.get_mut(&day_key) {
-                if totals.take(*events, *tokens) {
-                    self.day_files.remove(&day_key);
-                }
-            }
-            if let Some(totals) = self.all_files.get_mut(key) {
-                if totals.take(*events, *tokens) {
-                    self.all_files.remove(key);
-                }
-            }
-        }
-        for ((day, tool), (calls, tokens)) in &share.tools {
-            let day_key = (*day, tool.clone());
-            if let Some(totals) = self.day_tools.get_mut(&day_key) {
-                if totals.take(*calls, *tokens) {
-                    self.day_tools.remove(&day_key);
-                }
-            }
-            // The all-history entry stays (even at zero): it holds the
-            // tool's distinct-session count.
-            if let Some(totals) = self.all_tools.get_mut(tool) {
-                totals.take(*calls, *tokens);
-            }
-        }
-        if let Some(totals) = share
-            .session
-            .as_deref()
-            .and_then(|session| self.sessions.get_mut(session))
-        {
-            if let Some(tools) = &mut totals.tools {
-                for (key, (_, tokens)) in &share.tools {
-                    if let Some((_, value)) = tools.get_mut(key) {
-                        *value = value.saturating_sub(*tokens);
-                    }
-                }
-                tools.retain(|_, (_, tokens)| *tokens > 0);
-            }
-            for ((day, kind), tokens) in &share.sessions {
-                if let Ok(at) = totals.days.binary_search_by_key(day, |row| row.0) {
-                    let kinds = &mut totals.days[at].1;
-                    if let Ok(k) = kinds.binary_search_by_key(kind, |row| row.0) {
-                        kinds[k].1 = kinds[k].1.saturating_sub(*tokens);
-                        if kinds[k].1 == 0 {
-                            kinds.remove(k);
-                        }
-                    }
-                }
-            }
-            totals.days.retain(|(_, kinds)| !kinds.is_empty());
-            if totals.days.is_empty() {
-                self.sessions
-                    .remove(share.session.as_deref().unwrap_or_default());
-            }
-        }
-    }
-
-    /// Drop what fell out of the window.
-    pub(super) fn prune(&mut self, window: Window) {
-        let floor = window.floor;
-        let period = window.period_floor;
-        self.days.retain(|(day, _), _| *day >= floor);
-        self.day_generation.retain(|day, _| *day >= floor);
-        self.day_parts.retain(|(day, _), _| *day >= period);
-        self.day_files.retain(|(day, _), _| *day >= period);
-        self.day_tools.retain(|(day, _), _| *day >= period);
-        self.tool_sessions.retain(|_, day| *day >= period);
-        self.sessions.retain(|_, totals| {
-            if let Some(tools) = &mut totals.tools {
-                tools.retain(|(day, _), _| *day >= floor);
-            }
-            totals.days.retain(|(day, _)| *day >= floor);
-            !totals.days.is_empty()
-        });
-    }
-
     /// Bytes held, approximately (for the run's memory figure).
     pub(super) fn accounted_bytes(&self) -> usize {
         const ROW: usize = 72;
@@ -845,451 +657,6 @@ impl Aggregate {
 // -------------------------------------------------------------------------
 // Stored form (JSON rows with wire ids).
 // -------------------------------------------------------------------------
-
-/// A sequence written straight from an iterator (nothing collected).
-struct Rows<F>(F);
-
-impl<F, I> Serialize for Rows<F>
-where
-    F: Fn() -> I,
-    I: Iterator,
-    I::Item: Serialize,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq((self.0)())
-    }
-}
-
-fn slot_ids(slot: &Slot) -> (&'static str, &'static str, Option<&str>) {
-    (
-        slot.kind.as_str(),
-        slot.part.as_str(),
-        slot.server.as_deref(),
-    )
-}
-
-/// The totals written in the `StoredAggregate` layout straight from memory,
-/// so a save or a content hash never holds a second copy of them.
-pub(super) struct AggregateRef<'a> {
-    pub(super) agg: &'a Aggregate,
-    /// Without the commit generations: for comparing two states by content.
-    pub(super) generations: bool,
-}
-
-impl Serialize for AggregateRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let agg = self.agg;
-        let mut out = serializer.serialize_struct("StoredAggregate", 11)?;
-        out.serialize_field(
-            "days",
-            &Rows(|| {
-                agg.days
-                    .iter()
-                    .map(|((day, kind), bucket)| (*day, kind.as_str(), bucket.as_array()))
-            }),
-        )?;
-        out.serialize_field(
-            "day_parts",
-            &Rows(|| {
-                agg.day_parts.iter().map(|((day, slot), bucket)| {
-                    let (kind, part, server) = slot_ids(slot);
-                    (*day, kind, part, server, bucket.as_array())
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "all_parts",
-            &Rows(|| {
-                agg.all_parts.iter().map(|(slot, bucket)| {
-                    let (kind, part, server) = slot_ids(slot);
-                    (kind, part, server, bucket.as_array())
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "day_files",
-            &Rows(|| {
-                agg.day_files.iter().map(|((day, key), totals)| {
-                    (
-                        *day,
-                        &*key.path,
-                        key.kind.as_str(),
-                        key.part.as_str(),
-                        totals.events,
-                        totals.tokens,
-                        totals.last,
-                    )
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "all_files",
-            &Rows(|| {
-                agg.all_files.iter().map(|(key, totals)| {
-                    (
-                        &*key.path,
-                        key.kind.as_str(),
-                        key.part.as_str(),
-                        totals.events,
-                        totals.tokens,
-                        totals.last,
-                    )
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "day_tools",
-            &Rows(|| {
-                agg.day_tools.iter().map(|((day, tool), totals)| {
-                    (
-                        *day,
-                        &**tool,
-                        totals.kind.map(Kind::as_str),
-                        totals.calls,
-                        totals.tokens,
-                    )
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "all_tools",
-            &Rows(|| {
-                agg.all_tools.iter().map(|(tool, totals)| {
-                    (
-                        &**tool,
-                        totals.kind.map(Kind::as_str),
-                        totals.calls,
-                        totals.tokens,
-                        totals.sessions,
-                    )
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "tool_sessions",
-            &Rows(|| {
-                agg.tool_sessions
-                    .iter()
-                    .map(|((tool, session), day)| (&**tool, *session, *day))
-            }),
-        )?;
-        out.serialize_field(
-            "sessions",
-            &Rows(|| {
-                agg.sessions.iter().map(|(session, totals)| {
-                    let days = Rows(move || {
-                        totals.days.iter().map(|(day, kinds)| {
-                            let kinds = Rows(move || {
-                                kinds.iter().map(|(kind, tokens)| (kind.as_str(), *tokens))
-                            });
-                            (*day, kinds)
-                        })
-                    });
-                    (&**session, totals.started, days)
-                })
-            }),
-        )?;
-        out.serialize_field(
-            "session_tools",
-            &Rows(|| {
-                agg.sessions.iter().filter_map(|(id, totals)| {
-                    totals.tools.as_ref().map(|tools| {
-                        (
-                            &**id,
-                            Rows(move || {
-                                tools.iter().map(|((day, tool), (kind, tokens))| {
-                                    (*day, &**tool, kind.as_str(), *tokens)
-                                })
-                            }),
-                        )
-                    })
-                })
-            }),
-        )?;
-        let generations = self.generations.then_some(&agg.day_generation);
-        out.serialize_field(
-            "day_generation",
-            &Rows(|| {
-                generations
-                    .into_iter()
-                    .flatten()
-                    .map(|(day, generation)| (*day, *generation))
-            }),
-        )?;
-        out.end()
-    }
-}
-
-type DayPartRow = (Day, Id<Kind>, Id<Part>, Option<Box<str>>, [u64; 4]);
-type DayFileRow = (Day, Box<str>, Id<Kind>, Id<Part>, u64, u64, Option<i64>);
-type FileRow = (Box<str>, Id<Kind>, Id<Part>, u64, u64, Option<i64>);
-type PartRow = (Id<Kind>, Id<Part>, Option<Box<str>>, [u64; 4]);
-type DayToolRow = (Day, Box<str>, Option<Id<Kind>>, u64, u64);
-type ToolRow = (Box<str>, Option<Id<Kind>>, u64, u64, u64);
-type SessionRow = (Box<str>, Option<i64>, Vec<(Day, Vec<(Id<Kind>, u64)>)>);
-type SessionToolRow = (Box<str>, Vec<(Day, Box<str>, Id<Kind>, u64)>);
-
-/// The totals as loaded: wire ids decode to kinds and parts as they are
-/// read, so loading holds no text but names, tools and sessions (written by
-/// `AggregateRef`, in the same layout).
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct StoredAggregate {
-    days: Vec<(Day, Id<Kind>, [u64; 4])>,
-    day_parts: Vec<DayPartRow>,
-    all_parts: Vec<PartRow>,
-    day_files: Vec<DayFileRow>,
-    all_files: Vec<FileRow>,
-    day_tools: Vec<DayToolRow>,
-    all_tools: Vec<ToolRow>,
-    tool_sessions: Vec<(Box<str>, u64, Day)>,
-    sessions: Vec<SessionRow>,
-    session_tools: Vec<SessionToolRow>,
-    day_generation: Vec<(Day, u64)>,
-}
-
-impl StoredAggregate {
-    /// The copying form of `AggregateRef` (its reference in tests).
-    #[cfg(test)]
-    pub(super) fn from_aggregate(agg: &Aggregate) -> Self {
-        let slot = |slot: &Slot| (Id(slot.kind), Id(slot.part), slot.server.clone());
-        Self {
-            days: agg
-                .days
-                .iter()
-                .map(|((day, kind), bucket)| (*day, Id(*kind), bucket.as_array()))
-                .collect(),
-            day_parts: agg
-                .day_parts
-                .iter()
-                .map(|((day, key), bucket)| {
-                    let (kind, part, server) = slot(key);
-                    (*day, kind, part, server, bucket.as_array())
-                })
-                .collect(),
-            all_parts: agg
-                .all_parts
-                .iter()
-                .map(|(key, bucket)| {
-                    let (kind, part, server) = slot(key);
-                    (kind, part, server, bucket.as_array())
-                })
-                .collect(),
-            day_files: agg
-                .day_files
-                .iter()
-                .map(|((day, key), totals)| {
-                    (
-                        *day,
-                        Box::<str>::from(&*key.path),
-                        Id(key.kind),
-                        Id(key.part),
-                        totals.events,
-                        totals.tokens,
-                        totals.last,
-                    )
-                })
-                .collect(),
-            all_files: agg
-                .all_files
-                .iter()
-                .map(|(key, totals)| {
-                    (
-                        Box::<str>::from(&*key.path),
-                        Id(key.kind),
-                        Id(key.part),
-                        totals.events,
-                        totals.tokens,
-                        totals.last,
-                    )
-                })
-                .collect(),
-            day_tools: agg
-                .day_tools
-                .iter()
-                .map(|((day, tool), totals)| {
-                    (
-                        *day,
-                        tool.clone(),
-                        totals.kind.map(Id),
-                        totals.calls,
-                        totals.tokens,
-                    )
-                })
-                .collect(),
-            all_tools: agg
-                .all_tools
-                .iter()
-                .map(|(tool, totals)| {
-                    (
-                        tool.clone(),
-                        totals.kind.map(Id),
-                        totals.calls,
-                        totals.tokens,
-                        totals.sessions,
-                    )
-                })
-                .collect(),
-            tool_sessions: agg
-                .tool_sessions
-                .iter()
-                .map(|((tool, session), day)| (Box::<str>::from(&**tool), *session, *day))
-                .collect(),
-            sessions: agg
-                .sessions
-                .iter()
-                .map(|(session, totals)| {
-                    (
-                        session.clone(),
-                        totals.started,
-                        totals
-                            .days
-                            .iter()
-                            .map(|(day, kinds)| {
-                                (
-                                    *day,
-                                    kinds
-                                        .iter()
-                                        .map(|(kind, tokens)| (Id(*kind), *tokens))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-            session_tools: agg
-                .sessions
-                .iter()
-                .filter_map(|(id, totals)| {
-                    totals.tools.as_ref().map(|tools| {
-                        (
-                            id.clone(),
-                            tools
-                                .iter()
-                                .map(|((day, tool), (kind, tokens))| {
-                                    (*day, tool.clone(), Id(*kind), *tokens)
-                                })
-                                .collect(),
-                        )
-                    })
-                })
-                .collect(),
-            day_generation: agg
-                .day_generation
-                .iter()
-                .map(|(day, generation)| (*day, *generation))
-                .collect(),
-        }
-    }
-
-    /// Rebuild the totals (unknown ids already failed the load).
-    pub(super) fn into_aggregate(self) -> Aggregate {
-        let slot = |Id(kind), Id(part), server| Slot { kind, part, server };
-        let mut names: BTreeMap<Box<str>, Arc<str>> = BTreeMap::new();
-        let mut file_key = |path: Box<str>, Id(kind), Id(part)| {
-            let interned = names
-                .entry(path.clone())
-                .or_insert_with(|| Arc::from(&*path));
-            FileKey {
-                path: interned.clone(),
-                kind,
-                part,
-            }
-        };
-        let mut agg = Aggregate::default();
-        for (day, Id(kind), values) in self.days {
-            agg.days.insert((day, kind), Bucket::from_array(values));
-        }
-        for (day, kind, part, server, values) in self.day_parts {
-            agg.day_parts
-                .insert((day, slot(kind, part, server)), Bucket::from_array(values));
-        }
-        for (kind, part, server, values) in self.all_parts {
-            agg.all_parts
-                .insert(slot(kind, part, server), Bucket::from_array(values));
-        }
-        for (day, path, kind, part, events, tokens, last) in self.day_files {
-            agg.day_files.insert(
-                (day, file_key(path, kind, part)),
-                FileTotals {
-                    events,
-                    tokens,
-                    last,
-                },
-            );
-        }
-        for (path, kind, part, events, tokens, last) in self.all_files {
-            agg.all_files.insert(
-                file_key(path, kind, part),
-                FileTotals {
-                    events,
-                    tokens,
-                    last,
-                },
-            );
-        }
-        for (day, tool, kind, calls, tokens) in self.day_tools {
-            agg.day_tools.insert(
-                (day, tool),
-                ToolTotals {
-                    calls,
-                    tokens,
-                    sessions: 0,
-                    kind: kind.map(|Id(kind)| kind),
-                },
-            );
-        }
-        for (tool, kind, calls, tokens, sessions) in self.all_tools {
-            agg.all_tools.insert(
-                tool,
-                ToolTotals {
-                    calls,
-                    tokens,
-                    sessions,
-                    kind: kind.map(|Id(kind)| kind),
-                },
-            );
-        }
-        let mut tools: BTreeMap<Box<str>, Arc<str>> = BTreeMap::new();
-        for (tool, session, day) in self.tool_sessions {
-            let interned = tools
-                .entry(tool.clone())
-                .or_insert_with(|| Arc::from(&*tool));
-            agg.tool_sessions.insert((interned.clone(), session), day);
-        }
-        for (session, started, days) in self.sessions {
-            let days = days
-                .into_iter()
-                .map(|(day, kinds)| {
-                    let kinds = kinds.into_iter().map(|(Id(kind), tokens)| (kind, tokens));
-                    (day, kinds.collect())
-                })
-                .collect();
-            agg.sessions.insert(
-                session,
-                SessionTotals {
-                    started,
-                    days,
-                    tools: None,
-                },
-            );
-        }
-        for (id, tools) in self.session_tools {
-            if let Some(totals) = agg.sessions.get_mut(&id) {
-                totals.tools = Some(
-                    tools
-                        .into_iter()
-                        .map(|(day, tool, Id(kind), tokens)| ((day, tool), (kind, tokens)))
-                        .collect(),
-                );
-            }
-        }
-        agg.day_generation = self.day_generation.into_iter().collect();
-        agg
-    }
-}
 
 type StoredPartRow = (Day, String, String, Option<String>, [u64; 4]);
 
@@ -1391,11 +758,6 @@ impl StoredContribution {
                 .all(|row| kind_from_str(&row.1).is_some())
     }
 
-    /// The file's session, as first counted.
-    pub(super) fn session(&self) -> Option<&str> {
-        self.session.as_deref()
-    }
-
     /// (day, file name) of each per-day file row.
     pub(super) fn file_days(&self) -> impl Iterator<Item = (Day, &str)> {
         self.files.iter().map(|row| (row.0, row.1.as_str()))
@@ -1448,11 +810,6 @@ impl StoredContribution {
         keep(&mut self.tools, |row| row.0, floor);
         keep(&mut self.sessions, |row| row.0, floor);
     }
-}
-
-/// Merge file totals across days (for the 30-day file values).
-pub(super) fn merge_file_totals(into: &mut FileTotals, other: &FileTotals) {
-    into.merge(other);
 }
 
 #[cfg(test)]
