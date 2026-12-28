@@ -266,9 +266,11 @@ impl Pending {
                     self.message_text(part, label, &text, installed, input.labels)?;
                     continue;
                 }
-                // An output that answers no call is a message from another thread.
+                // Such an output answers no call: another thread sent it.
                 ResponseItem::ToolOutput
-                    if origin == Some(Origin::SessionStart) && !payload.call_id.is_present() =>
+                    if origin == Some(Origin::SessionStart)
+                        && payload.kind.str().as_deref() == Some("function_call_output")
+                        && !payload.call_id.is_present() =>
                 {
                     Key::Item(Part::ByAgent)
                 }
