@@ -944,7 +944,7 @@ crate::heap_layout_bound::no_heap!(false; ClaudeRequestUsageOrigin);
 struct FoldTelemetry {
     /// attach ran with a reader witness for this fold's family.
     read: bool,
-    /// Reader health complete and no row disclosed by the join.
+    /// Reader health complete and no disclosed row for a request this fold holds.
     complete: bool,
     /// Hour bucket of the family's first API row: older usage is outside
     /// what telemetry could report, so it is not "unmatched".
