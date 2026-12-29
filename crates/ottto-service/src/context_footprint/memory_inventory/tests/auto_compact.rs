@@ -76,7 +76,10 @@ fn t3_idle_modes_are_the_only_t3_data_in_the_inventory() {
         expected["t3_idle_compaction"] = json!(["before_cache_expires", "off", "on_return"]);
         assert_eq!(upload(t0 + 7 * HOUR), expected);
 
-        folder(&dir, &[("settings.json", r#"{"idleCompaction":"unknown"}"#)]);
+        folder(
+            &dir,
+            &[("settings.json", r#"{"idleCompaction":"unknown"}"#)],
+        );
         assert_eq!(upload(t0 + 14 * HOUR), baseline);
 
         // An oversized settings file is left unread; the rest is still sent.
