@@ -1322,3 +1322,85 @@ fn native_context_counts_survive_page_restore() {
     rows.push(next.to_string());
     assert!(item(restore(&rows)).context_size_counts.is_none());
 }
+
+/// [regress] A stop closes the turn, but only a request can start a new pause.
+#[test]
+fn stopped_turns_preserve_cache_order_and_pause_across_restart() {
+    let start = |minute, id: &str| event(minute, json!({"type":"task_started","turn_id":id}));
+    let request = |minute, id: &str, number: usize, read: u64, total_read: u64| {
+        let mut usage = tokens(1000);
+        usage["cached_input_tokens"] = json!(read);
+        let mut total = tokens(1000 * number);
+        total["cached_input_tokens"] = json!(total_read);
+        json!({"timestamp":at(minute),"type":"token_usage_record","payload":{
+            "turn_id":id,"thread_id":SESSION,"response_id":format!("resp-{id}"),
+            "usage":usage,"thread_token_usage":total}})
+    };
+    let item = |acc: SnapshotAccumulator| {
+        acc.into_items(owned_rollout(), &at(150), "fp".into(), None)
+            .remove(0)
+    };
+    for (completed, sent, pause) in [
+        (false, true, Some(600)),
+        (true, false, Some(7200)),
+        (false, false, None),
+    ] {
+        let first = if completed { "prior" } else { "stop" };
+        let mut rows = vec![
+            header(),
+            start(0, first),
+            json!({"timestamp":at(0),"type":"turn_context","payload":{"turn_id":first,"model":"gpt-5"}}).to_string(),
+        ];
+        let warm = completed || sent;
+        if warm {
+            rows.push(request(0, first, 1, 90_000, 90_000).to_string());
+        }
+        if completed {
+            rows.push(event(0, json!({"type":"task_complete","turn_id":"prior"})));
+            rows.push(start(120, "stop"));
+        }
+        let stop = if completed { 120 } else { 1 };
+        rows.push(event(stop, json!({"type":"turn_aborted","turn_id":"stop"})));
+        let (reduction, certificate) = parse(&rows);
+        let mut restored = loaded(&stage_reduction::<Codex>(
+            &reduction,
+            &certificate,
+            &identity(),
+        ));
+        let next = if completed { stop } else { stop + 10 };
+        let count = if warm { 2 } else { 1 };
+        let cold = request(next, "next", count, 0, if warm { 90_000 } else { 0 });
+        for line in [start(next, "next"), cold.to_string()] {
+            apply_codex_line(&serde_json::from_str(&line).unwrap(), &mut restored);
+            rows.push(line);
+        }
+        let full = item(parse(&rows).0.finish_view().0.clone());
+        let tail = item(restored);
+        assert_eq!(tail.cache_observations, full.cache_observations);
+        assert_eq!(tail.context_size_counts, full.context_size_counts);
+        assert_eq!(tail.session_account_evidence, full.session_account_evidence);
+        for actual in [&full, &tail] {
+            assert_eq!(actual.request_count, count as u64);
+            assert_eq!(actual.input_tokens, 100_000 * count as u64);
+            assert_eq!(actual.cache_read_tokens, if warm { 90_000 } else { 0 });
+        }
+        let operations = &full.cache_observations.as_ref().unwrap().operations;
+        let [cache_observations::Operation::Upsert { observation }] = operations.as_slice() else {
+            panic!("expected one cold request");
+        };
+        assert_eq!(observation.ordering_confidence, "sequential");
+        assert_eq!(observation.idle_seconds, pause);
+        assert_eq!(
+            observation.observation_kind,
+            if warm {
+                "unexpected_loss"
+            } else {
+                "cold_start"
+            }
+        );
+        assert_eq!(
+            json!(full.context_size_counts)["bust_requests"],
+            u64::from(warm)
+        );
+    }
+}
