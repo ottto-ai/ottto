@@ -1,8 +1,8 @@
-//! T3 Code's settings file, read on request for the Mac app's Claude account
-//! rows. Only named keys are decoded: a provider's `environment`, its launch
-//! arguments and every other key are skipped unread. Nothing is cached, saved,
-//! logged or uploaded; the values leave this module only through
-//! authenticated local control.
+//! Ottto reads selected T3 Code settings for the Mac app's Claude account
+//! rows and the Context scan. It skips provider environments and launch
+//! arguments and never caches, saves or logs the settings. From this file,
+//! the Context scan uploads only the idle compaction modes in effect for
+//! enabled Claude providers.
 //!
 //! The file is `~/.t3/userdata/settings.json`, T3 Code's production default.
 //! The rules mirror T3 Code 0.1.16 (`packages/contracts/src/settings.ts`):
@@ -28,7 +28,7 @@ use ottto_protocol::{
 use serde::de::Visitor;
 use serde::de::{value::MapAccessDeserializer, Deserializer, IgnoredAny, MapAccess, SeqAccess};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::marker::PhantomData;
@@ -104,6 +104,27 @@ pub(crate) fn host_app_settings(
         .providers
         .sort_by(|left, right| left.slot_id.cmp(&right.slot_id));
     Some(HostAppSettingsV1::T3Code(entry))
+}
+
+/// The Context scan includes providers enabled only in a project, even
+/// when their Claude account is unknown. Never send a partial list.
+pub(crate) fn idle_compaction_modes(home: &Path) -> Option<BTreeSet<&'static str>> {
+    use HostAppIdleCompactionModeV1 as Mode;
+
+    let parsed = read_settings(&home.join(SETTINGS_PATH), false)??;
+    let mut modes = BTreeSet::new();
+    for provider in parsed.providers {
+        if !provider.enabled && provider.enabled_in_projects == 0 {
+            continue;
+        }
+        modes.insert(match provider.idle_compaction.mode {
+            Mode::BeforeCacheExpires => "before_cache_expires",
+            Mode::Off => "off",
+            Mode::OnReturn => "on_return",
+            Mode::Unknown => return None,
+        });
+    }
+    (!modes.is_empty()).then_some(modes)
 }
 
 /// The file's facts.

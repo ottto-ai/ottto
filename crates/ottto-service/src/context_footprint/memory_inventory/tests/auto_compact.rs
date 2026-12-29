@@ -1,4 +1,4 @@
-//! Each config folder's auto-compact and runtime settings in the inventory body.
+//! Per-folder Claude settings and T3 Code idle compaction in the inventory body.
 
 use super::*;
 use crate::snapshots::{
@@ -42,6 +42,43 @@ pub(super) fn inventory(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inve
         "2026-12-07T10:00:00Z",
     )
     .unwrap()
+}
+
+/// [privacy] The entire change to the body is one sorted list, even with
+/// names withheld and the per-folder settings hint off.
+#[test]
+fn t3_idle_modes_are_the_only_t3_data_in_the_inventory() {
+    for names_on in [true, false] {
+        let tree = Tree::new("t3-idle");
+        populated(&tree);
+        let specs = [spec("default", RootKind::Default, &tree.default_root())];
+        let on = hint(names_on, true);
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let upload = |now| {
+            let (outcome, request) = pass_once(&tree, &on, &specs, no_cwds(), now, true);
+            assert_eq!(outcome.status, "uploaded");
+            let mut body = request.unwrap();
+            body.as_object_mut().unwrap().remove("scanned_at");
+            body
+        };
+        let baseline = upload(t0);
+        assert_eq!(baseline.get("t3_idle_compaction"), None);
+        let dir = tree.home.join(".t3/userdata");
+        let settings = json!({"providerInstances": {
+            "work": {"driver": "claudeAgent", "displayName": "Example",
+                     "config": {"homePath": "~/work", "autoCompactWindow": "300000",
+                                "idleCompaction": "beforeCacheExpires"}},
+            "second": {"driver": "claudeAgent", "config": {"idleCompaction": "off"}},
+            "third": {"driver": "claudeAgent"}
+        }});
+        folder(&dir, &[("settings.json", &settings.to_string())]);
+        let mut expected = baseline.clone();
+        expected["t3_idle_compaction"] = json!(["before_cache_expires", "off", "on_return"]);
+        assert_eq!(upload(t0 + 7 * HOUR), expected);
+
+        folder(&dir, &[("settings.json", r#"{"idleCompaction":"unknown"}"#)]);
+        assert_eq!(upload(t0 + 14 * HOUR), baseline);
+    }
 }
 
 /// [behaviour] Each read folder sends the settings its own chain applies,

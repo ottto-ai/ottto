@@ -974,6 +974,7 @@ fn build_body(
         collector_version: compiled_release_version(),
         machine_id: machine_id.to_string(),
         names_withheld: !names_on,
+        t3_idle_compaction: scan.t3_idle_compaction,
         coverage,
         config_roots,
         stores,

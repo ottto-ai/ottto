@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
 /// One serialized budget per upload.
@@ -22,6 +22,8 @@ pub(super) struct Inventory {
     pub(super) collector_version: String,
     pub(super) machine_id: String,
     pub(super) names_withheld: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) t3_idle_compaction: Option<BTreeSet<&'static str>>,
     pub(super) coverage: Coverage,
     pub(super) config_roots: Vec<RootRow>,
     pub(super) stores: Vec<StoreRow>,

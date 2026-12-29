@@ -107,6 +107,7 @@ pub(super) struct ScannedStore {
 }
 
 pub(super) struct Scan {
+    pub(super) t3_idle_compaction: Option<BTreeSet<&'static str>>,
     /// One per spec, in spec order.
     pub(super) roots: Vec<ScannedRoot>,
     pub(super) stores: Vec<ScannedStore>,
@@ -243,7 +244,11 @@ pub(super) fn scan(
         }
         roots.push(root);
     }
-    Scan { roots, stores }
+    Scan {
+        t3_idle_compaction: crate::agent_configs::t3_settings::idle_compaction_modes(&home),
+        roots,
+        stores,
+    }
 }
 
 struct OpenedRoot {

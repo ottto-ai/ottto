@@ -1,7 +1,7 @@
 //! T3 Code settings reader: T3 Code's own resolution rules, the account
 //! match, the file states, and the secrets that must never be decoded.
 
-use super::{host_app_settings, parse, resolve, Home};
+use super::{host_app_settings, idle_compaction_modes, parse, resolve, Home};
 use crate::test_scratch::{write_private_file, ScratchDir};
 use ottto_core::ClaudeConfigDirSlot;
 use ottto_protocol::ClaudeAccountsStatusV1;
@@ -316,6 +316,51 @@ fn t3_settings_rows_follow_t3_code_rules() {
     }
 }
 
+/// [behaviour] Count the built-in default and project-only providers before
+/// matching accounts. Disabled providers and other drivers contribute nothing.
+#[test]
+fn idle_modes_include_only_enabled_claude_providers() {
+    let home = home();
+    write(&home, SETTINGS, "{}");
+    let modes = || json!(idle_compaction_modes(&home));
+    assert_eq!(modes(), json!(["on_return"]));
+
+    let settings = json!({
+        "providerInstances": {
+            "extra": {"driver": "claudeAgent", "enabled": false,
+                      "config": {"homePath": "~/unmatched", "idleCompaction": "off"}},
+            "unused": {"driver": "claudeAgent",
+                       "config": {"enabled": false, "idleCompaction": "beforeCacheExpires"}}
+        },
+        "projectSettingsOverrides": {
+            "project": {"providerInstances": {"extra": {"enabled": true}}}
+        }
+    });
+    write(&home, SETTINGS, &settings.to_string());
+    assert_eq!(modes(), json!(["off", "on_return"]));
+
+    let disabled = json!({"providerInstances": {
+        "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+        "codex": {"driver": "codex"}
+    }});
+    write(&home, SETTINGS, &disabled.to_string());
+    assert_eq!(idle_compaction_modes(&home), None);
+}
+
+/// [behaviour] A known override cannot stand in for an unknown default.
+#[test]
+fn one_unknown_idle_mode_withholds_all_modes() {
+    let home = home();
+    let settings = json!({
+        "idleCompaction": "futureMode",
+        "providerInstances": {
+            "a": {"driver": "claudeAgent", "config": {"idleCompaction": "off"}}
+        }
+    });
+    write(&home, SETTINGS, &settings.to_string());
+    assert_eq!(idle_compaction_modes(&home), None);
+}
+
 /// [behaviour] The file states the Mac app can show: no file means no entry;
 /// a byte order mark is accepted; comments, trailing commas (accepted only by
 /// T3 Code's lenient parser), torn JSON, a repeated key, a non-object and a
@@ -324,6 +369,7 @@ fn t3_settings_rows_follow_t3_code_rules() {
 fn t3_settings_file_states() {
     let home = home();
     assert_eq!(entry(&home), None, "no file");
+    assert_eq!(idle_compaction_modes(&home), None);
     let cases = [
         ("\u{feff}{}", "ok"),
         ("{ // note\n}", "unreadable"),
@@ -341,6 +387,7 @@ fn t3_settings_file_states() {
         assert_eq!(actual["settings_file"], state, "{body}");
         if state != "ok" {
             assert_eq!(actual["providers"], json!([]), "{body}");
+            assert_eq!(idle_compaction_modes(&home), None, "{body}");
         }
     }
     let real = home.join("real-settings.json");
@@ -348,6 +395,7 @@ fn t3_settings_file_states() {
     std::fs::remove_file(home.join(SETTINGS)).expect("remove settings");
     std::os::unix::fs::symlink(&real, home.join(SETTINGS)).expect("settings link");
     let linked = entry(&home).expect("entry");
+    assert_eq!(idle_compaction_modes(&home), None);
     assert_eq!(
         linked["settings_file"], "unreadable",
         "a link is never followed"

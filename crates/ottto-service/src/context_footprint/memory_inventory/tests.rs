@@ -70,6 +70,7 @@ fn fixture_body(names_on: bool) -> Inventory {
         collector_version: "0.1.277".to_string(),
         machine_id: "machine-fixture".to_string(),
         names_withheld: !names_on,
+        t3_idle_compaction: None,
         coverage: Coverage {
             config_roots_found: 3,
             config_roots_scanned: 2,

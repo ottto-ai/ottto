@@ -28,6 +28,7 @@ fn settings(app: SnapshotSource, titles: bool, folders: bool) -> Value {
 struct Backend {
     base: String,
     down: Arc<AtomicBool>,
+    scan_off: Arc<AtomicBool>,
     /// The settings name a start today.
     starts_today: Arc<AtomicBool>,
     failed: Arc<AtomicUsize>,
@@ -40,6 +41,8 @@ impl Backend {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let down = Arc::new(AtomicBool::new(true));
+        let scan_off = Arc::new(AtomicBool::new(false));
+        let disabled = scan_off.clone();
         let starts_today = Arc::new(AtomicBool::new(false));
         let fresh = starts_today.clone();
         let failed = Arc::new(AtomicUsize::new(0));
@@ -62,6 +65,11 @@ impl Backend {
                         (500, json!({}))
                     } else {
                         let mut answer = settings(app, true, true);
+                        if disabled.load(Ordering::SeqCst) {
+                            answer["context_footprint_harvest_enabled"] = json!(false);
+                            answer["agent_memory_inventory_contract"] =
+                                json!("agent_memory_inventory.v1");
+                        }
                         if fresh.load(Ordering::SeqCst) {
                             let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
                             answer["history_start_at"] = json!(now);
@@ -85,6 +93,7 @@ impl Backend {
         Self {
             base,
             down,
+            scan_off,
             starts_today,
             failed,
             sent,
@@ -259,6 +268,23 @@ fn a_failed_settings_request_holds_everything_for_the_next_pass() {
             assert!(sent[0].contains(WORKSPACE), "{app:?}");
         }
     }
+}
+
+/// [privacy] Even with a valid memory contract and readable T3 settings,
+/// turning Context scan off stops the pass before the inventory.
+#[test]
+#[serial_test::serial]
+fn context_scan_off_stops_the_memory_inventory() {
+    let case = Case::new(SnapshotSource::ClaudeCode, true, true);
+    let dir = case.home.join(".t3/userdata");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.json"), "{}").unwrap();
+    case.backend.down.store(false, Ordering::SeqCst);
+    case.backend.scan_off.store(true, Ordering::SeqCst);
+    case.pass();
+    assert!(case.backend.sent().is_empty());
+    let state = case.support.join(STATE_DIR);
+    assert!(!state.join("memory_inventory.json").exists());
 }
 
 /// [behaviour] No start is saved and the settings name one: the folder used
