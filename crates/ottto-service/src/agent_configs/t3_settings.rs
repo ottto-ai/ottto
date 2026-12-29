@@ -1,8 +1,8 @@
-//! T3 Code's settings file, read on request for the Mac app's Claude account
-//! rows. Only named keys are decoded: a provider's `environment`, its launch
-//! arguments and every other key are skipped unread. Nothing is cached, saved,
-//! logged or uploaded; the values leave this module only through
-//! authenticated local control.
+//! Ottto reads selected T3 Code settings for the Mac app's Claude account
+//! rows and the Context scan. It skips provider environments and launch
+//! arguments and never caches, saves or logs the settings. From this file,
+//! the Context scan uploads only the idle compaction modes in effect for
+//! enabled Claude providers.
 //!
 //! The file is `~/.t3/userdata/settings.json`, T3 Code's production default.
 //! The rules mirror T3 Code 0.1.16 (`packages/contracts/src/settings.ts`):
@@ -28,7 +28,7 @@ use ottto_protocol::{
 use serde::de::Visitor;
 use serde::de::{value::MapAccessDeserializer, Deserializer, IgnoredAny, MapAccess, SeqAccess};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::marker::PhantomData;
@@ -45,6 +45,10 @@ const DEFAULT_CLAUDE_LABEL: &str = "Claude";
 /// T3 Code's provider id limit and pattern: `^[a-zA-Z][a-zA-Z0-9_-]*$`, 64.
 const MAX_SLUG_CHARS: usize = 64;
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+/// The Context scan runs unattended, so it leaves a larger settings file
+/// unread instead of holding it in memory. The scan's other settings files
+/// have the same bound.
+const SCAN_MAX_BYTES: u64 = 256 * 1024;
 
 /// T3 Code's settings for this machine's Claude accounts, or `None` when the
 /// app has no settings file. The caller decides whether reading is allowed
@@ -106,6 +110,37 @@ pub(crate) fn host_app_settings(
     Some(HostAppSettingsV1::T3Code(entry))
 }
 
+/// The Context scan includes providers enabled only in a project, even
+/// when their Claude account is unknown. Never send a partial list. The
+/// file is opened by the scan's own rules: a link, a file still in the
+/// cloud, a file on a remote volume or a file over [`SCAN_MAX_BYTES`] is
+/// left unread, and the list is left out.
+#[cfg(unix)]
+pub(crate) fn idle_compaction_modes(home: &Path) -> Option<BTreeSet<&'static str>> {
+    use HostAppIdleCompactionModeV1 as Mode;
+
+    let file = crate::context_footprint::open_regular(&home.join(SETTINGS_PATH), false).ok()??;
+    let parsed = read_opened(file, false, Some(SCAN_MAX_BYTES))?;
+    let mut modes = BTreeSet::new();
+    for provider in parsed.providers {
+        if !provider.enabled && provider.enabled_in_projects == 0 {
+            continue;
+        }
+        modes.insert(match provider.idle_compaction.mode {
+            Mode::BeforeCacheExpires => "before_cache_expires",
+            Mode::Off => "off",
+            Mode::OnReturn => "on_return",
+            Mode::Unknown => return None,
+        });
+    }
+    (!modes.is_empty()).then_some(modes)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn idle_compaction_modes(_home: &Path) -> Option<BTreeSet<&'static str>> {
+    None
+}
+
 /// The file's facts.
 struct Parsed {
     observed_at: Option<String>,
@@ -148,7 +183,7 @@ enum AutoCompact {
 /// `None`: no file. `Some(None)`: unreadable.
 #[cfg(unix)]
 fn read_settings(path: &Path, codex_allowed: bool) -> Option<Option<Parsed>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -158,15 +193,22 @@ fn read_settings(path: &Path, codex_allowed: bool) -> Option<Option<Parsed>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(None),
     };
-    let Ok(metadata) = file.metadata() else {
-        return Some(None);
-    };
+    Some(read_opened(file, codex_allowed, None))
+}
+
+/// The checks and the read both readers share. `limit`: a larger file is
+/// left unread, before anything is allocated for it.
+#[cfg(unix)]
+fn read_opened(file: std::fs::File, codex_allowed: bool, limit: Option<u64>) -> Option<Parsed> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Some(None);
+        return None;
     }
-    let Ok(length) = usize::try_from(metadata.len()) else {
-        return Some(None);
-    };
+    if limit.is_some_and(|limit| metadata.len() > limit) {
+        return None;
+    }
+    let length = usize::try_from(metadata.len()).ok()?;
     // One allocation of the stat size plus one byte: a file that grows or
     // shrinks during the read is unreadable this time, and the buffer never
     // reallocates, which would leave an unzeroed copy behind.
@@ -175,10 +217,10 @@ fn read_settings(path: &Path, codex_allowed: bool) -> Option<Option<Parsed>> {
         .take(metadata.len().saturating_add(1))
         .read_to_end(&mut body);
     if read.ok() != Some(length) {
-        return Some(None);
+        return None;
     }
     let observed_at = observed_at(&metadata);
-    Some(parse(&body).map(|settings| resolve(settings, observed_at, codex_allowed)))
+    parse(&body).map(|settings| resolve(settings, observed_at, codex_allowed))
 }
 
 #[cfg(not(unix))]

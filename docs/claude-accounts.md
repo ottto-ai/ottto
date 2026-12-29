@@ -500,10 +500,12 @@ Claude Code's default) and **Compact idle threads** (set on the provider, or
 folder are two rows. A provider with no folder is shown on the default account
 as unconfirmed, because its own environment could point elsewhere.
 
-The settings reader reads only named keys of `~/.t3/userdata/settings.json`
-on each account reply while the Claude source is on. It skips provider
-environments and launch arguments. It never writes the file, saves the
-settings, logs them or uploads them.
+While the Claude source is on, Ottto reads selected settings from
+`~/.t3/userdata/settings.json` for account replies and the Context scan.
+It skips provider environments and launch arguments. It never changes the
+file, saves the settings or logs them. From this file, the Context scan
+uploads only the **Compact idle threads** modes in effect for Claude
+providers enabled on the Mac or in a project.
 
 When Codex collection is also on, explicit Codex providers appear separately
 in `codex_providers`. Each has a display label and an enabled flag. The
