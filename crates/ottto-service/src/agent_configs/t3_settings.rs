@@ -121,6 +121,9 @@ pub(crate) fn idle_compaction_modes(home: &Path) -> Option<BTreeSet<&'static str
 
     let file = crate::context_footprint::open_regular(&home.join(SETTINGS_PATH), false).ok()??;
     let parsed = read_opened(file, false, Some(SCAN_MAX_BYTES))?;
+    if !parsed.provider_list_readable {
+        return None;
+    }
     let mut modes = BTreeSet::new();
     for provider in parsed.providers {
         if !provider.enabled && provider.enabled_in_projects == 0 {
@@ -147,6 +150,9 @@ struct Parsed {
     background_compaction: Option<bool>,
     /// Claude providers in id order, the built-in one included.
     providers: Vec<Provider>,
+    /// False when `providerInstances` is there but is not an object: the
+    /// providers above are then only the defaults, not what the file says.
+    provider_list_readable: bool,
     codex_providers: Vec<HostAppCodexProviderV1>,
 }
 
@@ -251,8 +257,9 @@ fn parse(body: &[u8]) -> Option<Settings> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Settings {
-    #[serde(rename = "providerInstances")]
-    provider_instances: ObjectOr<BTreeMap<String, ObjectOr<Instance>>>,
+    /// `None`: no such key. `Some(ObjectOr(None))`: there, but not an object.
+    #[serde(rename = "providerInstances", deserialize_with = "present")]
+    provider_instances: Option<ObjectOr<BTreeMap<String, ObjectOr<Instance>>>>,
     #[serde(rename = "projectSettingsOverrides")]
     project_overrides: ObjectOr<ProjectEnabledCounts>,
     #[serde(rename = "idleCompaction")]
@@ -435,6 +442,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOr<T> {
     }
 }
 
+/// A key that is in the file, whatever its value: `null` is not "absent".
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
     while seq.next_element::<IgnoredAny>()?.is_some() {}
     Ok(())
@@ -450,7 +464,11 @@ fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
 fn resolve(settings: Settings, observed_at: Option<String>, codex_allowed: bool) -> Parsed {
     let global = global_idle_compaction(&settings.idle_compaction, &settings.compact_idle_threads);
     let projects = settings.project_overrides.0.unwrap_or_default().0;
-    let mut instances = settings.provider_instances.0.unwrap_or_default();
+    let provider_list_readable = !matches!(settings.provider_instances, Some(ObjectOr(None)));
+    let mut instances = settings
+        .provider_instances
+        .and_then(|instances| instances.0)
+        .unwrap_or_default();
     if !instances.contains_key(CLAUDE_DRIVER) {
         let built_in = Instance {
             driver: Scalar::Text(CLAUDE_DRIVER.to_owned()),
@@ -491,6 +509,7 @@ fn resolve(settings: Settings, observed_at: Option<String>, codex_allowed: bool)
             Scalar::Text(_) | Scalar::Other => None,
         },
         providers,
+        provider_list_readable,
     }
 }
 
