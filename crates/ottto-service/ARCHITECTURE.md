@@ -679,9 +679,9 @@ on the next write. No transcript is selected to populate this display.
 
 Authenticated Claude account replies combine these observations across
 enabled sources. Settings and provider labels are read separately on demand.
-These latest session starts stay local. From T3 Code's settings, the Context
-scan uploads only the distinct idle compaction modes in effect for Claude
-providers enabled on the Mac or in a project.
+The two latest starts per source are never added to an upload. From T3
+Code's settings, the Context scan uploads only the distinct idle compaction
+modes in effect for Claude providers enabled on the Mac or in a project.
 
 ## Codex sidecar facts
 

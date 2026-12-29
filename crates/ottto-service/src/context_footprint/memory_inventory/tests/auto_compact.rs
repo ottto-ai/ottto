@@ -78,6 +78,15 @@ fn t3_idle_modes_are_the_only_t3_data_in_the_inventory() {
 
         folder(&dir, &[("settings.json", r#"{"idleCompaction":"unknown"}"#)]);
         assert_eq!(upload(t0 + 14 * HOUR), baseline);
+
+        // An oversized settings file is left unread; the rest is still sent.
+        folder(&dir, &[("settings.json", r#"{"idleCompaction":"off"}"#)]);
+        let mut off = baseline.clone();
+        off["t3_idle_compaction"] = json!(["off"]);
+        assert_eq!(upload(t0 + 21 * HOUR), off);
+        let large = json!({"idleCompaction": "off", "pad": "a".repeat(300 * 1024)});
+        folder(&dir, &[("settings.json", &large.to_string())]);
+        assert_eq!(upload(t0 + 28 * HOUR), baseline);
     }
 }
 

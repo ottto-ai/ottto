@@ -347,6 +347,19 @@ fn idle_modes_include_only_enabled_claude_providers() {
     assert_eq!(idle_compaction_modes(&home), None);
 }
 
+/// [safety] The unattended scan leaves an oversized settings file unread.
+/// The Mac app's own reader, asked for by a person, still reads it.
+#[test]
+fn the_scan_leaves_an_oversized_settings_file_unread() {
+    let home = home();
+    let small = json!({"idleCompaction": "off", "pad": "a".repeat(1024)});
+    write(&home, SETTINGS, &small.to_string());
+    assert_eq!(json!(idle_compaction_modes(&home)), json!(["off"]));
+    let large = json!({"idleCompaction": "off", "pad": "a".repeat(300 * 1024)});
+    write(&home, SETTINGS, &large.to_string());
+    assert_eq!(idle_compaction_modes(&home), None);
+}
+
 /// [behaviour] A known override cannot stand in for an unknown default.
 #[test]
 fn one_unknown_idle_mode_withholds_all_modes() {
