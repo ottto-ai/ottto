@@ -430,6 +430,7 @@ pub(super) fn run_source_inner(
     } else {
         since.unix_timestamp().max(index.created)
     };
+    let recent = super::unread_since(&index, today);
     for (key, mut file) in archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
@@ -443,7 +444,7 @@ pub(super) fn run_source_inner(
             {
                 pin.last_seen = today;
                 if !available
-                    || ready.is_none_or(|since| file.stamp < since)
+                    || ready.or(recent).is_none_or(|since| file.stamp < since)
                     || run
                         .roster
                         .as_ref()
