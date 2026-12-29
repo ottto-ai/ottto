@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// [regress] A parent's incompatible row changed a covered child's fingerprint
-/// depending on whether the page also contained the parent.
+/// [regress] A session's coverage, fingerprint, tokens and cost are the same
+/// whether or not the page also holds the other sessions of its family.
 #[test]
 fn telemetry_coverage_follows_each_session_across_pages() {
     for (child_matches, zero_parent_usage) in [(true, false), (false, false), (true, true)] {
