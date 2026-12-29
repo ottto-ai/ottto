@@ -288,10 +288,18 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
             }
         }
     }
-    if string_eq_at(value, &["payload", "type"], "task_complete") {
-        accumulator.cache_task_complete_at = string_at(value, &["timestamp"]);
-        if let Some(turn) = string_at(value, &["payload", "turn_id"]) {
-            accumulator.cache_active_turns.remove(&turn);
+    let task_complete = string_eq_at(value, &["payload", "type"], "task_complete");
+    if task_complete || string_eq_at(value, &["payload", "type"], "turn_aborted") {
+        let closed = string_at(value, &["payload", "turn_id"])
+            .is_some_and(|turn| accumulator.cache_active_turns.remove(&turn));
+        // A request consumes the pending pause. Before the very first request
+        // there is no pause to consume, so an empty first turn needs both checks.
+        if task_complete
+            || (closed
+                && accumulator.cache_pending_idle.is_none()
+                && !accumulator.cache_requests.is_empty())
+        {
+            accumulator.cache_task_complete_at = string_at(value, &["timestamp"]);
         }
     }
     if string_eq_at(value, &["payload", "type"], "task_started") {
@@ -667,7 +675,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
     // Per-turn latency from the rollout `task_complete` event. Codex emits
     // `duration_ms` + `time_to_first_token_ms` only here (never over OTLP), so
     // accumulate them per session for the session-level latency average.
-    if string_eq_at(value, &["payload", "type"], "task_complete") {
+    if task_complete {
         if let Some(duration_ms) = u64_at(value, &["payload", "duration_ms"]) {
             accumulator.latency_duration_ms_sum = accumulator
                 .latency_duration_ms_sum

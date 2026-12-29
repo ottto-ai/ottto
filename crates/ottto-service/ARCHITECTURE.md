@@ -106,6 +106,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   alarm records shrink, unknown baseline or previously unaccepted usage; retries or
   crashes may repeat it. Historical counting slots still decode without selecting a rule.
   Retired counting histories drop their values; two empty store roots remain for older readers.
+- **Codex cache pauses.** Completion and interruption both close the named turn for
+  request ordering. An interrupted turn starts the next pause only if it had a request.
+  Stopping an empty turn preserves the previous pause, including across a restart.
 - **Codex rollout encodings.** Plain `.jsonl` and compressed `.jsonl.zst` use the same
   ordinary first-read selection, reducer, modification-time age rules and decoded-byte page
   budget. Exact plaintext siblings win before either header opens. Decoder memory is funded
