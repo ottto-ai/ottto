@@ -373,11 +373,8 @@ fn row(
             id.as_ref()
                 .and_then(|id| scan::checked(id.as_str(), 128).filter(|text| text == id.as_str())),
         ),
-        // Checked again after the cut, which can end a word credential-shaped.
         display_name: named(
-            text("displayName")
-                .and_then(|name| scan::checked(name, scan::NAME_CHARS))
-                .filter(|name| !scan::sensitive_text(name)),
+            text("displayName").and_then(|name| scan::written_text(name, scan::NAME_CHARS, home)),
         ),
         description: id
             .as_ref()
@@ -419,10 +416,7 @@ fn description(home: &Path, id: &ClaudeDesktopTaskId, file_path: &str) -> Option
     }
     let mut head = vec![0u8; scan::LIMITS.head_bytes];
     let (length, whole) = scan::read_head(&derived, &mut head)?;
-    // Checked again after the cut, which can end a word credential-shaped.
-    scan::parse_frontmatter(&head[..length], whole)
-        .description
-        .filter(|description| !scan::sensitive_text(description))
+    scan::parse_frontmatter(&head[..length], whole, home).description
 }
 
 /// Exactly one of `cronExpression` (five numeric fields or a named form, as

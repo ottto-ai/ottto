@@ -1,7 +1,7 @@
 use super::load_rule::LOAD_RULE;
 use super::scan::{
-    checked, claude_project_folder, parse_frontmatter, sensitive_text, Frontmatter, Limits,
-    RootSpec, LIMITS,
+    checked, claude_project_folder, parse_frontmatter, sensitive_text, written_text, Frontmatter,
+    Limits, RootSpec, LIMITS,
 };
 use super::wire::*;
 use super::*;
@@ -391,7 +391,10 @@ fn names_on_lists_safe_frontmatter_and_never_paths_or_text() {
     assert_eq!(long.description.as_ref().unwrap().chars().count(), 200);
     assert!(!long.linked_from_index);
     let paths = row("reference_paths.md");
-    assert_eq!(paths.description, None, "a home path drops the field");
+    assert_eq!(
+        paths.description, None,
+        "another home folder drops the field"
+    );
     assert_eq!(paths.name.as_deref(), Some("paths"));
     let tab = row("user_tab.md");
     assert_eq!(tab.name, None, "a control character drops the field");
@@ -2184,8 +2187,8 @@ fn store_and_listing_bounds_skip_the_crossing_root() {
     assert_eq!(scanned.stores.len(), 1);
 }
 
-/// [privacy] Free text with a path, URL, email address or credential is
-/// dropped whole; ordinary text is kept.
+/// [privacy] A file, folder or task name with a path, URL, email address or
+/// credential is dropped whole; an ordinary one is kept.
 #[test]
 fn free_text_drops_paths_urls_emails_and_credentials() {
     for sensitive in [
@@ -2232,6 +2235,107 @@ fn free_text_drops_paths_urls_emails_and_credentials() {
     }
 }
 
+/// [privacy] A name or description a person wrote keeps its links, paths and
+/// addresses, shows the home folder as `~`, and is dropped whole when it holds
+/// a key, a password or another home folder.
+#[test]
+fn written_text_keeps_links_paths_and_addresses_but_no_secret() {
+    let home = Path::new("/Users/example");
+    let sent = |text: &str| written_text(text, 200, home);
+    for text in [
+        "Ask support@example.com when an import fails",
+        "Dana (dana@example.com) owns the invoices report",
+        "API reference: https://docs.example.com/orders",
+        "Every morning: read https://status.example.com/?page=2#today and write a summary",
+        "Deploy steps for the shop are in /srv/shop/deploy.md",
+        "Run the check with ~/bin/check-prices before every release",
+        "Notes are in ~/projects/shop/release-2026-12-07-final.md",
+        "Read https://docs.example.com/order%20list and https://example.com/%D7%90",
+        "Clone git@git.example.com:shop/orders.git first",
+        "pin lodash@1.2.3 for now",
+        "Prefer small commits and run the tests first",
+    ] {
+        assert_eq!(sent(text).as_deref(), Some(text));
+    }
+    for (text, short) in [
+        (
+            "Output goes to /Users/example/work/shop/dist",
+            "Output goes to ~/work/shop/dist",
+        ),
+        (
+            "DIR=/Users/example/a, then (/Users/example/b)",
+            "DIR=~/a, then (~/b)",
+        ),
+    ] {
+        assert_eq!(sent(text).as_deref(), Some(short));
+    }
+    let sentence = format!("Everything is under {}.", home.display());
+    assert_eq!(sent(&sentence).as_deref(), Some("Everything is under ~."));
+    for text in [
+        // Keys and passwords, alone and in links.
+        "Use api_key=7f3k9d2m5q8w1x4z for the test shop",
+        "Staging token is ghp_0123456789abcdefghijABCDEFGHIJ0123",
+        "Order 5b2c9e14-7d3a-4f60-9c1e-2a8b6d0f4e35 is the test order",
+        "Database: postgres://dana:secret@db.example.com/shop",
+        "Database: postgres://dana:se=cr,et@db.example.com/shop",
+        "Database: dana:secret@db.example.com/shop",
+        "Post to https://hooks.example.com/services/x7Kp2mQ9vL4nR8sT1wY6zB3d",
+        "Post to https://hooks.example.com/x7Kp2mQ9vL4nR8sT1wY6zB3d/send",
+        "Open https://share.example.com/doc#x7Kp2mQ9vL4nR8sT1wY6zB3d",
+        "Open https://share.example.com/doc#key=ab12",
+        "Open https://share.example.com/ya29.abcdefghijklmno",
+        "Report: https://example.com/report?token=ab12cd34",
+        "Report: https://example.com/report?page=2&SIG=ab12cd34",
+        "Call https://meet.example.com/j/123?pwd=ab12",
+        "Call //meet.example.com/j/123?PWD=ab12",
+        "Sign in with password=fictional",
+        // The same behind other signs or an encoding.
+        "Open https://share.example.com/\u{201c}a1b2c3d4e5f6g7h8i9j0k1l2\u{201d}",
+        "Open https://dana:secret\u{FF20}db.example.com",
+        "Open https://example.com/report?to%6Ben=ab12",
+        "Open https://dana:secret%40db.example.com",
+        "Output goes to %2FUsers%2Fexample%2Fshop",
+        // Another home folder, or this one inside a longer path or name.
+        "Old copy is in /Users/someone/shop",
+        "Old copy is in /Volumes/disk/Users/example/shop",
+        "Old copy is in /home/sam/shop",
+        r"Old copy is in C:\Users\me",
+        "Open file:///Users/example/shop/index.html",
+        "/Users/example/a and /Users/someone/b",
+        // Claude Code's folder names spell the home folder.
+        "see ~/.claude/projects/-Users-example-shop/memory",
+        "see \u{201c}-Users-example-shop\u{201d}",
+    ] {
+        assert_eq!(sent(text), None, "{text}");
+    }
+    // A folder beside the home folder whose name starts the same.
+    for longer in ["2", ".old", "-old"] {
+        let text = format!("Old copy is in {}{longer}/shop", home.display());
+        assert_eq!(sent(&text), None, "{text}");
+    }
+}
+
+/// [privacy] The limit counts the text that is sent, after the home folder is
+/// shortened, and a key the cut would leave bare still drops the text.
+#[test]
+fn written_text_is_cut_after_the_home_folder_is_shortened() {
+    let home = Path::new("/Users/example");
+    let end = "/Users/example/shop";
+    let text = format!("{} {end}", "d".repeat(200 - "~/shop".len() - 1));
+    assert!(text.chars().count() > 200);
+    let sent = written_text(&text, 200, home).unwrap();
+    assert_eq!(sent.chars().count(), 200);
+    assert!(sent.ends_with(" ~/shop"));
+
+    let key = "a1b2c3d4-e5f6g7h8-i9j0k1l2";
+    let text = format!("{} {key}", "d".repeat(220));
+    assert_eq!(written_text(&text, 200, home), None, "a key after the cut");
+    let text = format!("~ {} {key}-word", "d".repeat(200 - key.len() - 3));
+    assert_eq!(written_text(&text, 200, home), None);
+    let text = text.replacen('~', "/Users/example", 1);
+    assert_eq!(written_text(&text, 200, home), None);
+}
+
 /// [contract] The text rule keeps or drops exactly the receiver's shared
 /// cases, so no text is refused on one side only. Free text then passes the
 /// privacy checks (paths, addresses, credentials), which these cases do not
@@ -2262,7 +2366,8 @@ fn the_text_rule_matches_the_receivers_shared_cases() {
 /// between two rules, a block cut by the head and a bad escape send nothing.
 #[test]
 fn frontmatter_must_be_a_closed_simple_mapping() {
-    let parse = |text: &str, whole| parse_frontmatter(text.as_bytes(), whole);
+    let parse =
+        |text: &str, whole| parse_frontmatter(text.as_bytes(), whole, Path::new("/Users/example"));
     let good = parse(
         "---\nname: style # temp\ndescription: 'it''s short'\nmetadata:\n  type: feedback\n---\nbody\n",
         true,
@@ -2369,56 +2474,35 @@ fn a_folder_swapped_after_admission_is_not_listed() {
     assert!(!serde_json::to_string(&body).unwrap().contains("swapped"));
 }
 
-/// [privacy] Names on: a note name or description that names a Claude
-/// project folder (`projects/<folder>`) or holds an address with non-ASCII
-/// parts, a full-width `＠` or an encoded top-level part is not sent; the
-/// serialized body holds none of it, and ordinary values still pass.
+/// [privacy] Names on: a note name or description that holds a Claude project
+/// folder name, which spells a home folder, is not sent; the serialized body
+/// holds none of it, and ordinary values still pass, addresses included.
 #[test]
-fn names_on_drops_project_references_and_international_addresses() {
+fn names_on_drops_project_folder_names_and_keeps_addresses() {
     let tree = Tree::new("names-text");
     let memory = tree.store(&tree.default_root(), "-home-me-repo");
-    let values = [
+    let dropped = [
         ("a.md", "name: see projects/-Users-me-private-repo/memory"),
         (
             "b.md",
             "description: notes in .claude\\projects\\-home-me-repo",
         ),
-        ("c.md", "name: ask ü@exämple.de"),
-        ("d.md", "description: 用户@例子.中国 owns this"),
-        ("e.md", "name: mail jane＠example．com"),
-        ("f.md", "description: write to ivan@пример.рф"),
-        ("g.md", "name: send to a@b.xn--p1ai"),
-        ("h.md", "description: see ref:projects/-Users-example-repo"),
-        ("i.md", "name: from -Users-alice-work-acme"),
-        ("j.md", "description: write to jose\u{301}@example.com"),
-        ("k.md", "name: ask jane!@example.com"),
-        ("l.md", "name: mail ana@exa\u{301}mple.org"),
-        ("m.md", "name: ask jane=@example.com"),
-        ("n.md", "name: ask jane*@example.com"),
-        (
-            "o.md",
-            "description: mail \u{201c}ana@b.xn--p1ai\u{201d} today",
-        ),
-        ("p.md", "description: mail ana@intranet.q\u{301}"),
-        ("r.md", "name: write to ana@col\u{b7}legi.cat"),
-        ("s.md", "name: mail ana@b.xn--p1ai\u{276f} now"),
-        (
-            "q.md",
-            "name: mail \u{201c}ana@b.xn--p1ai\u{201d}\u{2014}today",
-        ),
-        (
-            "z.md",
-            "name: plain note\ndescription: Prefer short answers",
-        ),
+        ("c.md", "description: see ref:projects/-Users-example-repo"),
+        ("d.md", "name: from -Users-alice-work-acme"),
     ];
-    for (file, frontmatter) in values {
+    for (file, frontmatter) in dropped {
         note(&memory, file, frontmatter);
     }
+    note(
+        &memory,
+        "z.md",
+        "name: ask ü@exämple.de\ndescription: See projects/shop",
+    );
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
     let body = body_of(&tree, &specs, true);
     let notes = &body.stores[0].notes;
-    assert_eq!(notes.len(), values.len(), "every file is listed");
-    for row in &notes[..values.len() - 1] {
+    assert_eq!(notes.len(), dropped.len() + 1, "every file is listed");
+    for row in &notes[..dropped.len()] {
         assert_eq!(
             (&row.name, &row.description),
             (&None, &None),
@@ -2426,28 +2510,29 @@ fn names_on_drops_project_references_and_international_addresses() {
             row.file
         );
     }
+    let kept = &notes[dropped.len()];
+    assert_eq!(kept.name.as_deref(), Some("ask ü@exämple.de"));
+    assert_eq!(kept.description.as_deref(), Some("See projects/shop"));
     let text = serde_json::to_string(&body).unwrap();
-    for forbidden in [
-        "projects/",
-        "projects\\\\",
-        "-Users-",
-        "-home-me",
-        "ref:",
-        "jane",
-        "exämple",
-        "例子",
-        "example．com",
-        "пример",
-        "xn--p1ai",
-        "intranet",
-        "legi",
-        "@",
-        "＠",
-    ] {
+    for forbidden in ["-Users-", "-home-me", "ref:", "alice"] {
         assert!(!text.contains(forbidden), "{forbidden}");
     }
-    assert!(text.contains("plain note") && text.contains("Prefer short answers"));
-    for address in [
+}
+
+/// [privacy] The check for file, folder and task names finds an address with
+/// non-ASCII parts, a full-width `＠` or an encoded top-level part.
+#[test]
+fn a_name_check_finds_project_references_and_international_addresses() {
+    for sensitive in [
+        "see projects/shop/memory",
+        "ask ü@exämple.de",
+        "用户@例子.中国 owns this",
+        "mail jane＠example．com",
+        "write to ivan@пример.рф",
+        "send to a@b.xn--p1ai",
+        "write to jose\u{301}@example.com",
+        "ask jane!@example.com",
+        "mail ana@exa\u{301}mple.org",
         "ask jane=@example.com",
         "ask jane*@example.com",
         "mail \u{201c}ana@b.xn--p1ai\u{201d} today",
@@ -2458,7 +2543,7 @@ fn names_on_drops_project_references_and_international_addresses() {
         "write to ana@col\u{b7}legi.cat",
         "mail ana@b.xn--p1ai\u{276f} now",
     ] {
-        assert!(sensitive_text(address), "{address}");
+        assert!(sensitive_text(sensitive), "{sensitive}");
     }
     for plain in [
         "keep projects tidy",

@@ -138,7 +138,7 @@ fn descriptions_accept_plain_colons() {
     for (description, sent) in [
         ("Daily report: summarize progress", true),
         ("Daily report:", true),
-        ("Daily report: /tmp/example/file", false),
+        ("Daily report: /tmp/example/file", true),
         ("Daily report: a1b2c3d4-e5f6g7h8-i9j0k1l2", false),
     ] {
         let frontmatter = format!("description: {description}");
@@ -1008,12 +1008,27 @@ fn both_contracts_run_the_task_part_before_the_memory_salt() {
     assert!(salt.exists());
 }
 
+/// [behaviour] A task name keeps its link while names are on.
+#[test]
+fn a_task_name_keeps_its_link() {
+    let tree = Tree::new("tasks-name-link");
+    let name = "Read https://status.example.com";
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "displayName": name}]),
+    );
+    let on = wire(&read_body(&tree, true, None).unwrap());
+    assert_eq!(on["tasks"][0]["display_name"], name);
+    let off = wire(&read_body(&tree, false, None).unwrap());
+    assert_eq!(off["tasks"][0]["display_name"], Value::Null);
+}
+
 /// [privacy] A task name with the shape of a key is left out. The task stays.
 #[test]
 fn a_task_name_with_a_key_shape_is_left_out() {
     let tree = Tree::new("tasks-name-shape");
     // Made here, so that the repository holds no such text.
-    let shaped = format!("pass{}=horse7x", "wd");
+    let shaped = format!("h{}_abcdefghijklmn0p", "f");
     write_list(
         &list_dir(&tree, "Claude", "claude-code-sessions"),
         json!([{"id": "example-ping", "displayName": shaped, "cwd": format!("/Users/example/{shaped}")}]),
@@ -1033,7 +1048,7 @@ fn a_task_name_with_a_key_shape_is_left_out() {
 fn a_list_with_a_key_shape_is_sent_once_without_it() {
     let tree = Tree::new("tasks-name-shape-sent");
     // Made here, so that the repository holds no such text.
-    let shaped = format!("pass{}=horse7x", "wd");
+    let shaped = format!("h{}_abcdefghijklmn0p", "f");
     write_list(
         &list_dir(&tree, "Claude", "claude-code-sessions"),
         json!([{"id": "example-ping", "displayName": shaped}]),

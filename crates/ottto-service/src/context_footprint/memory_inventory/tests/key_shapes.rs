@@ -8,7 +8,7 @@ fn a_note_with_a_key_shape_is_sent_once_without_it() {
     let tree = Tree::new("name-shape");
     let memory = populated(&tree);
     // Made here, so that the repository holds no such text.
-    let shaped = format!("pass{}=horse7x", "wd");
+    let shaped = format!("h{}_abcdefghijklmn0p", "f");
     note(
         &memory,
         "shape.md",

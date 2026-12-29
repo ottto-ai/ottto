@@ -108,6 +108,8 @@ pub(super) struct ScannedStore {
 
 pub(super) struct Scan {
     pub(super) t3_idle_compaction: Option<BTreeSet<&'static str>>,
+    /// The real home folder, which note names and descriptions show as `~`.
+    pub(super) home: PathBuf,
     /// One per spec, in spec order.
     pub(super) roots: Vec<ScannedRoot>,
     pub(super) stores: Vec<ScannedStore>,
@@ -246,6 +248,7 @@ pub(super) fn scan(
     }
     Scan {
         t3_idle_compaction: crate::agent_configs::t3_settings::idle_compaction_modes(&home),
+        home,
         roots,
         stores,
     }
@@ -660,6 +663,7 @@ pub(super) fn for_each_note(
     dir_id: DirId,
     limits: &Limits,
     counted_from: SystemTime,
+    home: &Path,
     take: &mut dyn FnMut(NoteRow) -> bool,
 ) -> bool {
     if !same_dir(memory, dir_id) {
@@ -730,7 +734,7 @@ pub(super) fn for_each_note(
             return true;
         }
         let frontmatter = read_head(&memory.join(&note.name), &mut head)
-            .map(|(len, whole)| parse_frontmatter(&head[..len], whole))
+            .map(|(len, whole)| parse_frontmatter(&head[..len], whole, home))
             .unwrap_or_default();
         let row = NoteRow {
             linked_from_index: linked.contains(note.name.as_str()),
@@ -834,8 +838,9 @@ pub(super) struct Frontmatter {
 /// top-level `key: value` or `key:`, or an indented line after a top-level
 /// key; anything else drops the whole block. Sent: top-level single-line
 /// `name` and `description`, and `type` at top level or under `metadata:`.
-/// An unquoted `description` may contain `: ` or end in a colon.
-pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
+/// An unquoted `description` may contain `: ` or end in a colon. Both texts
+/// pass [`written_text`].
+pub(super) fn parse_frontmatter(head: &[u8], whole: bool, home: &Path) -> Frontmatter {
     let text = String::from_utf8_lossy(head);
     let mut lines: Vec<&str> = text.split('\n').collect();
     // The last piece has no line ending: only the end of the file closes it.
@@ -896,10 +901,13 @@ pub(super) fn parse_frontmatter(head: &[u8], whole: bool) -> Frontmatter {
     let mut frontmatter = Frontmatter::default();
     for (key, value) in fields {
         match key {
-            "name" => frontmatter.name = scalar(value, false).and_then(|v| checked(&v, NAME_CHARS)),
+            "name" => {
+                frontmatter.name =
+                    scalar(value, false).and_then(|v| written_text(&v, NAME_CHARS, home));
+            }
             "description" => {
                 frontmatter.description =
-                    scalar(value, true).and_then(|v| checked(&v, DESCRIPTION_CHARS));
+                    scalar(value, true).and_then(|v| written_text(&v, DESCRIPTION_CHARS, home));
             }
             "type" => {
                 frontmatter.note_type = scalar(value, false).and_then(|v| NoteType::parse(&v))
@@ -971,6 +979,101 @@ fn scalar(raw: &str, allow_plain_colons: bool) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// A name or description a person wrote, cut to `max_chars`. Links, paths and
+/// email addresses stay as written and this Mac's home folder reads `~`. None
+/// when it holds a control or bidi character, a key or password, another home
+/// folder, or fails `safe_text`. The key check runs before and after the cut.
+pub(super) fn written_text(value: &str, max_chars: usize, home: &Path) -> Option<String> {
+    if !plain_text(value) || secret_text(value) {
+        return None;
+    }
+    // `safe_text` refuses the home folder of anyone else.
+    safe_text(&home_as_tilde(value, home)?, max_chars).filter(|cut| !secret_text(cut))
+}
+
+/// `value` with every `home` written as `~`; None when one stands inside a
+/// longer path, link or folder name.
+fn home_as_tilde(value: &str, home: &Path) -> Option<String> {
+    let home = home.to_str().filter(|home| home.len() > 1)?;
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find(home) {
+        let (before, after) = (&rest[..at], &rest[at + home.len()..]);
+        // A longer path or link before it.
+        let inside = before
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back())
+            .is_some_and(|c| c.is_alphanumeric() || "/\\._-~%".contains(c));
+        // A longer folder name, or the end of a sentence.
+        let mut next = after.chars();
+        let ends = match next.next() {
+            None => true,
+            Some('.') => next.next().is_none_or(char::is_whitespace),
+            Some(c) => c.is_whitespace() || "/,;:)]}>\"'`".contains(c),
+        };
+        if inside || !ends {
+            return None;
+        }
+        out.push_str(before);
+        out.push('~');
+        rest = after;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Whether `value` holds a key or password, or a Claude Code project folder
+/// name, which spells a home folder. In doubt it does.
+fn secret_text(value: &str) -> bool {
+    crate::key_shapes::holds_key(value)
+        || encoded_sign(value)
+        || value.split_whitespace().any(names_secret)
+        || words(value).any(|word| {
+            credential_prefix(word)
+                || opaque_token(word)
+                || word
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || "-_+.".contains(c)))
+                    .any(|part| {
+                        credential_prefix(part)
+                            || part
+                                .split('.')
+                                .any(|run| project_folder(run) || opaque_token(run))
+                    })
+        })
+}
+
+/// A sign-in before an `@` (`scheme://name:password@host`,
+/// `name:password@host`), or a value under a name used for keys.
+fn names_secret(word: &str) -> bool {
+    const KEY_NAMES: &[&str] = &[
+        "token=",
+        "sig=",
+        "signature=",
+        "key=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "pwd=",
+    ];
+    let lowered = word.to_ascii_lowercase();
+    word.split_once(':')
+        .is_some_and(|(_, rest)| rest.contains(['@', '\u{FF20}', '\u{FE6B}']))
+        || KEY_NAMES.iter().any(|name| lowered.contains(name))
+}
+
+/// A visible ASCII sign written as `%xx`, which would pass the other checks
+/// unread. An encoded space or a letter of another script is not one.
+fn encoded_sign(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|sign| {
+        sign[0] == b'%'
+            && std::str::from_utf8(&sign[1..])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .is_some_and(|byte| byte.is_ascii_graphic())
+    })
+}
+
 /// The value cut to `max_chars`, or None when it holds a control or bidi
 /// character, a path, a URL, an email address or a credential, or fails
 /// `safe_text`. The sensitive-text check runs before and after the cut.
@@ -992,36 +1095,37 @@ fn safe_file_name(name: &str) -> bool {
 
 /// Whether a word of `value` looks like a path (`~/`, `/a/b`, `C:\`, a
 /// Claude Code `projects/<folder>` reference), a URL, an email address (also
-/// with non-ASCII parts or a full-width `＠`) or a credential. Words split on
-/// spaces and punctuation that commonly joins a key to a value (`=`, `:`,
-/// `|`, brackets).
+/// with non-ASCII parts or a full-width `＠`) or a credential.
 pub(super) fn sensitive_text(value: &str) -> bool {
     // Addresses are found in the whole value: a local part may end in a
     // sign the word split below cuts at (`jane=@example.com`).
     email_shaped(value)
         || crate::key_shapes::holds_key(value)
-        || value
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        ',' | ';' | '(' | ')' | '<' | '>' | '=' | '|' | '{' | '}' | '*' | '`'
-                    )
-            })
-            .map(|word| {
-                word.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '.' | ':'))
-            })
-            .filter(|word| !word.is_empty())
-            .any(|word| {
-                word.contains("://")
-                    || std::iter::once(word)
-                        .chain(word.split(':').skip(1))
-                        .any(path_shaped)
-                    || project_reference(word)
-                    || email_shaped(word)
-                    || credential_prefix(word)
-                    || opaque_token(word)
-            })
+        || words(value).any(|word| {
+            word.contains("://")
+                || std::iter::once(word)
+                    .chain(word.split(':').skip(1))
+                    .any(path_shaped)
+                || project_reference(word)
+                || email_shaped(word)
+                || credential_prefix(word)
+                || opaque_token(word)
+        })
+}
+
+/// The words of `value`, split on spaces and on punctuation that commonly
+/// joins a key to a value.
+fn words(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '<' | '>' | '=' | '|' | '{' | '}' | '*' | '`'
+                )
+        })
+        .map(|word| word.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '.' | ':')))
+        .filter(|word| !word.is_empty())
 }
 
 fn path_shaped(word: &str) -> bool {
@@ -1037,23 +1141,24 @@ fn path_shaped(word: &str) -> bool {
 }
 
 /// A reference to Claude Code's project folders: `projects/<folder>` (any
-/// separator, also after a `key:`), or a bare project folder name
-/// (`-Users-<name>-...`, `-home-<name>-...`), which spells a project's full
-/// path.
+/// separator, also after a `key:`), or a project folder name.
 fn project_reference(word: &str) -> bool {
     let parts: Vec<&str> = word.split(['/', '\\', ':']).collect();
-    let folder = |part: &str| {
-        let mut segments = part.strip_prefix('-').unwrap_or_default().split('-');
-        segments.next().is_some_and(|top| {
-            ["Users", "home", "Volumes", "private", "root"]
-                .iter()
-                .any(|known| top.eq_ignore_ascii_case(known))
-        }) && segments.next().is_some_and(|next| !next.is_empty())
-    };
-    parts.iter().any(|part| folder(part))
+    parts.iter().any(|part| project_folder(part))
         || parts
             .windows(2)
             .any(|pair| pair[0].eq_ignore_ascii_case("projects") && !pair[1].is_empty())
+}
+
+/// A project folder name of Claude Code (`-Users-<name>-...`,
+/// `-home-<name>-...`), which spells a project's full path.
+fn project_folder(part: &str) -> bool {
+    let mut segments = part.strip_prefix('-').unwrap_or_default().split('-');
+    segments.next().is_some_and(|top| {
+        ["Users", "home", "Volumes", "private", "root"]
+            .iter()
+            .any(|known| top.eq_ignore_ascii_case(known))
+    }) && segments.next().is_some_and(|next| !next.is_empty())
 }
 
 /// An address anywhere in `text`, whatever surrounds it (`[a@b.com]`,
