@@ -82,8 +82,11 @@ including `Signed-off-by:` and `Co-authored-by:` trailers.
 - **Rust changes need a `Reuse:` line** in the description: what you searched
   for and which existing code you reused or extended. CI also rejects new
   crate- or module-level `#![allow(...)]` and needs a reason on every lint
-  suppression. CI reads the description from the last push, so push a commit
-  after editing it.
+  suppression.
+- **After editing the description of a ready pull request**, convert it to a
+  draft and mark it ready for review again. This lets every applicable check
+  read the updated description, including the service resource check that
+  runs only when the pull request becomes ready.
 - **Update tests and docs** when behavior, CLI contracts, schemas, connector
   manifests, release metadata, or support workflows change. Add regression
   tests for changed decisions.
