@@ -89,6 +89,56 @@ fn a_compressed_import_waits_for_its_day_and_an_answer_here() {
 }
 
 #[test]
+fn a_compressed_session_without_an_import_start_needs_only_its_answer() {
+    let env = Env::uninstalled("codex-no-import-start");
+    let at = now();
+    let path = env.root.join("a.jsonl.zst");
+    archive(&path, &body(&turn(&env, 7)));
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let install = env.run(CODEX, at, Some(&mut uploader));
+    assert_eq!(install.windows["compressed_noted"], 1);
+    let pass = || {
+        let mut run = Run {
+            clock: &env.clock,
+            roster: None,
+            start_verdicts: crate::snapshots::start_verdict_store::load(
+                &env.state,
+                "synthetic-destination",
+                at.unix_timestamp(),
+            ),
+            state_dir: env.state.clone(),
+            now: at,
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver: &mut FolderResolver::default(),
+            repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
+        };
+        harvest::run_with_import(&mut run, CODEX, from_ref(&env.root), None, None, None)
+    };
+    assert_eq!(pass().windows["compressed_waiting"], 1);
+    accept(&env, &path, at);
+    // As for a plain file, only while the first destination is in use.
+    let set_epoch = |epoch| {
+        let file = install_path(&env.state, CODEX.label());
+        let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        record["gate"]["epoch"] = json!(epoch);
+        fs::write(&file, record.to_string()).unwrap();
+    };
+    set_epoch(2);
+    assert_eq!(pass().windows["compressed_waiting"], 1);
+    set_epoch(1);
+    assert_eq!(pass().files_read, 1);
+    assert_eq!(pass().files_read, 0);
+    env.cleanup();
+}
+
+#[test]
 fn installation_notes_every_archive_after_its_time_is_up() {
     let env = Env::uninstalled("codex-install-late");
     let at = now();

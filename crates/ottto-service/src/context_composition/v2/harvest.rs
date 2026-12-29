@@ -1658,6 +1658,16 @@ impl Pin {
 // Only recent archives can start without a checkpoint.
 const ARCHIVE_DAYS: i64 = 30;
 
+/// An ordinary pass offers a file this counter never read, so a lost wake
+/// or a restart leaves no gap. An older index keeps the forward-only rule.
+fn unread_since(index: &Index, today: Day) -> Option<Stamp> {
+    aggregate::date_of(today - (PERIOD_DAYS - 1))
+        .map(|day| (day.midnight().assume_utc().unix_timestamp(), 0))
+        .filter(|&(since, _)| {
+            index.gate.counting() && index.gate.epoch == 1 && index.created >= since
+        })
+}
+
 /// Files needing work, compressed files a pass may open, and the hashed keys
 /// of plain files.
 type Walked = (
@@ -1715,13 +1725,7 @@ fn walk(
     let oldest = aggregate::date_of(today - ARCHIVE_DAYS as i32)
         .map(|day| day.midnight().assume_utc().unix_timestamp());
     let mut seen = BTreeSet::new();
-    // An ordinary pass offers a file this counter never read, so a lost wake
-    // or a restart leaves no gap. An older index keeps the forward-only rule.
-    let recent = aggregate::date_of(today - (PERIOD_DAYS - 1))
-        .map(|day| (day.midnight().assume_utc().unix_timestamp(), 0))
-        .filter(|&(since, _)| {
-            index.gate.counting() && index.gate.epoch == 1 && index.created >= since
-        });
+    let recent = unread_since(index, today);
     let mut callback = |path: PathBuf, metadata: Metadata, compressed: bool| {
         if source == Source::Claude
             && crate::snapshots::claude_transcript_excluded_from_snapshots(&path)
@@ -1857,7 +1861,7 @@ pub(super) fn run_source(
 
 /// Every index, shard, name cache and upload buffer belongs to this source
 /// invocation. Allocator relief runs once after the worker process has exited.
-fn run_with_import(
+pub(super) fn run_with_import(
     run: &mut Run,
     source: Source,
     roots: &[PathBuf],
