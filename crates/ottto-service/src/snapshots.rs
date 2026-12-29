@@ -1529,15 +1529,14 @@ impl ScanIndex {
     }
 }
 
-pub(crate) use sources::codex::identity::codex_creator_pair;
 #[cfg(test)]
 use sources::codex::identity::safe_codex_agent_display_label;
 use sources::codex::identity::{
     codex_archive_path, codex_creator_slot, codex_digest_from_hex, codex_identity_at,
-    codex_reasoning_effort, codex_rollout_thread_id, codex_rows_all,
-    codex_session_id_candidates_from_path, codex_session_id_from_path, resolve_codex_identity,
-    resolve_codex_identity_option,
+    codex_reasoning_effort, codex_rows_all, codex_session_id_candidates_from_path,
+    codex_session_id_from_path, resolve_codex_identity, resolve_codex_identity_option,
 };
+pub(crate) use sources::codex::identity::{codex_creator_pair, codex_rollout_thread_id};
 
 mod upload;
 

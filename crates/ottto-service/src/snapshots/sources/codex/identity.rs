@@ -61,7 +61,7 @@ pub(in crate::snapshots) fn codex_creator_slot(
 /// The one state-row id a rollout path can name: its only UUID-shaped
 /// filename candidate. Codex state ids are UUIDs, so the timestamped raw
 /// reading of a modern name cannot name a state row.
-pub(in crate::snapshots) fn codex_rollout_thread_id(path: &Path) -> Option<String> {
+pub(crate) fn codex_rollout_thread_id(path: &Path) -> Option<String> {
     let mut ids = codex_session_id_candidates_from_path(path)
         .into_iter()
         .filter(|identity| codex_identity_is_uuid_shaped(identity));

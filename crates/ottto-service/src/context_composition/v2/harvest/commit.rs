@@ -39,6 +39,7 @@ struct Work {
     /// A full read's granted end: bytes appended after the grant wait for
     /// the next run, so the repair budget is never exceeded.
     reserved: Option<u64>,
+    fork: Option<(String, i64)>,
 }
 
 impl Work {
@@ -48,6 +49,7 @@ impl Work {
             found,
             mode,
             reserved: None,
+            fork: None,
         }
     }
 }
@@ -723,7 +725,7 @@ pub(super) fn run_source_inner(
 
     // Scope every file that will be read.
     let mut scoped = Vec::with_capacity(work.len());
-    for item in work {
+    for mut item in work {
         let Some(pin) = index.files.get(&item.key) else {
             continue;
         };
@@ -731,20 +733,29 @@ pub(super) fn run_source_inner(
             scoped.push(item);
             continue;
         }
-        let cwds = match head_cwds(&item.found.path, run.deadline) {
-            Ok((cwds, bytes)) => {
-                stats.bytes_head += bytes;
-                cwds
-            }
-            Err(error) => {
-                item.found.read_error(&mut stats, &error);
-                if item.found.history.is_some() {
-                    stats.count("history_files_skipped", 1);
+        // An unread archive can lose its pin on a cut. A plain file keeps
+        // its scope and never gets a second turn at the back of the queue.
+        let fork = (source == Source::Codex
+            && index.gate.counting()
+            && pin.start == 0
+            && !item.found.compressed()
+            && item.mode == Mode::Forward)
+            .then_some(&mut item.fork);
+        let cwds =
+            match super::super::file::scan_folders(&item.found.path, run.deadline, false, fork) {
+                Ok((cwds, bytes)) => {
+                    stats.bytes_head += bytes;
+                    cwds
                 }
-                stats.scan_errors += 1;
-                continue;
-            }
-        };
+                Err(error) => {
+                    item.found.read_error(&mut stats, &error);
+                    if item.found.history.is_some() {
+                        stats.count("history_files_skipped", 1);
+                    }
+                    stats.scan_errors += 1;
+                    continue;
+                }
+            };
         let scoping = find_scope(run.resolver, &mut index, &cwds, today);
         let Some(pin) = index.files.get_mut(&item.key) else {
             continue;
@@ -1091,14 +1102,31 @@ fn process_scope(
         }
     };
     let generation = scope.generation.max(highest_generation(&path)) + 1;
-    let mut groups: BTreeMap<u16, Vec<Work>> = BTreeMap::new();
+    // Keep the existing order, including the order of compressed copies.
+    // Only a new child can move, and only behind a parent still due here.
+    let mut parents: BTreeMap<_, _> = items
+        .iter()
+        .filter_map(|item| item.fork.as_ref().map(|(id, _)| (id.clone(), None)))
+        .collect();
+    let mut groups: BTreeMap<(bool, u16), Vec<Work>> = BTreeMap::new();
     for item in items.drain(..) {
-        groups.entry(shard_id(&item.key)).or_default().push(item);
+        if !parents.is_empty()
+            && item.mode == Mode::Forward
+            && let Some(id) = crate::snapshots::codex_rollout_thread_id(&item.found.path)
+            && let Some(key) = parents.get_mut(&id)
+        {
+            *key = Some(item.key.clone());
+        }
+        groups
+            .entry((false, shard_id(&item.key)))
+            .or_default()
+            .push(item);
     }
+    let mut pending: BTreeSet<_> = parents.values().flatten().collect();
     // The shards read now are checked before anything is read. An untouched
     // shard keeps its reference; it is checked when it is first loaded.
     if !scope
-        .verify_shards(&path, groups.keys().copied().collect::<Vec<_>>())
+        .verify_shards(&path, groups.keys().map(|&(_, id)| id).collect::<Vec<_>>())
         .is_empty()
     {
         stats.bad_state += 1;
@@ -1112,8 +1140,7 @@ fn process_scope(
     // Changed shards as saved, for this pass's send.
     let mut saved = Vec::new();
     let mut ack = None;
-    let mut groups = groups.into_iter();
-    for (id, mut items) in groups.by_ref() {
+    while let Some(((deferred, id), mut items)) = groups.pop_first() {
         if stats.cut || Instant::now() >= run.deadline {
             stats.cut = true;
             break;
@@ -1146,9 +1173,36 @@ fn process_scope(
                 .cmp(&created(b))
                 .then_with(|| a.found.path.cmp(&b.found.path))
         });
+        if !deferred && !pending.is_empty() {
+            for child in items.extract_if(.., |item| {
+                pending.remove(&item.key);
+                item.mode == Mode::Forward
+                    && !scope.files.contains_key(&item.key)
+                    && item
+                        .fork
+                        .as_ref()
+                        .and_then(|(id, _)| parents[id].as_ref())
+                        .is_some_and(|parent| pending.contains(parent))
+            }) {
+                groups.entry((true, id)).or_default().push(child);
+            }
+            if items.is_empty() {
+                continue;
+            }
+        }
+        let revisiting = deferred
+            && scope
+                .shards
+                .get(&id)
+                .is_some_and(|s| s.generation == generation);
         let mut read_files: Vec<(String, Checkpoint)> = Vec::new();
         let mut failed_reads = BTreeSet::new();
         for mut item in items {
+            #[cfg(test)]
+            if tests::CUT_AFTER_FILES.get() == Some(stats.files_read) {
+                stats.cut = true;
+                break;
+            }
             if Instant::now() >= run.deadline {
                 stats.cut = true;
                 break;
@@ -1237,6 +1291,10 @@ fn process_scope(
         // never dropped.
         let mut repin = Vec::new();
         scope.files.retain(|key, checkpoint| {
+            // Other files in a mixed shard already settled on its first visit.
+            if revisiting && !read_now.contains(key.as_str()) {
+                return true;
+            }
             let Some(pin) = index.files.get(key) else {
                 return false;
             };
@@ -1319,7 +1377,11 @@ fn process_scope(
             stats.scopes_failed += 1;
             return None;
         };
-        if prior.is_some() && changes.contains(&id) && handed.reserve(&scope.files, json) {
+        if !groups.contains_key(&(true, id))
+            && prior.is_some()
+            && changes.contains(&id)
+            && handed.reserve(&scope.files, json)
+        {
             saved.push((
                 id,
                 scope.shards[&id].clone(),
