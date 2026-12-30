@@ -257,7 +257,7 @@ fn stopped_folder_stays_in_the_scan_and_leaves_other_readers() {
     assert!(scan.registration(&tree).is_some());
     let mut roots = vec![tree.clone()];
     scan.append(&mut roots);
-    assert_eq!(roots, [tree.clone()]);
+    assert_eq!(roots, std::slice::from_ref(&tree));
 
     let readers = Scope::capture(&dir, &dir, app).unwrap().sending();
     assert!(readers.current());

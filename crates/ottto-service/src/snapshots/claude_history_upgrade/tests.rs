@@ -801,7 +801,7 @@ fn a_never_sent_stopped_file_keeps_only_its_local_group() {
     assert!(entry.withheld);
     assert_eq!(
         entry.last_snapshot_fingerprint,
-        Some(snapshot_file_entity_set_hex(&BTreeSet::from(["body-b".to_owned()])))
+        Some(snapshot_file_entity_set_hex(BTreeSet::from(["body-b".to_owned()])))
     );
     assert_eq!(entry.last_upload_body_witness, None);
     assert!(entry.codex_captured_joined_member_set.is_none());
