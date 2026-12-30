@@ -52,25 +52,20 @@
 //!
 //! # Lifecycle
 //!
-//! `pending/` is an inbox, drained in bounded lookup continuations. A valid event moves to
-//! `processed/` and stays readable there for [`PROCESSED_RETENTION`]; a rejected
-//! one moves to `rejected/` for [`REJECTED_RETENTION`] with a reason CODE in the
-//! log and never its contents. After intake, a read-only sweep checks both
-//! pending and processed claims: directory mutation during draining must never
-//! hide a pending conflict. Only a complete demanded sweep supplies facts.
-//! Retained events remain available when a transcript is first imported,
-//! re-scanned, or replayed; they are not consumed with its first observation. Filenames are the SHA-256 of the triple, so re-emitting the same
-//! launch resolves to the same path and can never produce a second edge.
+//! Pending and processed events have no age limit. A worker transcript can
+//! grow or be replayed long after its launch. Intake moves valid events from
+//! `pending/` to `processed/` and quarantines invalid ones in `rejected/`.
+//! Only rejected files expire, after [`REJECTED_RETENTION`]. The read-only
+//! claim passes check both inboxes after intake so moving files cannot hide
+//! a pending conflict. Only a complete lookup supplies facts.
 //!
-//! Intake files a processed event as `<worker>.<digest>.json`, a filename
-//! index: a lookup reads `processed/` names only and opens just the demanded
-//! workers' files, so its cost follows the demand, not the 30-day store.
+//! Intake files a processed event as `<worker>.<digest>.json`. A lookup
+//! lists all processed names and opens indexed files only for demanded workers.
 //! Every claim on one worker shares that prefix, so the two-controllers rule
 //! still sees all of them. A legacy `<digest>.json` name, written by an older
 //! release, is re-filed under its worker by the slow sweep, before the claim
 //! passes stamp the directories, so later lookups skip it by name too. The
-//! slow sweep, which also expires old events, runs at most once a day per
-//! process, never as part of each lookup.
+//! slow sweep runs at most once a day per process and drop root.
 
 use crate::hex::is_uuid;
 use serde_json::{Map, Value};
@@ -117,13 +112,6 @@ const LOOKUP_ENTRIES_PER_STEP: usize = 256;
 /// same complete store walk, so this is never a global worker admission cap.
 pub(crate) const MAX_DEMANDED_WORKERS: usize = 512;
 
-/// How long an accepted event stays joinable.
-///
-/// It has to outlive every path that can bring a worker transcript back to the
-/// scanner long after the launch: a stalled upload, a checkpoint reset, an
-/// explicit replay, or a machine that was simply off. Thirty days is the same
-/// order as the backfill window and costs a few hundred bytes per launch.
-const PROCESSED_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Rejected files are kept only long enough to be diagnosed by hand.
 const REJECTED_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Reuse a completed demanded batch within one source context for at most a
@@ -146,21 +134,17 @@ const CAPTURE_SOURCES: &[(&str, &str)] = &[
     (CAPTURE_SOURCE_HELPER_AGENT, "helper-agent"),
 ];
 
-/// How often one process walks `processed/` to delete expired events. Lookups
-/// never stat files they do not open; expiry is this slow sweep's job.
+/// How often one process re-files legacy names in each `processed/` directory.
 const PROCESSED_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Lookup phases, in order. Only intake and re-filing change the directories;
-/// both run before the claim passes stamp them, so neither unsettles the
-/// lookup that made the change.
+/// Intake and re-filing run before the claim passes stamp both directories.
+/// Quarantining an invalid claim after that point invalidates the lookup.
 const PHASE_INTAKE: usize = 0;
 /// Slow sweep only: re-file legacy `<digest>.json` processed names.
 const PHASE_REFILE: usize = 1;
 const PHASE_PENDING_CLAIMS: usize = 2;
 const PHASE_PROCESSED_CLAIMS: usize = 3;
-/// Slow sweep only: remove expired processed events.
-const PHASE_PROCESSED_EXPIRY: usize = 4;
-const PHASE_REJECTED_EXPIRY: usize = 5;
+const PHASE_REJECTED_EXPIRY: usize = 4;
 
 /// One accepted launch event, reduced to what a fact may carry.
 ///
@@ -194,12 +178,9 @@ struct Lookup {
     entries: Option<fs::ReadDir>,
     complete: bool,
     failed: bool,
-    /// This lookup runs the slow sweep (re-file and expiry).
-    sweep: bool,
     loaded_at: Option<Instant>,
     /// Counts only, for the lookup diagnostic: processed files skipped by
-    /// name, event files opened, legacy names re-filed, and expired files the
-    /// slow sweep removed.
+    /// name, event files opened, legacy names re-filed and rejected files removed.
     skipped_by_name: u64,
     opened: u64,
     refiled: u64,
@@ -290,22 +271,12 @@ impl LaunchEventInventory {
             .all(|worker| lookup.workers.contains_key(worker));
         for _ in 0..LOOKUP_ENTRIES_PER_STEP {
             if lookup.entries.is_none() {
-                // Re-filing and expiry of processed events are a slow sweep,
-                // not part of every lookup.
-                if lookup.phase == PHASE_REFILE {
-                    lookup.sweep = processed_sweep_due(root);
-                }
-                if matches!(lookup.phase, PHASE_REFILE | PHASE_PROCESSED_EXPIRY) && !lookup.sweep {
-                    if advance_phase(root, &mut lookup) {
-                        return finish_lookup(root, &mut lookup).map(|_| demand_matches);
-                    }
-                    continue;
+                if lookup.phase == PHASE_REFILE && !processed_sweep_due(root) {
+                    advance_phase(root, &mut lookup);
                 }
                 let subdir = match lookup.phase {
                     PHASE_INTAKE | PHASE_PENDING_CLAIMS => PENDING_SUBDIR,
-                    PHASE_REFILE | PHASE_PROCESSED_CLAIMS | PHASE_PROCESSED_EXPIRY => {
-                        PROCESSED_SUBDIR
-                    }
+                    PHASE_REFILE | PHASE_PROCESSED_CLAIMS => PROCESSED_SUBDIR,
                     _ => REJECTED_SUBDIR,
                 };
                 match fs::read_dir(root.join(subdir)) {
@@ -357,15 +328,8 @@ impl LaunchEventInventory {
                             continue;
                         }
                     }
-                    let retention = if lookup.phase == PHASE_REJECTED_EXPIRY {
-                        REJECTED_RETENTION
-                    } else {
-                        PROCESSED_RETENTION
-                    };
-                    if is_expired(&path, retention) {
-                        if (lookup.phase == PHASE_INTAKE || lookup.phase >= PHASE_PROCESSED_EXPIRY)
-                            && fs::remove_file(&path).is_ok()
-                        {
+                    if lookup.phase == PHASE_REJECTED_EXPIRY {
+                        if rejected_file_expired(&path) && fs::remove_file(&path).is_ok() {
                             lookup.swept += 1;
                         }
                         continue;
@@ -381,9 +345,6 @@ impl LaunchEventInventory {
                                 }
                             }
                         }
-                        continue;
-                    }
-                    if lookup.phase >= PHASE_PROCESSED_EXPIRY {
                         continue;
                     }
                     lookup.opened += 1;
@@ -582,7 +543,7 @@ fn indexed_worker(path: &Path) -> Option<&str> {
 
 static LAST_PROCESSED_SWEEP: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-/// Tests: the next lookup under `home` runs the processed expiry sweep.
+/// Tests: the next lookup under `home` re-files legacy processed names.
 #[cfg(test)]
 pub(crate) fn forget_processed_sweep(home: &Path) {
     LAST_PROCESSED_SWEEP
@@ -592,8 +553,7 @@ pub(crate) fn forget_processed_sweep(home: &Path) {
 }
 
 /// True at most once per [`PROCESSED_SWEEP_INTERVAL`] for one drop root in
-/// this process: the first lookup after a start re-files and expires, later
-/// ones skip both.
+/// this process, starting with the first lookup.
 fn processed_sweep_due(root: &Path) -> bool {
     let Ok(mut last) = LAST_PROCESSED_SWEEP.lock() else {
         return true;
@@ -622,13 +582,13 @@ fn bounded_entries(dir: &Path, limit: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_expired(path: &Path, retention: Duration) -> bool {
+fn rejected_file_expired(path: &Path) -> bool {
     let Ok(modified) = fs::metadata(path).and_then(|metadata| metadata.modified()) else {
         return false;
     };
     SystemTime::now()
         .duration_since(modified)
-        .map(|age| age > retention)
+        .map(|age| age > REJECTED_RETENTION)
         .unwrap_or(false)
 }
 
@@ -1213,8 +1173,9 @@ mod tests {
         assert_eq!(inventory.lookup.lock().unwrap().ambiguous.len(), 1);
     }
 
+    /// [behaviour] Intake accepts pending claims regardless of their age.
     #[test]
-    fn edit_removal_expiry_and_pending_backlog_recheck_the_same_forward_path() {
+    fn edit_removal_and_pending_backlog_recheck_the_same_forward_path() {
         let home = TestHome::new();
         let (id, path) = retained(&home.0, 1);
         let inventory = LaunchEventInventory::refresh(&home.0);
@@ -1250,22 +1211,31 @@ mod tests {
         let last = worker(600);
         assert!(complete(&backlog, std::slice::from_ref(&last)) > 1);
         assert!(backlog.matching(&last).is_some());
-        let (_, path) = retained(&home.0, 1);
-        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_times(
-            fs::FileTimes::new()
-                .set_modified(SystemTime::now() - PROCESSED_RETENTION - Duration::from_secs(1)),
-        )
-        .unwrap();
-        // Expiry is the slow sweep's job; make the next lookup the one that sweeps.
-        forget_processed_sweep(&home.0);
-        let expired = LaunchEventInventory::refresh(&home.0);
-        // Cleanup may change the directory fence once; the next context converges.
-        while expired.prepare_step(std::slice::from_ref(&id)) == Ok(false) {}
-        let after_cleanup = LaunchEventInventory::refresh(&home.0);
-        complete(&after_cleanup, std::slice::from_ref(&id));
-        assert!(after_cleanup.matching(&id).is_none());
-        assert!(!path.exists());
+        let pending = drop_event(&home.0, &event_json(&[]), None);
+        fs::File::open(&pending)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60))
+            .unwrap();
+        assert!(refresh_fixture(&home.0).matching(WORKER).is_some());
+        assert!(!pending.exists());
+    }
+
+    /// [behaviour] Only quarantined files expire after a week.
+    #[test]
+    fn rejected_files_expire_after_a_week() {
+        let home = TestHome::new();
+        drop_event(&home.0, "invalid", Some("bad.json"));
+        refresh_fixture(&home.0);
+        let dir = home.0.join(DROP_ROOT_DIR).join(REJECTED_SUBDIR);
+        let rejected = dir.join("bad.json");
+        for (days, kept) in [(6, true), (8, false)] {
+            fs::File::open(&rejected)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60))
+                .unwrap();
+            refresh_fixture(&home.0);
+            assert_eq!(rejected.exists(), kept);
+        }
     }
 
     fn helper_event(worker: &str, controller: &str) -> String {
@@ -1464,7 +1434,6 @@ impl crate::heap_layout_bound::HeapLayoutBound for Lookup {
             entries,
             complete,
             failed,
-            sweep,
             loaded_at,
             skipped_by_name,
             opened,
@@ -1483,7 +1452,6 @@ impl crate::heap_layout_bound::HeapLayoutBound for Lookup {
         phase.heap_bound(c)?;
         complete.heap_bound(c)?;
         failed.heap_bound(c)?;
-        sweep.heap_bound(c)?;
         let _ = (
             loaded_at,
             skipped_by_name,
