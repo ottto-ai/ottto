@@ -128,7 +128,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
             };
             staged.stage(
                 &sender,
-                (0, &state.counts[0], false),
+                (0, &state.counts[0], false, false),
                 Path::new(KEY),
                 KEY,
                 &info(),

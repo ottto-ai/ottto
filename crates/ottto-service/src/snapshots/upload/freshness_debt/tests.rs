@@ -1557,3 +1557,23 @@ fn claude_entry_stamp_debt_is_unchanged() {
         f.close();
     }
 }
+
+/// [behaviour] A file in a stopped folder owes no upload while it is stopped:
+/// an aged file raises the age alarm only while its folder sends.
+#[test]
+fn stopped_folder_file_raises_no_age_alarm() {
+    for stopped in [false, true] {
+        let mut f = Fixture::new(Source::Claude, "stopped-age");
+        let held = f.file("held.jsonl", 100);
+        age(&held, 7 * HOUR);
+        f.index.files.insert(local_index_key(&held), entry(&held));
+        if stopped {
+            f.index.stop_folders_for_test(vec![f.root.clone()]);
+        }
+        let row = f.walk();
+        let debt = &row["debt"];
+        assert_eq!(debt["over_6h_files"], u64::from(!stopped), "{stopped}");
+        assert_eq!(debt["no_upload_required_files"], u64::from(stopped));
+        assert_eq!(debt["alarm"], !stopped);
+    }
+}

@@ -224,3 +224,48 @@ fn broken_claude_slots_do_not_keep_a_removed_codex_watch() {
         .iter()
         .all(|root| roots.contains(&(SnapshotSource::Pi, root.clone()))));
 }
+
+/// [money] A stopped row is saved only when true and changes `current`. The
+/// session scan keeps its tree; every other reader drops it, also through a
+/// root that links into it. Start restores the registry bytes.
+#[test]
+fn stopped_folder_stays_in_the_scan_and_leaves_other_readers() {
+    let dir = ScratchDir::canonical("folder-stopped");
+    let app = SnapshotSource::ClaudeCode;
+    let mut db = Registry::load(&dir).unwrap();
+    let path = dir.join("custom");
+    let tree = path.join("projects");
+    fs::create_dir_all(&tree).unwrap();
+    db.add(&dir, app, &path).unwrap();
+    db.save(&dir).unwrap();
+    let sending_bytes = fs::read(dir.join(FILE)).unwrap();
+    assert!(!String::from_utf8_lossy(&sending_bytes).contains("\"stopped\""));
+    let before = Scope::capture(&dir, &dir, app).unwrap();
+    db.rows[0].stopped = true;
+    db.save(&dir).unwrap();
+    assert!(!before.current());
+
+    let linked = dir.join("linked");
+    std::os::unix::fs::symlink(&path, &linked).unwrap();
+    let scan = Scope::capture(&dir, &dir, app).unwrap();
+    assert!(scan.current() && scan.stops(&tree.join("session.jsonl")));
+    assert!(!scan.stops(&linked.join("projects")));
+    assert!(scan.stops_root(&linked.join("projects")));
+    assert_eq!(scan.folders().count(), 1);
+    let mut roots = vec![tree.clone()];
+    scan.append(&mut roots);
+    assert_eq!(roots, [tree.clone()]);
+
+    let readers = Scope::capture(&dir, &dir, app).unwrap().sending();
+    assert_eq!(readers.registrations().count(), 0);
+    assert!(readers.registration(&tree).is_none());
+    let mut roots = vec![dir.join("default"), linked.join("projects"), tree.clone()];
+    readers.append(&mut roots);
+    assert_eq!(roots, [dir.join("default")]);
+
+    db.rows[0].stopped = false;
+    db.save(&dir).unwrap();
+    assert_eq!(fs::read(dir.join(FILE)).unwrap(), sending_bytes);
+    let started = Scope::capture(&dir, &dir, app).unwrap().sending();
+    assert_eq!(started.folders().count(), 1);
+}

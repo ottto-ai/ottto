@@ -33,7 +33,7 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
         };
         stage.stage(
             &sender,
-            (0, &state.counts[0], false),
+            (0, &state.counts[0], false, false),
             file,
             KEY,
             &info(),
@@ -100,4 +100,46 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
     verify(Some(&next));
     fs::write(dir.join("transcript-folders.json"), b"{").unwrap();
     verify(None);
+}
+
+/// [behaviour] A saved day of a stopped folder's file waits, owed with its
+/// receipt and shard, and goes once the folder sends again.
+#[test]
+fn stopped_day_waits_owed_and_goes_after_start() {
+    let (index, state) = counted();
+    let sender = Sender {
+        start: None,
+        gate: &index.gate,
+        build: "test",
+        folders: None,
+    };
+    let stage = |prior: BTreeMap<String, Receipt>, stopped: bool| {
+        let mut stage = Projections {
+            first_day: None,
+            prior,
+            sequence: 12,
+            bad_days: BTreeSet::new(),
+            owner_conflict: false,
+            held_days: BTreeMap::new(),
+            delivery: Delivery::default(),
+        };
+        stage.stage(
+            &sender,
+            (0, &state.counts[0], false, stopped),
+            Path::new(KEY),
+            KEY,
+            &info(),
+            &mut SourceStats::default(),
+        );
+        stage
+    };
+    let held = stage(BTreeMap::new(), true);
+    assert!(held.delivery.queue.is_empty());
+    assert!(!held.held_days.is_empty());
+    assert!(held
+        .held_days
+        .keys()
+        .all(|id| held.delivery.ack.windows[id].shard.is_some()));
+    let started = stage(held.delivery.ack.windows.clone(), false);
+    assert!(!started.delivery.queue.is_empty());
 }

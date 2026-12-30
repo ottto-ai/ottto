@@ -4753,6 +4753,7 @@ mod finish_outcome_tests {
 mod tests {
     mod account_start_sessions;
     mod source_cache_contract_tests;
+    mod stopped_folders;
 }
 
 /// One line for a tier row's failure: the backfill state, the saved queue
