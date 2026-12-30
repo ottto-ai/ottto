@@ -987,7 +987,7 @@ fn build_body(
         |position: usize, take: &mut dyn FnMut(wire::NoteRow) -> bool| {
             names_on.then(|| {
                 let (dir, dir_id, counted_at) = &dirs[position];
-                scan::for_each_note(dir, *dir_id, &LIMITS, *counted_at, take)
+                scan::for_each_note(dir, *dir_id, &LIMITS, *counted_at, &scan.home, take)
             })
         },
     )?;
