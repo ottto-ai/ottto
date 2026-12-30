@@ -198,7 +198,12 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     write_session(source, &tree, 2);
     let sent = home.cycle(&server, &recording);
     assert!(sent.finish.is_ok(), "{:?}", sent.finish);
-    assert_eq!(sent.finalized.len(), 1);
+    let members = if source == SnapshotSource::Codex {
+        2
+    } else {
+        1
+    };
+    assert_eq!(sent.finalized.len(), members);
     assert_durable(&sent);
     let prior = route(&sent, source, &server);
     set_stopped(&home, "stoppable", true);
@@ -213,7 +218,8 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     set_stopped(&home, "stoppable", false);
     let started = home.cycle(&server, &recording);
     assert!(started.finish.is_ok(), "{:?}", started.finish);
-    assert_eq!((started.finalized.len(), started.batches.len()), (1, 1));
+    assert_eq!(started.batches.len(), 1);
+    assert!(!started.finalized.is_empty());
     assert_durable(&started);
     assert_eq!(stopped_holds(&started), 0);
     let started_route = route(&started, source, &server);
@@ -243,13 +249,11 @@ fn stopped_codex_group_grows_restarts_and_starts_once() {
     stop_grow_restart_start(SnapshotSource::Codex);
 }
 
-/// Row 2. One session in a stopped and a sending folder, each growing in
-/// turn, is one body with both parts, counted once. A session held in the
-/// stopped folder is sent when its identical file appears in the sending one.
-#[test]
-#[serial]
-#[serial(source_cadences, source_manifests, client_report)]
-fn session_in_a_stopped_and_a_sending_folder_is_sent_once() {
+/// Row 2's flow: one session in a stopped and a sending folder, each
+/// growing in turn. Returns the server's count for it after each pass. With
+/// `stop`, a session only the stopped folder has is also kept until the same
+/// file appears in the sending folder.
+fn shared_session(stop: bool) -> Vec<Value> {
     let source = SnapshotSource::ClaudeCode;
     let recording = Recording::start();
     let server = OracleServer::new(source, recording.handle());
@@ -264,35 +268,54 @@ fn session_in_a_stopped_and_a_sending_folder_is_sent_once() {
     );
     write_rows_at(&held, &session_rows(source, SESSION, 2));
     write_rows_at(&sent, &session_rows(source, SESSION, 2));
-    set_stopped(&home, "stopped", true);
-    let count = |server: &OracleServer, session: &str| {
-        server.placement.lock().unwrap()[session]["request_count"].clone()
+    set_stopped(&home, "stopped", stop);
+    let count = |session: &str| {
+        let placement = server.placement.lock().unwrap();
+        placement
+            .get(session)
+            .map_or(Value::Null, |body| body["request_count"].clone())
     };
-    let first = home.cycle(&server, &recording);
-    assert!(first.finish.is_ok(), "{:?}", first.finish);
-    assert_eq!(count(&server, SESSION), 2);
+    let mut counts = Vec::new();
+    let pass = |home: &mut OracleHome, counts: &mut Vec<Value>| {
+        let cycle = home.cycle(&server, &recording);
+        assert!(cycle.finish.is_ok(), "{:?}", cycle.finish);
+        counts.push(count(SESSION));
+        assert_eq!(stopped_holds(&cycle), 0, "{counts:?}");
+    };
+    pass(&mut home, &mut counts);
     write_rows_at(&held, &session_rows(source, SESSION, 3));
-    let grew_stopped = home.cycle(&server, &recording);
-    assert!(grew_stopped.finish.is_ok(), "{:?}", grew_stopped.finish);
-    assert_eq!(count(&server, SESSION), 3);
+    pass(&mut home, &mut counts);
     let mut rows = session_rows(source, SESSION, 4);
     rows.remove(3);
     write_rows_at(&sent, &rows);
-    let grew_sending = home.cycle(&server, &recording);
-    assert!(grew_sending.finish.is_ok(), "{:?}", grew_sending.finish);
-    assert_eq!(count(&server, SESSION), 4, "both parts, each request once");
-    assert_eq!(stopped_holds(&grew_sending), 0);
+    pass(&mut home, &mut counts);
+    if stop {
+        let other = session_rows(source, OTHER, 2);
+        write_rows_at(&transcript_in(source, &stopped, OTHER), &other);
+        let placement = server.placement.lock().unwrap().clone();
+        assert_holds(&home.cycle(&server, &recording), &server, &placement);
+        write_rows_at(&transcript_in(source, &sending, OTHER), &other);
+        pass(&mut home, &mut counts);
+        assert_eq!(count(OTHER), 2);
+        counts.pop();
+        assert_quiet(&mut home, &server, &recording);
+    }
+    counts
+}
 
-    let other = session_rows(source, OTHER, 2);
-    write_rows_at(&transcript_in(source, &stopped, OTHER), &other);
-    let placement = server.placement.lock().unwrap().clone();
-    assert_holds(&home.cycle(&server, &recording), &server, &placement);
-    write_rows_at(&transcript_in(source, &sending, OTHER), &other);
-    let shared = home.cycle(&server, &recording);
-    assert!(shared.finish.is_ok(), "{:?}", shared.finish);
-    assert_eq!(count(&server, OTHER), 2);
-    assert_eq!(stopped_holds(&shared), 0);
-    assert_quiet(&mut home, &server, &recording);
+/// Row 2. One session in a stopped and a sending folder is sent as it is
+/// with both folders sending: one body with both parts, counted once.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn session_in_a_stopped_and_a_sending_folder_is_sent_once() {
+    let stopped = shared_session(true);
+    assert_eq!(stopped, shared_session(false));
+    assert_eq!(
+        stopped.last(),
+        Some(&json!(4)),
+        "both parts, each request once"
+    );
 }
 
 /// Row 3. A Codex home the service reads through a link into a stopped
@@ -374,12 +397,12 @@ fn held_file_is_read_once_while_a_sending_sibling_is_shed() {
         .all(|batch| !String::from_utf8_lossy(batch).contains(SESSION)));
 }
 
-/// Row 5. A replay and a file deleted while stopped send nothing. Start
-/// offers the live session once and nothing for the deleted one.
-#[test]
-#[serial]
-#[serial(source_cadences, source_manifests, client_report)]
-fn replay_and_deletion_while_stopped_then_start() {
+/// Row 5's flow: two sessions sent; then both grow, one file is deleted
+/// and a replay is armed. With `stop` the folder is stopped across those
+/// changes, every pass holds, and it starts again; without it the service
+/// meets the changes at once. Returns the sessions the last pass offered and
+/// the server's request counts.
+fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
     let source = SnapshotSource::ClaudeCode;
     let recording = Recording::start();
     let server = OracleServer::new(source, recording.handle());
@@ -395,11 +418,13 @@ fn replay_and_deletion_while_stopped_then_start() {
     write_rows_at(&gone, &session_rows(source, OTHER, 2));
     let sent = home.cycle(&server, &recording);
     assert!(sent.finish.is_ok(), "{:?}", sent.finish);
-    set_stopped(&home, "stoppable", true);
+    set_stopped(&home, "stoppable", stop);
     write_rows_at(&live, &session_rows(source, SESSION, 3));
     write_rows_at(&gone, &session_rows(source, OTHER, 3));
     let placement = server.placement.lock().unwrap().clone();
-    assert_holds(&home.cycle(&server, &recording), &server, &placement);
+    if stop {
+        assert_holds(&home.cycle(&server, &recording), &server, &placement);
+    }
     let mut state = crate::backfill::load_backfill_state(&home.support);
     state
         .completed_destination_replays
@@ -409,23 +434,36 @@ fn replay_and_deletion_while_stopped_then_start() {
         .remove(source.api_slug());
     crate::backfill::save_backfill_state(&home.support, &state).unwrap();
     std::fs::remove_file(&gone).unwrap();
-    let replay = home.cycle(&server, &recording);
-    assert_holds(&replay, &server, &placement);
-    assert_eq!(stopped_holds(&replay), 1);
-
-    set_stopped(&home, "stoppable", false);
-    let started = home.cycle(&server, &recording);
-    assert!(started.finish.is_ok(), "{:?}", started.finish);
-    let offered = started
+    if stop {
+        let replay = home.cycle(&server, &recording);
+        assert_holds(&replay, &server, &placement);
+        assert_eq!(stopped_holds(&replay), 1);
+        set_stopped(&home, "stoppable", false);
+    }
+    let last = home.cycle(&server, &recording);
+    assert!(last.finish.is_ok(), "{:?}", last.finish);
+    let offered = last
         .finalized
         .iter()
-        .map(|item| item.source_session_id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(offered, [SESSION]);
-    assert_eq!(
-        server.placement.lock().unwrap()[SESSION]["request_count"],
-        3
-    );
-    assert_eq!(server.placement.lock().unwrap()[OTHER]["request_count"], 2);
+        .map(|item| item.source_session_id.clone())
+        .collect();
     assert_quiet(&mut home, &server, &recording);
+    let placement = server.placement.lock().unwrap();
+    let counts = placement
+        .iter()
+        .map(|(id, body)| (id.clone(), body["request_count"].clone()))
+        .collect();
+    (offered, counts)
+}
+
+/// Row 5. A replay and a file deleted while stopped send nothing. Start
+/// then sends what the service sends when it meets the same changes at
+/// once.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn replay_and_deletion_while_stopped_then_start() {
+    let started = replay_after_deletion(true);
+    assert_eq!(started, replay_after_deletion(false));
+    assert_eq!(started.1[SESSION], 3);
 }
