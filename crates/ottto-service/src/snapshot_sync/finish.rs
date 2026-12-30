@@ -806,10 +806,19 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
         ));
     }
     let mut current_bodies = BTreeMap::new();
-    for item in snapshots {
-        let witness = snapshot_upload_body_witness(item);
+    // A body held for a stopped folder keeps its file stamp like a sent one.
+    let held = scan_result
+        .iter()
+        .flat_map(|scan| &scan.folder_stopped_bodies);
+    let page = snapshots.iter().map(|item| {
+        (
+            &item.snapshot_fingerprint,
+            snapshot_upload_body_witness(item),
+        )
+    });
+    for (fingerprint, witness) in page.chain(held.map(|(f, w)| (f, w.clone()))) {
         if current_bodies
-            .insert(item.snapshot_fingerprint.as_str(), witness.clone())
+            .insert(fingerprint.as_str(), witness.clone())
             .is_some_and(|previous| previous != witness)
         {
             return Err(anyhow!(
@@ -1131,7 +1140,13 @@ pub(super) fn finish_sync_source(
     } = fold_local_evidence(&env, &mut index, &mut scan_result, &mut upload_progress)?;
     if let Some(grant) = task_grant {
         let inputs = daemon.footprint_cwds.inputs();
-        grant.offer(&inputs, support_dir, &scan_result.snapshots);
+        let folders = &scan_result.folders;
+        let sent = scan_result.snapshots.iter();
+        grant.offer(
+            &inputs,
+            support_dir,
+            sent.filter(|item| !folders.withholds(item)),
+        );
     }
     backfill_succeeded &= scan_result.census_complete;
     exclude_held_effective_body_witness_revision(
@@ -1280,6 +1295,18 @@ pub(super) fn finish_sync_source(
         &mut scan_result,
         &claude_authority_disposition,
     );
+    // A session read only from stopped folders stays here, like a body the
+    // server did not store. Durable before anything is sent.
+    if upload_progress.hold_folder_stopped_sessions(&mut scan_result, |item, progress| {
+        effective_snapshot_upload_body_witness(
+            item,
+            progress,
+            cache_observations_enabled,
+            &claude_authority_disposition,
+        )
+    }) {
+        upload_progress.save(&upload_progress_path)?;
+    }
     pass_outcomes(|counts| counts.selected = scan_result.snapshots.len() as u64);
     let locally_held_fingerprints = &local_holds.held_fingerprints;
     if let Some(validate_recovery_save) = recovery_save_guard {

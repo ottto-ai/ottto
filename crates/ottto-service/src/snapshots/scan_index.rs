@@ -595,6 +595,9 @@ pub enum SnapshotQuarantineDisposition {
     RetryPending,
     UnprovenTerminal,
     SupersededTerminal,
+    /// Read only from stopped folders and never offered: no refusal and no
+    /// failure. Start offers it again.
+    FolderStopped,
 }
 
 pub(super) const fn initial_snapshot_reconstruction_failure_count() -> u8 {
@@ -680,7 +683,8 @@ pub(super) fn snapshot_quarantine_deadline_is_bounded_at(
                 && record.retry_after_unix_seconds
                     <= now.saturating_add(SNAPSHOT_QUARANTINE_RETRY_SECONDS.saturating_mul(2))
         }
-        SnapshotQuarantineDisposition::UnprovenTerminal => {
+        SnapshotQuarantineDisposition::UnprovenTerminal
+        | SnapshotQuarantineDisposition::FolderStopped => {
             record.failed_reconstruction_count == MAX_SNAPSHOT_RECONSTRUCTION_FAILURES
                 && record.retry_after_unix_seconds == 0
         }

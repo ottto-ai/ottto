@@ -1305,6 +1305,78 @@ impl SnapshotUploadProgress {
         }
     }
 
+    /// Hold each page item that only stopped folders contributed to, and offer
+    /// again a held body that a folder that sends now contributes to.
+    /// `witness` is the body as it would be sent. Returns whether progress
+    /// changed; the caller saves it before anything is sent.
+    pub(super) fn hold_folder_stopped_sessions(
+        &mut self,
+        scan: &mut crate::snapshots::SourceScanResult,
+        witness: impl Fn(&SnapshotItem, &Self) -> String,
+    ) -> bool {
+        let mut changed = false;
+        let mut held = Vec::new();
+        for item in &scan.snapshots {
+            let fingerprint = item.snapshot_fingerprint.as_str();
+            if scan.folders.withholds(item) {
+                held.push((fingerprint.to_owned(), witness(item, self)));
+            } else if self
+                .quarantined_fingerprints
+                .get(fingerprint)
+                .is_some_and(|record| {
+                    record.disposition == SnapshotQuarantineDisposition::FolderStopped
+                })
+            {
+                self.quarantined_fingerprints.remove(fingerprint);
+                changed = true;
+            }
+        }
+        for (fingerprint, body) in &held {
+            changed |= self.hold_folder_stopped_body(fingerprint, body);
+        }
+        if !held.is_empty() {
+            let folders = &scan.folders;
+            scan.snapshots.retain(|item| !folders.withholds(item));
+            scan.folder_stopped_bodies = held;
+        }
+        changed
+    }
+
+    /// Nothing was offered, so a stopped hold spends no retry and records no
+    /// refusal. A body already settled exactly stays as it is.
+    fn hold_folder_stopped_body(&mut self, fingerprint: &str, body_witness: &str) -> bool {
+        if self.contains_body(fingerprint, body_witness)
+            && self
+                .quarantined_fingerprints
+                .get(fingerprint)
+                .is_none_or(|record| {
+                    record.disposition != SnapshotQuarantineDisposition::RetryPending
+                })
+        {
+            return false;
+        }
+        let witness = self
+            .active_quarantine_witness
+            .clone()
+            .expect("upload progress always has an active quarantine witness");
+        self.quarantined_fingerprints.insert(
+            fingerprint.to_string(),
+            SnapshotQuarantineRecord {
+                witness,
+                retry_after_unix_seconds: 0,
+                upload_body_witness: Some(body_witness.to_string()),
+                failed_reconstruction_count: MAX_SNAPSHOT_RECONSTRUCTION_FAILURES,
+                disposition: SnapshotQuarantineDisposition::FolderStopped,
+            },
+        );
+        self.accepted_fingerprints.remove(fingerprint);
+        self.accepted_body_witnesses.remove(fingerprint);
+        self.accepted_body_contexts.remove(fingerprint);
+        self.active_quarantine_retries.remove(fingerprint);
+        self.active_reason_reoffers.remove(fingerprint);
+        true
+    }
+
     /// `retry_after_unix_seconds`: `quarantine_retry_after` for a refusal or
     /// conflict, the server's own `Retry-After` window for an identity deferral.
     pub(super) fn quarantine_retryable_body(
@@ -1390,6 +1462,11 @@ impl SnapshotUploadProgress {
             .eligible_snapshot_fingerprint_refs()
             .collect::<BTreeSet<_>>();
         let before = self.quarantined_fingerprints.clone();
+        // A stopped hold of a revision that is gone is removed, not kept.
+        self.quarantined_fingerprints.retain(|fingerprint, record| {
+            current.contains(fingerprint)
+                || record.disposition != SnapshotQuarantineDisposition::FolderStopped
+        });
         for (fingerprint, record) in &mut self.quarantined_fingerprints {
             if current.contains(fingerprint)
                 && eligible.contains(fingerprint.as_str())

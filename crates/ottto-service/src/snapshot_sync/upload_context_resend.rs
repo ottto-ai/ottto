@@ -664,6 +664,10 @@ impl SnapshotUploadProgress {
                 }
                 clean(pending);
             }
+            // A stopped file's head waits for Start; it is not read again.
+            if index.admission.stops(std::path::Path::new(index_key)) {
+                continue;
+            }
             if entry.source_file_fingerprint == pending.source_file_fingerprint
                 && entry.last_snapshot_fingerprint.as_ref() == Some(&pending.group_fingerprint)
                 && pending.entities.values().any(|session| {

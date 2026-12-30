@@ -1356,12 +1356,25 @@ pub(super) fn upload_owes(
     let continuation =
         !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
             .unwrap_or(false);
+    // A stopped file's pending head waits for Start; it owes no walk now.
+    let stopped_heads = index
+        .any_folder_stopped()
+        .then(|| index.files.keys())
+        .into_iter()
+        .flatten()
+        .filter(|key| index.folder_stopped(std::path::Path::new(key.as_str())))
+        .map(|key| super::upload::cache_head_index_key(key))
+        .collect::<BTreeSet<_>>();
+    let cache_heads = progress
+        .pending_cache_heads
+        .keys()
+        .any(|key| !stopped_heads.contains(key));
     [
         (
             "ack_capacity",
             progress.accepted_fingerprints.len() >= progress.ack_capacity,
         ),
-        ("cache_heads", !progress.pending_cache_heads.is_empty()),
+        ("cache_heads", cache_heads),
         (
             "context_resend",
             progress.context_resend.has_pending_ordinary(),

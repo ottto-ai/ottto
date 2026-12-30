@@ -25,6 +25,10 @@ impl Admission {
     pub(crate) fn excluded(&self, path: &Path) -> bool {
         self.unavailable.iter().any(|root| path.starts_with(root))
     }
+    /// Whether this path lies in a stopped folder.
+    pub(crate) fn stops(&self, path: &Path) -> bool {
+        self.stopped.iter().any(|tree| path.starts_with(tree))
+    }
     pub(in crate::snapshots) fn probe<T>(
         &self,
         path: &Path,
@@ -103,10 +107,7 @@ impl ScanIndex {
     }
     /// Whether this path lies in a stopped folder.
     pub(crate) fn folder_stopped(&self, path: &Path) -> bool {
-        self.admission
-            .stopped
-            .iter()
-            .any(|tree| path.starts_with(tree))
+        self.admission.stops(path)
     }
 }
 #[cfg(test)]
