@@ -429,7 +429,11 @@ fn signer_wire_matches_the_shared_fixture() {
                     approval_id: text(queued, "approval_id").to_string(),
                 },
             };
-            let payload = wire::decode_base64url(text(queued, "payload_b64")).unwrap();
+            // A confirm request carries nothing to sign.
+            let payload = match text(queued, "payload_b64") {
+                "" if kind == SignKind::ConfirmMac => Vec::new(),
+                payload => wire::decode_base64url(payload).unwrap(),
+            };
             queue
                 .enqueue(kind, payload, queued["expires_at"].as_i64().unwrap())
                 .unwrap();
@@ -1152,6 +1156,29 @@ fn queue_supersedes_and_expires() {
         queue.wait("sign_unknown", Duration::ZERO),
         Some(SignOutcome::Expired)
     );
+}
+
+/// [behaviour] A waiting command reads only the request it opened: after a change of workspace or a
+/// restarted service its id is over, whatever the request of the same number says now.
+#[test]
+fn a_confirm_id_holds_for_its_workspace_and_service_run() {
+    let queue = SignQueue::default();
+    let id = queue
+        .enqueue(SignKind::ConfirmMac, Vec::new(), unix_now() + 60)
+        .unwrap()
+        .request_id;
+    let confirm_id = format!("{id}@org_1/100");
+    let state = |scope: &str| {
+        super::agent::confirm_reply(&queue, &confirm_id, scope).unwrap()["state"].clone()
+    };
+    assert_eq!(state("org_1/100"), "waiting");
+    queue.poll(1, false);
+    queue.answer(1, &id, SignOutcome::Confirmed).unwrap();
+    assert_eq!(state("org_1/100"), "confirmed");
+    assert_eq!(state("org_2/100"), "stopped");
+    assert_eq!(state("org_1/101"), "stopped");
+    let bare = super::agent::confirm_reply(&queue, &id, "org_1/100").unwrap();
+    assert_eq!(bare["state"], "stopped");
 }
 
 /// [behaviour] A rejected renewal keeps the old approval; a valid renewal supersedes it.

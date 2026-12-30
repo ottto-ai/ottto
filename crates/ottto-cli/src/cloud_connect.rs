@@ -488,6 +488,23 @@ fn service_outdated() -> Failure {
     )
 }
 
+/// The server refuses even the status read to anyone but an admin, there without a reason code.
+fn refused_for_role(error: &CliError) -> bool {
+    match error.details.get("reason_code") {
+        Some(RedactedValue::String(reason)) => reason == "not_org_admin",
+        Some(_) => false,
+        None => {
+            matches!(
+                error.details.get("status"),
+                Some(RedactedValue::Number(403))
+            ) && matches!(
+                error.details.get("endpoint"),
+                Some(RedactedValue::String(endpoint)) if endpoint.contains("/local-client/cloud/status")
+            )
+        }
+    }
+}
+
 fn daemon_failure(error: CliError) -> Failure {
     let code = match error.code {
         CliErrorCode::InvalidRequest
@@ -502,13 +519,7 @@ fn daemon_failure(error: CliError) -> Failure {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
         CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
-        // The server refuses even the status read to anyone but an admin.
-        CliErrorCode::BackendRejected
-            if matches!(
-                error.details.get("reason_code"),
-                Some(RedactedValue::String(reason)) if reason == "not_org_admin"
-            ) =>
-        {
+        CliErrorCode::BackendRejected if refused_for_role(&error) => {
             return Failure::new(
                 "not_org_admin",
                 "Only a workspace admin can connect a cloud account.",
@@ -599,6 +610,9 @@ fn connect(
         ) {
             return poll(invocation, deadline, result, attempt, id, &expect);
         }
+        if !confirmed {
+            require_account(&attempt, &account)?;
+        }
     }
 
     // Everything that needs no person is settled now, so a person is asked last and once.
@@ -655,13 +669,7 @@ fn connect(
         .ok_or_else(invalid_server)?
         .to_owned();
     result.attempt_id = Some(id.clone());
-    if attempt["account_id"] != account {
-        return Err(Failure::new(
-            "account_mismatch",
-            "Sign in to the AWS account for this setup.",
-            "restart",
-        ));
-    }
+    require_account(&attempt, &account)?;
     progress(
         invocation,
         "attempt_ready",
@@ -836,6 +844,18 @@ fn check_mac(status: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The setup is for the AWS account this command is signed in to.
+fn require_account(attempt: &Value, account: &str) -> Result<(), Failure> {
+    if attempt["account_id"] != account {
+        return Err(Failure::new(
+            "account_mismatch",
+            "Sign in to the AWS account for this setup.",
+            "restart",
+        ));
+    }
+    Ok(())
+}
+
 fn already_connected(status: &Value) -> Result<(), Failure> {
     let connected = status["accounts"].as_array().is_some_and(|accounts| {
         accounts.iter().any(|account| {
@@ -865,9 +885,13 @@ fn confirm_this_mac(invocation: &Invocation, deadline: Instant) -> Result<(), Fa
     let features = call(invocation, deadline, |_| Command::CloudStatus {
         source: Some("bedrock".into()),
     })?;
-    check_mac(&features).map_err(|_| confirm::check_stopped())?;
+    confirmed_by_server(&features)?;
     progress(invocation, "mac_confirmed", json!({}));
     Ok(())
+}
+
+fn confirmed_by_server(status: &Value) -> Result<(), Failure> {
+    check_mac(status).map_err(|_| confirm::check_stopped())
 }
 
 fn app_key_missing(error: &Failure) -> bool {
@@ -2397,8 +2421,33 @@ mod tests {
         let refused = daemon_failure(error.clone());
         assert_eq!(refused.code, "not_org_admin");
         assert_eq!(refused.next_action, "ask_admin");
+        // The status read's own refusal of a member carries no reason code.
         error.details.clear();
-        assert_eq!(daemon_failure(error).code, "invalid_server_field");
+        let mut refused = |endpoint: &str, status: i64| {
+            error
+                .details
+                .insert("status".into(), RedactedValue::Number(status));
+            error
+                .details
+                .insert("endpoint".into(), RedactedValue::String(endpoint.into()));
+            daemon_failure(error.clone()).code
+        };
+        let status_read = "/api/v1/setup-runs/run/local-client/cloud/status?source=bedrock";
+        assert_eq!(refused(status_read, 403), "not_org_admin");
+        assert_eq!(refused(status_read, 404), "invalid_server_field");
+        assert_eq!(refused("/api/v1/other", 403), "invalid_server_field");
+    }
+
+    /// [behaviour] The app's word opens nothing: without the server's key the command stops.
+    #[test]
+    fn a_confirmation_counts_only_with_the_servers_key() {
+        let status = |device: bool| json!({"agent_connect": {"enabled": true, "keys": {"device": device, "reason": null}}});
+        assert!(confirmed_by_server(&status(true)).is_ok());
+        for open in [status(false), json!({})] {
+            let error = confirmed_by_server(&open).unwrap_err();
+            assert_eq!(error.code, "keys_not_enrolled");
+            assert_eq!(error.reason.as_deref(), Some("check_stopped"));
+        }
     }
 
     /// [behaviour] Only an active workspace connection of this source stops a new connect.

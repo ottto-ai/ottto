@@ -77,7 +77,7 @@ fn follow(
 pub(super) fn check_stopped() -> Failure {
     not_confirmed(
         "check_stopped",
-        "The check of this Mac was not finished. Ask the person before you run this again.",
+        "This Mac is not confirmed: the check was stopped, or this Mac was registered again before it was used. Ask the person; if they agree, run this again.",
     )
 }
 

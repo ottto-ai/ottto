@@ -151,27 +151,49 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             server.cancel(&run, &attempt_id, deadline(timeout_ms))
         }
         Command::CloudConnectConfirmMac { confirm_id } => {
+            let run = server.bound_run().map_err(server_failure)?;
+            let scope = confirm_scope(&run.organization_id);
             let id = match confirm_id {
                 Some(id) => id,
                 None => {
-                    server.bound_run().map_err(server_failure)?;
                     let until = unix_now() + CONFIRM_OFFER_SECONDS;
-                    queue_sign_request(SignKind::ConfirmMac, Vec::new(), until)
-                        .map_err(queue_failure)?
+                    let id = queue_sign_request(SignKind::ConfirmMac, Vec::new(), until)
+                        .map_err(queue_failure)?;
+                    format!("{id}@{scope}")
                 }
             };
-            confirm_reply(sign_queue(), &id)
+            confirm_reply(sign_queue(), &id, &scope)
         }
         _ => unreachable!("only cloud connect control commands are dispatched here"),
     }
 }
 
-/// What the command waiting for a person learns. It never carries a code, a link or a key.
-pub(super) fn confirm_reply(queue: &SignQueue, id: &str) -> Result<Value, Failure> {
-    match queue.confirm_state(id) {
-        ConfirmState::AppUnavailable => Err(app_unavailable()),
-        state => Ok(json!({"confirm_id": id, "state": state})),
+/// What a waiting command's id holds for: this workspace and this run of the service, whose queue
+/// counts its requests from one again after a restart.
+fn confirm_scope(organization_id: &str) -> String {
+    format!("{organization_id}/{}", std::process::id())
+}
+
+/// What the command waiting for a person learns. It never carries a code, a link or a key. An id
+/// from another workspace or an earlier run of the service is over: it never reads another
+/// request's answer.
+pub(super) fn confirm_reply(
+    queue: &SignQueue,
+    confirm_id: &str,
+    scope: &str,
+) -> Result<Value, Failure> {
+    let state = match confirm_id.split_once('@') {
+        Some((id, asked_in)) if asked_in == scope => queue.confirm_state(id),
+        _ => ConfirmState::Stopped,
+    };
+    if state == ConfirmState::AppUnavailable {
+        let mut failure = app_unavailable();
+        // An app from before this request is open and never takes it.
+        failure.message =
+            "Open the Ottto app, or update it if it is open, and run the command again.".into();
+        return Err(failure);
     }
+    Ok(json!({"confirm_id": confirm_id, "state": state}))
 }
 
 fn app_unavailable() -> Failure {

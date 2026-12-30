@@ -157,10 +157,6 @@ impl SignQueue {
         let now = unix_now();
         state.settle(now);
         if kind == SignKind::ConfirmMac {
-            // One the app never took is over: joining it would fail this command at once.
-            for request in &mut state.requests {
-                request.end_untaken_confirm(now);
-            }
             if let Some(index) = state.requests.iter().position(|request| {
                 request.kind == SignKind::ConfirmMac && request.outcome.is_none()
             }) {
@@ -271,16 +267,14 @@ impl SignQueue {
     /// unanswered.
     pub(super) fn confirm_state(&self, request_id: &str) -> ConfirmState {
         let mut state = self.lock();
-        let now = unix_now();
-        state.settle(now);
+        state.settle(unix_now());
         let Some(request) = state
             .requests
-            .iter_mut()
+            .iter()
             .find(|request| request.id == request_id && request.kind == SignKind::ConfirmMac)
         else {
             return ConfirmState::NoAnswer;
         };
-        request.end_untaken_confirm(now);
         match &request.outcome {
             None if request.started => ConfirmState::Checking,
             None => ConfirmState::Waiting,
@@ -495,8 +489,12 @@ impl QueueState {
         true
     }
 
-    /// Expires unanswered requests past their expiry and forgets requests well past it.
+    /// Ends confirm requests the app did not take in time, so no later poll or command picks one
+    /// up, expires unanswered requests past their expiry and forgets requests well past it.
     fn settle(&mut self, now: i64) {
+        for request in &mut self.requests {
+            request.end_untaken_confirm(now);
+        }
         for request in self
             .requests
             .iter_mut()
@@ -635,6 +633,8 @@ mod tests {
         // A command that comes after one nobody waited for opens its own request.
         let left = confirm(&queue);
         queue.lock().requests.last_mut().unwrap().queued_at = Instant::now() - TAKE_TIMEOUT;
+        // Nor does an app that comes too late show a window for it.
+        assert!(queue.poll(2, false).is_empty());
         let id = confirm(&queue);
         assert_ne!(id, left);
         assert_eq!(queue.poll(2, false).len(), 1);
