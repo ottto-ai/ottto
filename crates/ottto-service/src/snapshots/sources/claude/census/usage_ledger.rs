@@ -184,6 +184,22 @@ impl<'a> From<&'a ClaudeTranscriptUsageOccurrence> for ClaudeTranscriptUsageOccu
     }
 }
 
+/// A single-model request with a native grain can take a higher reported
+/// output. Keep the strict comparison for every other field and for copies.
+pub(in crate::snapshots) fn claude_api_can_attach(
+    row: &crate::claude_local_otel::ClaudeLocalOtelEvidence,
+    occurrence: &ClaudeTranscriptUsageOccurrence,
+) -> bool {
+    let mut view = ClaudeTranscriptUsageOccurrenceView::from(occurrence);
+    if row.output_tokens > view.output_tokens
+        && !occurrence.usage.is_zero()
+        && occurrence.advisor.is_empty()
+    {
+        view.output_tokens = row.output_tokens;
+    }
+    claude_api_matches_transcript_occurrence(row, view)
+}
+
 pub(crate) fn claude_api_matches_transcript_occurrence<'a>(
     row: &crate::claude_local_otel::ClaudeLocalOtelEvidence,
     occurrence: impl Into<ClaudeTranscriptUsageOccurrenceView<'a>>,

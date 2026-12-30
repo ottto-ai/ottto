@@ -232,6 +232,12 @@ fn battery_skipped_ticks_preserve_all_appends() {
 fn append_after_restart_and_eviction_preserves_placement() {
     with_e2(|| {
         let (c, path) = placement_corpus("s2-placement-restart");
+        // Telemetry reports 5 output tokens. The committed Tail keeps the file's 1.
+        let agent = c.root.join(format!("{ROOT}/subagents/agent-000.jsonl"));
+        let mut row: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agent).unwrap()).unwrap();
+        row["message"]["usage"]["output_tokens"] = json!(1);
+        std::fs::write(&agent, format!("{row}\n")).unwrap();
         let (session, index) = StateV2ColdSession::publish(
             Source::Claude,
             &ScanIndex::default(),
@@ -243,7 +249,7 @@ fn append_after_restart_and_eviction_preserves_placement() {
         let prior = commit(&session, seed);
         append(&path, &line(ROOT, "later", "2026-08-02T07:04:00Z", 6));
         append(
-            &c.root.join(format!("{ROOT}/subagents/agent-000.jsonl")),
+            &agent,
             &line(ROOT, "agent-later", "2026-08-02T07:04:00Z", 3),
         );
         let cold = result(&page(&c, ScanIndex::default(), 100, false), Mode::ColdFull);
@@ -252,6 +258,8 @@ fn append_after_restart_and_eviction_preserves_placement() {
             "positive control: two placed accounts"
         );
         assert!(cold.snapshots.len() >= 2, "root and agent");
+        let child = format!("{ROOT}_agent-000");
+        assert_eq!(cold.snapshots[&child]["output_tokens"], 5 + 3);
         let mut stored = page(&c, prior.clone(), 100, true);
         assert_eq!(stored.modes.0, 0, "valid committed heads cannot Full");
         assert!(stored.modes.1 > 0);
@@ -259,6 +267,13 @@ fn append_after_restart_and_eviction_preserves_placement() {
         money_oracle::assert_equivalent(&cold, &warm);
         scanner.evict(&prior);
         let mut evicted = c.raw(&scanner, prior, 100, true, &[]);
+        let raw = evicted
+            .scan
+            .snapshots
+            .iter()
+            .find(|item| item.source_session_id == child)
+            .unwrap();
+        assert_eq!(raw.output_tokens, 1 + 3);
         evicted.enrich(&c);
         money_oracle::assert_equivalent(&cold, &result(&evicted, Mode::EvictRetry));
         let mut wrong = warm.clone();

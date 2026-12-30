@@ -19,13 +19,14 @@ fn telemetry_coverage_follows_each_session_across_pages() {
             row["message"]["usage"] = json!({"input_tokens":0,"output_tokens":0});
             fs::write(path, format!("{row}\n{rest}")).unwrap();
         } else {
-            api[0].output_tokens += 1;
+            api[0].input_tokens += 1;
             e2_resign(&mut api[0]);
         }
+        api[4].output_tokens += 1;
         if !child_matches {
-            api[4].output_tokens += 1;
-            e2_resign(&mut api[4]);
+            api[4].input_tokens += 1;
         }
+        e2_resign(&mut api[4]);
         e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, &root, &api);
         e2_write_rows(
             &support,
@@ -61,6 +62,9 @@ fn telemetry_coverage_follows_each_session_across_pages() {
             assert_eq!(alone.len(), 1);
             let solo = &alone[0];
             let covered = item.source_session_id != root && child_matches;
+            if item.source_session_id != root {
+                assert_eq!(item.output_tokens, if child_matches { 2 } else { 1 });
+            }
             assert_eq!(solo.telemetry_owned_complete, Some(covered));
             assert_eq!(item.telemetry_owned_complete, Some(covered));
             assert_eq!(item.snapshot_fingerprint, solo.snapshot_fingerprint);
