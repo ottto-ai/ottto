@@ -1238,6 +1238,10 @@ mod tests {
         Value::Dictionary(root.clone())
             .to_file_xml(&sibling)
             .unwrap();
+        // Some updaters leave a settings file with an empty dictionary behind.
+        Value::Dictionary(Dictionary::new())
+            .to_file_xml(home.join("empty.plist"))
+            .unwrap();
         root.insert("Label".into(), format!(" {label} ").into());
         root.insert("Program".into(), "private".into());
         let mut minute = Dictionary::new();
