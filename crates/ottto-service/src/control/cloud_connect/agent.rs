@@ -171,7 +171,9 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
 /// What a waiting command's id holds for: this workspace and this run of the service, whose queue
 /// counts its requests from one again after a restart.
 fn confirm_scope(organization_id: &str) -> String {
-    format!("{organization_id}/{}", std::process::id())
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let run = RUN.get_or_init(|| getrandom::u64().unwrap_or_else(|_| std::process::id().into()));
+    format!("{organization_id}/{run:016x}")
 }
 
 /// What the command waiting for a person learns. It never carries a code, a link or a key. An id

@@ -56,6 +56,7 @@ fn status(
             // The app opens its check of this Mac only for AWS.
             error.message =
                 "This Mac is not confirmed for cloud connect. Connect Google Vertex AI on the Ottto website.".into();
+            error.next_action = "use_web".into();
         }
         error
     })?;

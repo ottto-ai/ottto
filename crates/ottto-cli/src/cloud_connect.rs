@@ -595,6 +595,7 @@ fn connect(
     // A resumed request first reads the attempt it reached. Once that attempt saved or ended, the
     // rerun reports it and never sends the request again: a server that did not record this
     // request against the attempt it resumed would otherwise read it as new.
+    let mut resumed = None;
     if let Some(id) = &args.attempt {
         result.attempt_id = Some(id.clone());
         let attempt = call(invocation, deadline, |timeout_ms| {
@@ -610,14 +611,18 @@ fn connect(
         ) {
             return poll(invocation, deadline, result, attempt, id, &expect);
         }
-        if !confirmed {
-            require_account(&attempt, &account)?;
-        }
+        resumed = Some(attempt);
     }
 
-    // Everything that needs no person is settled now, so a person is asked last and once.
+    // Everything that needs no person is settled first, so a person is asked last and once.
+    let confirm = || {
+        if let Some(attempt) = &resumed {
+            require_account(attempt, &account)?;
+        }
+        confirm_this_mac(invocation, deadline)
+    };
     if !confirmed {
-        confirm_this_mac(invocation, deadline)?;
+        confirm()?;
     }
     let body = CloudConnectEnsure {
         source: args.source.slug().into(),
@@ -640,7 +645,7 @@ fn connect(
         // The server has a key for this Mac but the app does not, for example on a new Mac set up
         // from an old one: keys are never copied. Nothing was sent, so confirm and send it once.
         Err(error) if confirmed && app_key_missing(&error) => {
-            confirm_this_mac(invocation, deadline)?;
+            confirm()?;
             ensure()?
         }
         reply => reply?,
