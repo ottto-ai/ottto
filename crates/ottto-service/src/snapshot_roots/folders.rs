@@ -265,6 +265,14 @@ impl Page {
             .is_ok_and(|now| self.bindings == now.bindings && self.stopped == now.stopped)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stopping_for_test(stopped: Vec<PathBuf>) -> Self {
+        Self {
+            stopped,
+            ..Default::default()
+        }
+    }
+
     /// Whether this page enforces a stopped folder.
     pub(crate) fn enforcing(&self) -> bool {
         !self.stopped.is_empty()

@@ -684,3 +684,224 @@ fn unread_telemetry_holds_permitted_upgrades_only() {
     assert!(emission.literal_denied("denied"));
     assert_eq!(HistoryHold::TelemetryUnread.as_str(), "telemetry_unread");
 }
+
+fn stopped_page() -> crate::snapshot_roots::folders::Page {
+    crate::snapshot_roots::folders::Page::stopping_for_test(vec![PathBuf::from("/synthetic/stopped")])
+}
+
+fn stopped_item(session: &str, file: &str, body: &str) -> SnapshotItem {
+    SnapshotItem {
+        source_session_id: session.into(),
+        source_file_fingerprint: Some(file.into()),
+        snapshot_fingerprint: body.into(),
+        ..Default::default()
+    }
+}
+
+/// A Codex session read only through a stopped folder sends nothing, and its
+/// file keeps the committed entry: only the listing stamps, the source
+/// identity and the mark change. Its committed membership stays too.
+#[test]
+fn a_stopped_codex_file_keeps_its_committed_entry_and_sends_nothing() {
+    let key = "/synthetic/stopped/sessions/rollout-a.jsonl";
+    let committed_entry = ScanIndexEntry {
+        size_bytes: 10,
+        modified_unix_seconds: 100,
+        modified_unix_nanos: Some(7),
+        source_file_fingerprint: "fp-old".into(),
+        last_snapshot_fingerprint: Some("group-old".into()),
+        last_upload_body_witness: Some("witness-old".into()),
+        effective_upload_body_witness_revision: 3,
+        scan_identity_version: Some("identity-old".into()),
+        codex_joined_member_set: Some("marker".into()),
+        codex_captured_joined_member_set: Some("captured-old".into()),
+        codex_protected_owner: Some("owner-old".into()),
+        codex_applied_tier_receipt_required: true,
+        codex_counting_owner: Some("counting-old".into()),
+        opened_changed_nanos: 11,
+        opened_birth_nanos: 12,
+        ..Default::default()
+    };
+    let mut committed = ScanIndex::default();
+    committed.files.insert(key.into(), committed_entry.clone());
+    committed
+        .file_snapshot_fingerprints
+        .insert(key.into(), BTreeSet::from(["member-old".to_owned()]));
+    // The pass grew the file and advanced its working join and counts.
+    let mut working = committed.clone();
+    {
+        let entry = working.files.get_mut(key).unwrap();
+        entry.size_bytes = 20;
+        entry.modified_unix_seconds = 200;
+        entry.modified_unix_nanos = Some(9);
+        entry.source_file_fingerprint = "fp-new".into();
+        entry.last_snapshot_fingerprint = Some("group-new".into());
+        entry.last_upload_body_witness = None;
+        entry.codex_captured_joined_member_set = Some("captured-new".into());
+        entry.codex_captured_uncommitted = true;
+        entry.codex_counting_owner = Some("counting-new".into());
+    }
+    working
+        .file_snapshot_fingerprints
+        .insert(key.into(), BTreeSet::from(["member-new".to_owned()]));
+    let mut items = vec![stopped_item("session-a", "fp-new", "member-new")];
+    working.hold_folder_stopped_sessions(SnapshotSource::Codex, &committed, &stopped_page(), &items);
+    assert_eq!(working.veto_claude_history_emission(SnapshotSource::Codex, &mut items), 1);
+    assert!(items.is_empty());
+    assert_eq!(working.claude_history_emission_held("fp-new"), Some(HistoryHold::FolderStopped));
+    assert!(working.finalize_claude_held_history(key, "fp-new"));
+    let mut masked = working.files.get(key).unwrap().clone();
+    assert!(masked.withheld);
+    assert_eq!(
+        (masked.size_bytes, masked.modified_unix_seconds, masked.modified_unix_nanos),
+        (20, 200, Some(9))
+    );
+    assert_eq!(masked.source_file_fingerprint, "fp-new");
+    masked.size_bytes = committed_entry.size_bytes;
+    masked.modified_unix_seconds = committed_entry.modified_unix_seconds;
+    masked.modified_unix_nanos = committed_entry.modified_unix_nanos;
+    masked.source_file_fingerprint = committed_entry.source_file_fingerprint.clone();
+    masked.withheld = false;
+    assert_eq!(
+        serde_json::to_value(&masked).unwrap(),
+        serde_json::to_value(&committed_entry).unwrap()
+    );
+    assert_eq!(
+        working.file_snapshot_fingerprints.get(key),
+        committed.file_snapshot_fingerprints.get(key)
+    );
+}
+
+/// A never sent file read only through a stopped folder keeps its local
+/// group with an empty membership and no acceptance evidence, so it is not
+/// read again on every walk and claims nothing it never sent.
+#[test]
+fn a_never_sent_stopped_file_keeps_only_its_local_group() {
+    let key = "/synthetic/stopped/sessions/rollout-b.jsonl";
+    let mut working = ScanIndex::default();
+    working.files.insert(
+        key.into(),
+        ScanIndexEntry {
+            size_bytes: 5,
+            source_file_fingerprint: "fp-b".into(),
+            last_snapshot_fingerprint: Some("group-b".into()),
+            codex_captured_joined_member_set: Some("captured".into()),
+            codex_captured_uncommitted: true,
+            ..Default::default()
+        },
+    );
+    working
+        .file_snapshot_fingerprints
+        .insert(key.into(), BTreeSet::from(["body-b".to_owned()]));
+    let mut items = vec![stopped_item("session-b", "fp-b", "body-b")];
+    working.hold_folder_stopped_sessions(SnapshotSource::Codex, &ScanIndex::default(), &stopped_page(), &items);
+    assert_eq!(working.veto_claude_history_emission(SnapshotSource::Codex, &mut items), 1);
+    assert!(working.finalize_claude_held_history(key, "fp-b"));
+    let entry = working.files.get(key).unwrap();
+    assert!(entry.withheld);
+    assert_eq!(
+        entry.last_snapshot_fingerprint,
+        Some(snapshot_file_entity_set_hex(&BTreeSet::from(["body-b".to_owned()])))
+    );
+    assert_eq!(entry.last_upload_body_witness, None);
+    assert!(entry.codex_captured_joined_member_set.is_none());
+    assert!(!entry.codex_captured_uncommitted);
+    assert_eq!(working.file_snapshot_fingerprints.get(key), Some(&BTreeSet::new()));
+}
+
+/// Without a stopped folder nothing is held: the same items go out and the
+/// index entry serializes without the mark.
+#[test]
+fn no_stopped_folder_holds_nothing_and_writes_no_mark() {
+    let key = "/synthetic/sending/sessions/rollout-c.jsonl";
+    let mut working = ScanIndex::default();
+    working.files.insert(
+        key.into(),
+        ScanIndexEntry {
+            source_file_fingerprint: "fp-c".into(),
+            ..Default::default()
+        },
+    );
+    let page = crate::snapshot_roots::folders::Page::default();
+    assert!(!page.enforcing());
+    let mut items = vec![stopped_item("session-c", "fp-c", "body-c")];
+    let before = format!("{items:?}");
+    for source in [SnapshotSource::Codex, SnapshotSource::Pi] {
+        working.hold_folder_stopped_sessions(source, &ScanIndex::default(), &page, &items);
+        assert!(working.claude_history_emission.files.is_empty());
+        assert_eq!(working.veto_claude_history_emission(source, &mut items), 0);
+    }
+    assert_eq!(format!("{items:?}"), before);
+    let saved = serde_json::to_value(working.files.get(key).unwrap()).unwrap();
+    assert!(saved.get("withheld").is_none());
+}
+
+/// A sending contributor anywhere in the session sends it; one present
+/// only in a stopped folder holds it.
+#[test]
+fn one_sending_contributor_sends_the_session() {
+    let mut page = stopped_page();
+    let shared = stopped_item("shared", "fp-stopped", "body");
+    let quiet = stopped_item("quiet", "fp-quiet", "body-quiet");
+    page.note_contributor(&shared, "fp-stopped", false);
+    page.note_contributor(&shared, "fp-sending", true);
+    page.note_contributor(&quiet, "fp-quiet", false);
+    assert!(!page.withholds(&shared));
+    assert!(page.withholds(&quiet));
+    assert_eq!(page.withheld_files().collect::<Vec<_>>(), ["fp-quiet"]);
+}
+
+/// A replay keeps a marked file, its bodies, carried incidence and their
+/// activity, and drops the rest. While its folder stays stopped the file
+/// owes nothing; once it sends the file is selected again.
+#[test]
+fn a_replay_keeps_a_stopped_file_and_start_selects_it() {
+    let marked = "/synthetic/stopped/projects/p/a.jsonl";
+    let plain = "/synthetic/sending/projects/p/b.jsonl";
+    let mut index = ScanIndex::default();
+    for (key, body, withheld) in [(marked, "body-a", true), (plain, "body-b", false)] {
+        index.files.insert(
+            key.into(),
+            ScanIndexEntry {
+                size_bytes: 5,
+                modified_unix_seconds: 100,
+                source_file_fingerprint: format!("fp-{body}"),
+                last_snapshot_fingerprint: Some(format!("group-{body}")),
+                withheld,
+                ..Default::default()
+            },
+        );
+        index
+            .file_snapshot_fingerprints
+            .insert(key.into(), BTreeSet::from([body.to_owned()]));
+        index
+            .snapshot_activity_at
+            .insert(body.into(), Some("2026-12-01T00:00:00Z".into()));
+        index
+            .accepted_rebuild_incidence
+            .insert(key.into(), BTreeSet::from([body.to_owned()]));
+    }
+    assert!(index.prepare_historical_replay("replay-1".into()));
+    assert!(index.files.get(marked).unwrap().withheld);
+    assert!(index.files.get(plain).is_none());
+    assert_eq!(
+        index.file_snapshot_fingerprints.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [marked]
+    );
+    assert_eq!(index.accepted_rebuild_incidence.keys().collect::<Vec<_>>(), [marked]);
+    assert!(index.snapshot_activity_at.get("body-a").is_some());
+    assert!(index.snapshot_activity_at.get("body-b").is_none());
+
+    let entry = index.files.get(marked).unwrap().clone();
+    let selects = |index: &ScanIndex| {
+        crate::snapshots::discovery::walk_idle::stored_stamp_selects(index, marked, &entry)
+    };
+    index.stop_folders_for_test(vec![PathBuf::from("/synthetic/stopped")]);
+    assert!(!selects(&index));
+    assert_eq!(index.parked_snapshot_fingerprints(), BTreeSet::from(["body-a"]));
+    assert!(!index.resume_due(Path::new(marked)));
+    index.stop_folders_for_test(Vec::new());
+    assert!(index.parked_snapshot_fingerprints().is_empty());
+    assert!(index.resume_due(Path::new(marked)));
+    assert!(selects(&index));
+}

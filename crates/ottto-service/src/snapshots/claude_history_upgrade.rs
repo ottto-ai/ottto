@@ -1819,7 +1819,7 @@ impl ScanIndex {
             .previous
             .as_ref()
             .is_some_and(|previous| previous.last_snapshot_fingerprint.is_some());
-        let mut committed = None;
+        let committed;
         let (last_snapshot_fingerprint, last_upload_body_witness, members, empty) =
             match gated.previous {
                 Some(previous) if grouped || !stopped => {

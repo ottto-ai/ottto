@@ -224,3 +224,54 @@ fn broken_claude_slots_do_not_keep_a_removed_codex_watch() {
         .iter()
         .all(|root| roots.contains(&(SnapshotSource::Pi, root.clone()))));
 }
+
+/// A stopped row is saved last and only when true, changes `current`, stays
+/// in the session scan's scope and is left out of every other reader's view,
+/// even when a process also supplied its tree. Start restores the bytes.
+#[test]
+fn stopped_folder_stays_in_the_scan_and_leaves_other_readers() {
+    let dir = ScratchDir::canonical("folder-stopped");
+    let app = SnapshotSource::ClaudeCode;
+    let mut db = Registry::load(&dir).unwrap();
+    let path = dir.join("custom");
+    fs::create_dir_all(path.join("projects")).unwrap();
+    db.add(&dir, app, &path).unwrap();
+    db.save(&dir).unwrap();
+    let sending_bytes = fs::read(dir.join(FILE)).unwrap();
+    assert!(!String::from_utf8_lossy(&sending_bytes).contains("stopped"));
+    let before = Scope::capture(&dir, &dir, app).unwrap();
+    assert!(!before.any_stopped());
+
+    db.rows[0].stopped = true;
+    db.save(&dir).unwrap();
+    let text = fs::read_to_string(dir.join(FILE)).unwrap();
+    assert!(text.find("\"stopped\"").unwrap() > text.find("\"inode\"").unwrap());
+    assert!(!before.current());
+    assert!(Registry::load(&dir).unwrap().rows[0].stopped);
+
+    let scan = Scope::capture(&dir, &dir, app).unwrap();
+    assert!(scan.any_stopped() && scan.current());
+    let tree = scan.stopped_trees().next().unwrap().clone();
+    assert!(scan.stops(&tree.join("session.jsonl")));
+    assert_eq!(scan.folders().count(), 1);
+    assert!(scan.registration(&tree).is_some());
+    let mut roots = vec![tree.clone()];
+    scan.append(&mut roots);
+    assert_eq!(roots, [tree.clone()]);
+
+    let readers = Scope::capture(&dir, &dir, app).unwrap().sending();
+    assert!(readers.current());
+    assert_eq!(readers.folders().count(), 0);
+    assert_eq!(readers.registrations().count(), 0);
+    assert!(readers.registration(&tree).is_none());
+    let mut roots = vec![dir.join("default"), tree.clone()];
+    readers.append(&mut roots);
+    assert_eq!(roots, [dir.join("default")]);
+
+    db.rows[0].stopped = false;
+    db.save(&dir).unwrap();
+    assert!(!readers.current());
+    assert_eq!(fs::read(dir.join(FILE)).unwrap(), sending_bytes);
+    let started = Scope::capture(&dir, &dir, app).unwrap().sending();
+    assert_eq!(started.folders().count(), 1);
+}

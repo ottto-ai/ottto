@@ -129,6 +129,12 @@ impl ScanIndex {
     }
 }
 #[cfg(test)]
+impl ScanIndex {
+    pub(in crate::snapshots) fn stop_folders_for_test(&mut self, trees: Vec<PathBuf>) {
+        self.admission.stopped = trees;
+    }
+}
+#[cfg(test)]
 pub(in crate::snapshots) mod probes {
     use super::*;
     thread_local! {
