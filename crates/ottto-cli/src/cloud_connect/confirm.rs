@@ -53,7 +53,7 @@ fn follow(
             Some("declined") => {
                 return Err(not_confirmed(
                     TURNED_OFF,
-                    "Coding agents can't connect AWS from this Mac: the person said no. Don't retry unless they ask for it.",
+                    "Coding agents can't connect AWS from this Mac. The person can turn this on in the Ottto app under Connections. Don't retry.",
                 ))
             }
             Some("stopped") => return Err(check_stopped()),
