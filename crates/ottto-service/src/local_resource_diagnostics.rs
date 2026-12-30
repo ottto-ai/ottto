@@ -221,7 +221,7 @@ pub(crate) fn claude_identity_over_cap(
         "authority_keys",
         "parts_per_row",
         "parts_per_item",
-        "rows",
+        "rows", // Retired, always zero. Keep the later slots stable.
         "bytes",
         "near_cap",
         "identity_over_cap_held",
@@ -233,7 +233,6 @@ pub(crate) fn claude_identity_over_cap(
                 OverCap::AuthorityKeys => 1,
                 OverCap::PartsPerRow => 2,
                 OverCap::PartsPerItem => 3,
-                OverCap::Rows => 4,
                 OverCap::Bytes => 5,
                 OverCap::NearCap => 6,
                 OverCap::IdentityHeld => 7,

@@ -127,6 +127,7 @@ fn run_with_limit(
     }
 }
 
+/// [regress] Age alone must neither change a settled body nor erase its parent on growth.
 #[test]
 fn native_launcher_first_import_then_idle_edit_conflict_and_removal_use_one_path() {
     for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
@@ -257,42 +258,42 @@ fn native_launcher_first_import_then_idle_edit_conflict_and_removal_use_one_path
             .iter()
             .any(|fact| fact.evidence.kind == "launcher_event"));
         let event_path = home.event(WORKER, CONTROLLER);
-        let (index, present, _) = run(&home, source, &root, index, &cache);
+        let (mut index, present, _) = run(&home, source, &root, index, &cache);
         assert_eq!(present.snapshots.len(), 1);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&event_path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(
-                SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 60 * 60),
-            ))
-            .unwrap();
-        // Expiry is the daily sweep's job; make the next lookup the one that
-        // sweeps. Cleanup invalidates its first directory fence. A stable
-        // replacement sweep can complete in this native page or the next
-        // ordinary scan.
-        crate::launch_events::forget_processed_sweep(&home.0);
-        let (index, cleaning, _) = run(&home, source, &root, index, &cache);
-        let (_, expired, _) = run(&home, source, &root, index, &cache);
-        let corrections = cleaning
-            .snapshots
-            .iter()
-            .chain(&expired.snapshots)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            corrections.len(),
-            1,
-            "expiry settles exactly one canonical correction"
-        );
-        assert!(!corrections[0]
-            .attribution_facts
-            .iter()
-            .any(|fact| fact.evidence.kind == "launcher_event"));
-        assert_eq!(
-            (corrections[0].input_tokens, corrections[0].output_tokens),
-            usage_before
-        );
-        assert!(!event_path.exists());
+        for days in [31, 400] {
+            File::open(&event_path)
+                .unwrap()
+                .set_modified(
+                    SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60),
+                )
+                .unwrap();
+            crate::launch_events::forget_processed_sweep(&home.0);
+            let (next, idle, _) = run(&home, source, &root, index, &cache);
+            assert!(idle.snapshots.is_empty());
+            assert!(event_path.is_file());
+            index = next;
+        }
+
+        let growth = if source == SnapshotSource::Codex {
+            json!({"type":"event_msg","timestamp":"2026-09-20T10:02:00Z","payload":{"type":"token_count",
+                "info":{"model":"fixture-model","total_token_usage":{"input_tokens":130,"output_tokens":25},
+                    "last_token_usage":{"input_tokens":30,"output_tokens":5}}}})
+        } else {
+            json!({"type":"assistant","sessionId":WORKER,"timestamp":"2026-09-20T10:02:00Z",
+                "requestId":"req-next","message":{"id":"msg-next","model":"fixture-model",
+                    "usage":{"input_tokens":30,"output_tokens":5}}})
+        };
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{growth}").unwrap();
+        let (_, grown, _) = run(&home, source, &root, index, &cache);
+        assert_eq!(grown.snapshots.len(), 1);
+        let item = &grown.snapshots[0];
+        assert!(item.attribution_facts.iter().any(|fact| {
+            fact.evidence.kind == "launcher_event"
+                && fact.field == "parent_session_ref"
+                && fact.value == CONTROLLER
+        }));
+        assert_eq!((item.input_tokens, item.output_tokens), (130, 25));
     }
 }
 

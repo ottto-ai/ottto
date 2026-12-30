@@ -7,7 +7,7 @@ use super::{
     record_refusal_causes, reproduces, row_costs, row_identity, strip, wire_grouping, Amounts,
     AuthorityKey, CapMeasurement, Grouping, Ineligible, OverCap, RowIdentity, Tagged, COLLECTOR,
     COST_MISSING_COLLAPSE, MAX_AUTHORITY_KEYS, MAX_EVIDENCE_ENTRIES, MAX_ITEM_BYTES,
-    MAX_PARTS_PER_ROW, MAX_ROWS, OVER_CAP_STRIP, REFUSAL_CAUSES,
+    MAX_PARTS_PER_ROW, OVER_CAP_STRIP, REFUSAL_CAUSES,
 };
 #[cfg(test)]
 use super::{bucket_row_count, cycle_contract, effective_item_cap, AcceptedBuckets, Contribution};
@@ -227,25 +227,27 @@ pub(super) fn apply_grouped_with_accepted(
         }
         bucket_identities.push(rows);
     }
+    let mut groups_by_row = BTreeMap::<&RowKey, Vec<&super::RowGroup>>::new();
+    for (key, group) in grouping.rows() {
+        groups_by_row.entry(key).or_default().push(group);
+    }
     let mut top_identities = Vec::with_capacity(item.model_usage.len());
     for row in &item.model_usage {
         let key = row_key_from_model_usage(row);
         let mut by_key: BTreeMap<Option<AuthorityKey>, Amounts> = BTreeMap::new();
-        for (row_key, group) in grouping.rows() {
-            if *row_key == key {
-                for (authority, amounts) in &group.by_key {
-                    let mut wire_amount = amounts.clone();
-                    for field in 0..5 {
-                        if group.total.wire(field).is_none() {
-                            wire_amount.poisoned[field] = true;
-                        }
+        for group in groups_by_row.get(&key).into_iter().flatten() {
+            for (authority, amounts) in &group.by_key {
+                let mut wire_amount = amounts.clone();
+                for field in 0..5 {
+                    if group.total.wire(field).is_none() {
+                        wire_amount.poisoned[field] = true;
                     }
-                    by_key
-                        .entry(authority.clone())
-                        .or_default()
-                        .merge_wire(&wire_amount)
-                        .ok_or(Ineligible::RowsNotReproduced)?;
                 }
+                by_key
+                    .entry(authority.clone())
+                    .or_default()
+                    .merge_wire(&wire_amount)
+                    .ok_or(Ineligible::RowsNotReproduced)?;
             }
         }
         let identity = row_identity(row, &by_key, &evidence_index)?;
@@ -262,14 +264,6 @@ pub(super) fn apply_grouped_with_accepted(
     record_refusal_causes(&causes);
     if total_parts > max_parts_per_item(max_item_bytes) {
         over_cap.insert(OverCap::PartsPerItem);
-    }
-    if item.model_usage.len() > MAX_ROWS
-        || item
-            .usage_buckets
-            .iter()
-            .any(|bucket| bucket.model_usage.len() > MAX_ROWS)
-    {
-        over_cap.insert(OverCap::Rows);
     }
 
     let lost = item
@@ -366,7 +360,7 @@ pub(super) fn apply_grouped_with_accepted(
         over_cap.insert(OverCap::Bytes);
     }
     // All cap reasons share one exit after display shedding: bytes, authority
-    // keys, parts, rows and evidence entries preserve the same owed custody.
+    // keys, parts and evidence entries preserve the same owed custody.
     if (max_item_bytes > MAX_ITEM_BYTES || grouping.hold_over_cap) && !over_cap.is_empty() {
         over_cap.insert(OverCap::IdentityHeld);
         crate::local_resource_diagnostics::claude_identity_over_cap(
@@ -375,7 +369,7 @@ pub(super) fn apply_grouped_with_accepted(
             components.as_ref(),
         );
         // Local explanation only: an account-limit hold never uploads, so the
-        // app can say why. Other holds (rows, bytes) keep their reason.
+        // app can say why. Other holds keep their reason.
         if over_cap.contains(&OverCap::AuthorityKeys)
             || over_cap.contains(&OverCap::EvidenceEntries)
         {

@@ -174,9 +174,6 @@ pub(crate) const MAX_PARTS_PER_ROW: usize = MAX_AUTHORITY_KEYS + 1;
 pub(crate) const fn max_parts_per_item(max_item_bytes: usize) -> usize {
     max_item_bytes / 320
 }
-/// The same bound as the upload check: every body that may go up can keep its
-/// logins.
-pub(crate) const MAX_ROWS: usize = super::MAX_MODEL_USAGE_ROWS;
 /// Receiver `MAX_SNAPSHOT_ITEM_BYTES`, measured on sorted compact JSON.
 pub(crate) const MAX_ITEM_BYTES: usize = super::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
 pub(crate) const MAX_ADVERTISED_ITEM_BYTES: usize = 8 * 1024 * 1024;
@@ -384,7 +381,6 @@ pub(crate) enum OverCap {
     AuthorityKeys,
     PartsPerRow,
     PartsPerItem,
-    Rows,
     Bytes,
     NearCap,
     IdentityHeld,

@@ -374,6 +374,34 @@ fn one_unknown_idle_mode_withholds_all_modes() {
     assert_eq!(idle_compaction_modes(&home), None);
 }
 
+/// [behaviour] A provider list that is there but is not an object says
+/// nothing about the providers, so no modes are sent. A file without the
+/// key still means T3 Code's built-in provider.
+#[test]
+fn a_provider_list_of_the_wrong_shape_withholds_all_modes() {
+    let home = home();
+    for wrong in [
+        json!(null),
+        json!([]),
+        json!("claudeAgent"),
+        json!(1),
+        json!(true),
+    ] {
+        let settings = json!({"idleCompaction": "off", "providerInstances": wrong});
+        write(&home, SETTINGS, &settings.to_string());
+        assert_eq!(idle_compaction_modes(&home), None, "{settings}");
+    }
+    write(
+        &home,
+        SETTINGS,
+        &json!({"idleCompaction": "off"}).to_string(),
+    );
+    assert_eq!(json!(idle_compaction_modes(&home)), json!(["off"]));
+    let empty = json!({"idleCompaction": "off", "providerInstances": {}});
+    write(&home, SETTINGS, &empty.to_string());
+    assert_eq!(json!(idle_compaction_modes(&home)), json!(["off"]));
+}
+
 /// [behaviour] The file states the Mac app can show: no file means no entry;
 /// a byte order mark is accepted; comments, trailing commas (accepted only by
 /// T3 Code's lenient parser), torn JSON, a repeated key, a non-object and a

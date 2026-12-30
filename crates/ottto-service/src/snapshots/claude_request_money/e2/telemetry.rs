@@ -512,6 +512,18 @@ pub(crate) fn attach_page(items: &mut [SnapshotItem], read: &ClaudeApiEvidenceRe
                 }
             }
         }
+        // Reader health is shared. A disagreement belongs only to the folds
+        // holding that request, including zero usage with no estimated grain.
+        for &index in &folds {
+            if let Some(fold) = items.borrow_mut()[index].claude_money.as_deref_mut() {
+                fold.telemetry = FoldTelemetry {
+                    read: true,
+                    complete: report.complete,
+                    start_bucket: start_bucket.clone(),
+                    ..Default::default()
+                };
+            }
+        }
         let mut disclosed = 0u64;
         let mut memo = AttachMemo::default();
         let counts = timed("attach.join", || {
@@ -537,12 +549,26 @@ pub(crate) fn attach_page(items: &mut [SnapshotItem], read: &ClaudeApiEvidenceRe
                     Attachment::Matched { row, holder } => timed("attach.attach_one", || {
                         let mut items = items.borrow_mut();
                         if !attach_one(&mut items[holder], holder, row, &mut memo) {
+                            if let Some(fold) = items[holder].claude_money.as_deref_mut() {
+                                fold.telemetry.complete = false;
+                            }
                             disclosed += 1;
                             diag("attach_lost", 1);
                         }
                     }),
                     Attachment::Unheld(_) => {}
-                    Attachment::Disclosed { reason, .. } => {
+                    Attachment::Disclosed { row, reason } => {
+                        let mut items = items.borrow_mut();
+                        for at in matching_members(&membership, &row.request_id) {
+                            let item = &mut items[at];
+                            if let Some(fold) = item.claude_money.as_deref_mut()
+                                && let Some(occurrence) =
+                                    item.claude_usage_occurrences.get(&row.request_id)
+                                && !fold.is_skipped(occurrence.sequence)
+                            {
+                                fold.telemetry.complete = false;
+                            }
+                        }
                         disclosed += 1;
                         diag(
                             match reason {
@@ -559,14 +585,8 @@ pub(crate) fn attach_page(items: &mut [SnapshotItem], read: &ClaudeApiEvidenceRe
         let mut items = items.borrow_mut();
         for index in folds {
             if let Some(fold) = items[index].claude_money.as_deref_mut() {
-                fold.telemetry = FoldTelemetry {
-                    read: true,
-                    complete: counts.complete && disclosed == 0,
-                    start_bucket: start_bucket.clone(),
-                    side_candidates: counts.unheld as u64,
-                    side_calls_done: counts.unheld == 0,
-                    membership: FamilyMembership::default(),
-                };
+                fold.telemetry.side_candidates = counts.unheld as u64;
+                fold.telemetry.side_calls_done = counts.unheld == 0;
                 if index == first {
                     fold.disclosed += disclosed; // per reason above
                 }
