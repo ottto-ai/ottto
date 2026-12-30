@@ -345,6 +345,7 @@ fn pass_steps(
             pass.home,
             SnapshotSource::ClaudeCode,
         )
+        .map(crate::snapshot_roots::confirmed::Scope::sending)
     });
     *tasks = Some(if tasks_on {
         scheduled_tasks::run(
@@ -388,6 +389,8 @@ fn pass_steps(
     let Ok(mut specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
+    // Nothing from a stopped folder, also through a home linked into one.
+    specs.retain(|spec| !roster.stops_root(&spec.dir));
     specs.extend(registrations.into_iter().map(|(row, readable)| RootSpec {
         root_id: row.id.clone(),
         kind: RootKind::CustomEnv,

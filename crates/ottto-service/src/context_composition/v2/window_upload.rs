@@ -2158,7 +2158,7 @@ impl Projections {
     fn stage(
         &mut self,
         sender: &Sender<'_>,
-        (record_index, record, fallback): (usize, &Record, bool),
+        (record_index, record, fallback, stopped): (usize, &Record, bool, bool),
         file: &Path,
         key: &str,
         info: &ScopeInfo,
@@ -2199,6 +2199,10 @@ impl Projections {
                 .or_insert_with(|| prior.cloned().unwrap_or_default());
             receipt.shard = Some(shard);
             if receipt.answered && receipt.revision == revision {
+                continue;
+            }
+            if stopped {
+                self.held_days.insert(id, shard);
                 continue;
             }
             let by_column = gate.by_column();
@@ -2517,10 +2521,12 @@ impl Sender<'_> {
                     settle(&mut cp.parse.counts, generation);
                     dirty = true;
                 }
+                // A stopped folder's saved days wait, owed, for Start.
+                let stopped = (run.roster.as_ref()).is_some_and(|r| r.stops_root(cp.path.as_ref()));
                 for (record_index, record) in cp.parse.counts.iter().enumerate() {
                     staged.stage(
                         self,
-                        (record_index, record, fallback),
+                        (record_index, record, fallback, stopped),
                         cp.path.as_ref(),
                         key,
                         &scope.info,
