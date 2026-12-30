@@ -539,7 +539,10 @@ pub(crate) fn matched_timers(
         (&file).read_exact(&mut bytes).ok()?;
         let plist = Value::from_reader(std::io::Cursor::new(&bytes)).ok()?;
         let root = plist.as_dictionary()?;
-        let (_, id) = launchd_id(root, key)?;
+        // A file without a usable `Label` names no job, so it cannot be a duplicate.
+        let Some((_, id)) = launchd_id(root, key) else {
+            continue;
+        };
         if let Some(id) = wanted.get(&id) {
             found
                 .entry(id)
@@ -1237,6 +1240,10 @@ mod tests {
         root.insert("StartInterval".into(), 31_i64.into());
         Value::Dictionary(root.clone())
             .to_file_xml(&sibling)
+            .unwrap();
+        // Some updaters leave a settings file with an empty dictionary behind.
+        Value::Dictionary(Dictionary::new())
+            .to_file_xml(home.join("empty.plist"))
             .unwrap();
         root.insert("Label".into(), format!(" {label} ").into());
         root.insert("Program".into(), "private".into());
