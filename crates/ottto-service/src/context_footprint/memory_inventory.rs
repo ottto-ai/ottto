@@ -345,6 +345,7 @@ fn pass_steps(
             pass.home,
             SnapshotSource::ClaudeCode,
         )
+        .map(crate::snapshot_roots::confirmed::Scope::sending)
     });
     *tasks = Some(if tasks_on {
         scheduled_tasks::run(

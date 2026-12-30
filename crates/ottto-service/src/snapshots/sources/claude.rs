@@ -121,10 +121,16 @@ impl Claude {
         scan: OwnedSourceScan,
         cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
-        _roots: &[PathBuf],
-        _scope: &crate::snapshot_roots::confirmed::Scope,
+        roots: &[PathBuf],
+        scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
-        scan.with_line_observer("footprint", cwds.observer())
+        let stopped = roots
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| scope.stops(root))
+            .filter_map(|(ordinal, _)| u16::try_from(ordinal).ok())
+            .collect();
+        scan.with_line_observer("footprint", cwds.observer().skipping(stopped))
     }
 }
 

@@ -2517,6 +2517,14 @@ impl Sender<'_> {
                     settle(&mut cp.parse.counts, generation);
                     dirty = true;
                 }
+                // A file in a stopped folder sends no day, saved or new.
+                if run
+                    .roster
+                    .as_ref()
+                    .is_some_and(|roster| roster.stops(cp.path.as_ref()))
+                {
+                    continue;
+                }
                 for (record_index, record) in cp.parse.counts.iter().enumerate() {
                     staged.stage(
                         self,

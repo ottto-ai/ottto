@@ -403,7 +403,16 @@ impl Scope {
             .find(|e| e.trees.iter().any(|(tree, _)| tree == root))?;
         entry.row.id.as_bytes().try_into().ok()
     }
+    /// Whether this path is in a stopped registration's tree.
+    pub(crate) fn stops(&self, path: &Path) -> bool {
+        self.stopped_trees().any(|tree| path.starts_with(tree))
+    }
     pub(crate) fn append(&self, roots: &mut Vec<PathBuf>) {
+        // A reader other than the session scan never reads a stopped tree,
+        // even one a process also supplied.
+        if self.sending_only {
+            roots.retain(|root| !self.stopped_trees().any(|tree| tree == root));
+        }
         for (root, _) in self.visible().flat_map(|e| &e.trees) {
             if !roots.contains(root) {
                 roots.push(root.clone())
