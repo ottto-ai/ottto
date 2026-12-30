@@ -49,11 +49,21 @@ fn reported_output_follows_its_own_request() {
         }
         e2_resign(&mut row);
         e2_write_rows(&support, crate::claude_local_otel::STORE_DIR, root, &[row]);
-        let (items, _, failed) = e2_page(
-            std::slice::from_ref(&dir),
+        e2_write_rows(
             &support,
-            &mut ScanIndex::default(),
+            "local-otel/claude-code-trace-ownership",
+            root,
+            &[complete_trace_row(root, "r", "")],
         );
+        // Keep the idless neighbor in the same hour and outside any copied prefix.
+        let (items, _, failed) =
+            claude_request_money::e2::with_fixture_birth(1_785_542_400_000_000_000, || {
+                e2_page(
+                    std::slice::from_ref(&dir),
+                    &support,
+                    &mut ScanIndex::default(),
+                )
+            });
         assert!(!failed, "{case}");
         assert_eq!(items.len(), 1, "{case}");
         let item = &items[0];
