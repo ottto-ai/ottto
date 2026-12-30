@@ -221,8 +221,6 @@ fn bounds_match_daemon_caps() {
         identity::max_parts_per_item(identity::MAX_ITEM_BYTES),
         2_048
     );
-    assert_eq!(bounds["bucket_rows"], identity::MAX_ROWS as u64);
-    assert_eq!(bounds["top_level_rows"], identity::MAX_ROWS as u64);
     assert_eq!(
         bounds["item_bytes"],
         identity::MAX_ADVERTISED_ITEM_BYTES as u64
@@ -915,11 +913,10 @@ fn builder_enforces_the_declared_parts_per_item_cap() {
     assert!(identity::item_bytes(&item) <= identity::MAX_ITEM_BYTES);
 }
 
-/// A session or an hour with many different rows goes up whole and keeps its
-/// logins up to the row bound. With one row more that session is held.
+/// [regress] Many distinct rows keep their logins and usage across one or many hours.
 #[test]
-fn many_usage_rows_keep_their_logins_up_to_the_row_bound() {
-    for rows in [101, identity::MAX_ROWS, identity::MAX_ROWS + 1] {
+fn many_usage_rows_keep_their_logins() {
+    for rows in [1_001, 4_096] {
         for one_hour in [true, false] {
             let mut item = one_row_item(&[(7, None)]);
             let first = item.usage_buckets.remove(0);
@@ -966,30 +963,37 @@ fn many_usage_rows_keep_their_logins_up_to_the_row_bound() {
             item.unattributed_total_tokens = 0;
             item.cost = None;
             let before = item.clone();
+            let mut accepted = identity::AcceptedBuckets::for_test();
+            accepted.set_item_cap(identity::MAX_ADVERTISED_ITEM_BYTES);
+            let start = std::time::Instant::now();
             let result = identity::apply_with_reserved_bytes_for_test(
                 &mut item,
                 &requests,
-                &identity::AcceptedBuckets::default(),
+                &accepted,
                 0,
                 Some(identity::MAX_ADVERTISED_ITEM_BYTES as u64),
             )
             .unwrap();
-            let checked = crate::snapshots::validate_snapshot_item(3, &item);
+            let tagging = start.elapsed();
+            eprintln!("usage rows={rows} one_hour={one_hour} tagging={tagging:?}");
+            assert_eq!(result, Tagged::Sent { refusals: 0 }, "{rows} {one_hour}");
+            crate::snapshots::validate_snapshot_item(3, &item).unwrap();
             assert_eq!(item.model_usage.len(), rows);
             assert_usage_conserved(&item, &before);
-            if rows <= identity::MAX_ROWS {
-                assert_eq!(result, Tagged::Sent { refusals: 0 }, "{rows} {one_hour}");
-                checked.unwrap();
-                let (logins, without) = identity_shares(&item);
-                assert_eq!(logins.keys().collect::<Vec<_>>(), [OWNER_A]);
-                assert_eq!(logins[OWNER_A].0, rows as u64);
-                assert_eq!(without, (0, 0));
-            } else {
-                assert_eq!(result, Tagged::Held);
-                // The upload step reads the held item's place from these words.
-                assert!(checked
-                    .unwrap_err()
-                    .starts_with("snapshot[3] has more than 1000 model_usage rows"));
+            for row in item.model_usage.iter().chain(
+                item.usage_buckets
+                    .iter()
+                    .flat_map(|bucket| &bucket.model_usage),
+            ) {
+                assert_eq!(row.account_identifier_hash.as_deref(), Some(OWNER_A));
+                assert_eq!(row.evidence_ref, Some(0));
+            }
+            if rows == 4_096 && !one_hour {
+                let body = serde_json::to_value(&item).unwrap();
+                let start = std::time::Instant::now();
+                accepted.record(&body);
+                eprintln!("usage rows={rows} recording={:?}", start.elapsed());
+                assert_eq!(accepted.get(&item.source_session_id).unwrap().len(), rows);
             }
         }
     }
