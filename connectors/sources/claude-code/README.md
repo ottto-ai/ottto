@@ -11,4 +11,4 @@ Collectors:
 
 The daemon keeps Claude logins signed in with one waiting background refresh per login near access expiry, and its other short Claude runs wait out a 15-minute quiet window before expiry. See `POLICY.md`.
 
-Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
+Do not upload anything outside the categories in [`docs/privacy.md`](../../../docs/privacy.md).
