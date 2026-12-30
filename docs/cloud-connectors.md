@@ -21,8 +21,10 @@ The first time, Ottto asks you to confirm this Mac. The Ottto app opens a window
 that says a coding agent on this Mac wants to connect AWS. **Continue** opens your
 browser to sign in and compare a code, and you type a second code into the app.
 The command waits and then carries on. It ends if nobody answers within five
-minutes. Choose **I didn't ask for this** if you did not start it. Before the
-window opens, the CLI checks your workspace, your admin role and your AWS sign-in.
+minutes. Choose **I didn't ask for this** if you did not start it. Coding agents
+then can't ask again until you choose **Turn on** under **Connections** in the
+Ottto app. Before the window opens, the CLI checks your workspace, your admin role
+and your AWS sign-in.
 
 The CLI uses your AWS sign-in to create one CloudFormation stack with a read-only
 role in `us-east-1`. AWS billing permissions cover more than Bedrock. Ottto
