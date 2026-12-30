@@ -129,6 +129,7 @@ fn composition_activity(
 pub(super) fn fold_local_evidence(
     env: &FinishEnv<'_>,
     index: &mut ScanIndex,
+    committed: &ScanIndex,
     scan_result: &mut SourceScanResult,
     upload_progress: &mut SnapshotUploadProgress,
 ) -> Result<LocalEvidence> {
@@ -179,6 +180,16 @@ pub(super) fn fold_local_evidence(
         // telemetry authority.
         SnapshotSource::Pi => Default::default(),
     };
+    // A session whose present contributors are all in stopped folders is
+    // read and kept here but not sent; copy evidence above came first.
+    if scan_result.folders.enforcing() {
+        index.hold_folder_stopped_sessions(
+            source,
+            committed,
+            &scan_result.folders,
+            &scan_result.snapshots,
+        );
+    }
     // Apply the history veto after enrichment and before upload.
     index.veto_claude_history_emission(source, &mut scan_result.snapshots);
 

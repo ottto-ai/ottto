@@ -180,6 +180,18 @@ impl ScanIndexEntry {
             || self.codex_captured_tier_receipt.is_some()
             || self.codex_captured_uncommitted
     }
+    /// A file never sent here keeps no acceptance or capture evidence.
+    pub(in crate::snapshots) fn clear_codex_acceptance(&mut self) {
+        self.codex_joined_member_set = None;
+        self.codex_captured_joined_member_set = None;
+        self.codex_applied_tier_receipt = None;
+        self.codex_applied_tier_receipt_required = false;
+        self.codex_captured_tier_receipt = None;
+        self.codex_captured_tier_receipt_required = false;
+        self.codex_captured_uncommitted = false;
+        self.codex_sent_counts = None;
+        self.upload_context_receipt = None;
+    }
     pub(in crate::snapshots) fn codex_history_is_protected(&self) -> bool {
         self.codex_protected_owner.is_some()
             || self.codex_joined_member_set.is_some()

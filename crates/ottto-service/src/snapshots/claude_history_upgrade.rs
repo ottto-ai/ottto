@@ -47,8 +47,8 @@ use super::claude_reemission_exclusions::{
 use super::{
     claude_family_root_path, claude_family_subagents_dir, claude_history_upgrade,
     claude_index_path_member_ref, claude_request_money, local_index_key,
-    snapshot_file_entity_set_hex, CandidateFile, ScanIndex, SnapshotItem, SnapshotSource,
-    MALFORMED_CLAUDE_HISTORY_CUTOFF,
+    snapshot_file_entity_set_hex, CandidateFile, ScanIndex, ScanIndexEntry, SnapshotItem,
+    SnapshotSource, MALFORMED_CLAUDE_HISTORY_CUTOFF,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -274,6 +274,9 @@ pub(crate) enum HistoryHold {
     /// This page could not read Claude telemetry (`e2` gate on): an upgrade
     /// would settle on transcript estimates for good, so it waits.
     TelemetryUnread,
+    /// Every present contributor of the session is in a stopped folder: the
+    /// file is read and kept here, but not sent (any source).
+    FolderStopped,
 }
 
 impl HistoryHold {
@@ -287,6 +290,7 @@ impl HistoryHold {
             Self::Latched => "latched",
             Self::Budget => "budget",
             Self::TelemetryUnread => "telemetry_unread",
+            Self::FolderStopped => "folder_stopped",
         }
     }
 }
@@ -753,6 +757,16 @@ impl HistoryPage {
         index: &'a ScanIndex,
         path: &Path,
     ) -> impl Iterator<Item = Option<&'a Path>> + Clone {
+        self.indexed_twin_keys(path).map(move |key| {
+            index
+                .traversal
+                .as_ref()?
+                .owning_scan_root(Path::new(key))
+                .map(PathBuf::as_path)
+        })
+    }
+
+    fn indexed_twin_keys<'a>(&'a self, path: &Path) -> impl Iterator<Item = &'a str> + Clone {
         self.twin_groups()
             .get()
             .and_then(|groups| {
@@ -761,13 +775,22 @@ impl HistoryPage {
             })
             .into_iter()
             .flatten()
-            .map(move |(key, _)| {
-                index
+            .map(|(key, _)| key.as_str())
+    }
+
+    /// A path twin in a folder that sends, present now as a regular file
+    /// under an admitted root. A vanished or unavailable twin grants nothing.
+    pub(super) fn sending_twin(&self, index: &ScanIndex, path: &Path) -> bool {
+        self.indexed_twin_keys(path).any(|key| {
+            !index.folder_stopped(Path::new(key))
+                && !index.unavailable(key)
+                && index
                     .traversal
-                    .as_ref()?
-                    .owning_scan_root(Path::new(key))
-                    .map(PathBuf::as_path)
-            })
+                    .as_ref()
+                    .and_then(|walk| walk.owning_scan_root(Path::new(key)))
+                    .is_some()
+                && std::fs::symlink_metadata(key).is_ok_and(|m| m.is_file())
+        })
     }
 
     /// Reserve this page's budget for one file. A file reserved earlier on
@@ -906,9 +929,27 @@ pub(super) struct HeldUploadTuple {
     pub(super) last_upload_body_witness: Option<String>,
     pub(super) file_snapshot_fingerprints: Option<BTreeSet<String>>,
     pub(super) confirmed_empty: bool,
+    /// A stopped Codex file keeps its whole committed entry.
+    pub(super) committed: Option<CommittedEntry>,
 }
 
-crate::heap_layout_bound::fields!(HeldUploadTuple; last_snapshot_fingerprint, last_upload_body_witness, file_snapshot_fingerprints, confirmed_empty);
+crate::heap_layout_bound::fields!(HeldUploadTuple; last_snapshot_fingerprint, last_upload_body_witness, file_snapshot_fingerprints, confirmed_empty, committed);
+
+/// A committed index entry, equal when its saved form is. The RAM-only EOF
+/// fragment is never carried.
+#[derive(Debug, Clone)]
+pub(super) struct CommittedEntry {
+    entry: Box<ScanIndexEntry>,
+}
+
+impl PartialEq for CommittedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(&*self.entry).ok() == serde_json::to_value(&*other.entry).ok()
+    }
+}
+impl Eq for CommittedEntry {}
+
+crate::heap_layout_bound::fields!(CommittedEntry; entry);
 
 /// One gated Claude history file of this cycle, keyed by its source file
 /// fingerprint.
@@ -1511,6 +1552,7 @@ impl ScanIndex {
                 last_upload_body_witness: entry.last_upload_body_witness.clone(),
                 file_snapshot_fingerprints: self.file_snapshot_fingerprints.get(&key).cloned(),
                 confirmed_empty: self.confirmed_empty_files.contains(&key),
+                committed: None,
             });
         let gated = self
             .claude_history_emission
@@ -1541,6 +1583,81 @@ impl ScanIndex {
         {
             gated.literal_denied = true;
             gated.permitted = false;
+        }
+    }
+
+    /// Hold every body of a session whose present contributors are all in
+    /// stopped folders, with its joined members, before account binding and
+    /// upload. Each file keeps its upload tuple as `committed` has it; a
+    /// Codex file keeps its whole committed entry. An earlier gate keeps its
+    /// own reason and tuple.
+    pub(crate) fn hold_folder_stopped_sessions(
+        &mut self,
+        source: SnapshotSource,
+        committed: &ScanIndex,
+        page: &crate::snapshot_roots::folders::Page,
+        snapshots: &[SnapshotItem],
+    ) {
+        let mut held: BTreeSet<&str> = snapshots
+            .iter()
+            .filter(|item| page.withholds(item))
+            .filter_map(|item| item.source_file_fingerprint.as_deref())
+            .chain(page.withheld_files())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let markers: BTreeSet<&String> = self
+            .files
+            .values()
+            .filter(|entry| held.contains(entry.source_file_fingerprint.as_str()))
+            .filter_map(|entry| entry.codex_joined_member_set.as_ref())
+            .collect();
+        held.extend(
+            self.files
+                .values()
+                .filter(|entry| {
+                    entry
+                        .codex_joined_member_set
+                        .as_ref()
+                        .is_some_and(|marker| markers.contains(marker))
+                })
+                .map(|entry| entry.source_file_fingerprint.as_str()),
+        );
+        let keys: Vec<(String, String)> = self
+            .files
+            .iter()
+            .filter(|(_, entry)| held.contains(entry.source_file_fingerprint.as_str()))
+            .map(|(key, entry)| (key.clone(), entry.source_file_fingerprint.clone()))
+            .collect();
+        for (key, fingerprint) in keys {
+            let previous = committed.files.get(&key).map(|entry| HeldUploadTuple {
+                last_snapshot_fingerprint: entry.last_snapshot_fingerprint.clone(),
+                last_upload_body_witness: entry.last_upload_body_witness.clone(),
+                file_snapshot_fingerprints: committed.file_snapshot_fingerprints.get(&key).cloned(),
+                confirmed_empty: committed.confirmed_empty_files.contains(&key),
+                committed: (source == SnapshotSource::Codex).then(|| CommittedEntry {
+                    entry: Box::new(ScanIndexEntry {
+                        codex_fragment: None,
+                        ..entry.clone()
+                    }),
+                }),
+            });
+            let gated = self
+                .claude_history_emission
+                .files
+                .entry(fingerprint)
+                .or_insert_with(|| GatedHistory {
+                    index_key: key,
+                    held: None,
+                    permitted: false,
+                    literal_denied: false,
+                    previous,
+                    local: BTreeSet::new(),
+                });
+            if gated.held.is_none() {
+                gated.held = Some(HistoryHold::FolderStopped);
+            }
         }
     }
 
@@ -1585,16 +1702,22 @@ impl ScanIndex {
         source: SnapshotSource,
         snapshots: &mut Vec<SnapshotItem>,
     ) -> usize {
-        if source != SnapshotSource::ClaudeCode {
+        let claude = source == SnapshotSource::ClaudeCode;
+        // Other sources hold only for a stopped folder.
+        if !claude && self.claude_history_emission.files.is_empty() {
             return 0;
         }
-        let guard = self.claude_literal_guard(snapshots);
+        let guard = if claude {
+            self.claude_literal_guard(snapshots)
+        } else {
+            claude_history_upgrade::LiteralGuard::Open
+        };
         if self.claude_history_emission.files.is_empty()
             && guard == claude_history_upgrade::LiteralGuard::Open
         {
             return 0;
         }
-        if claude_reemission_stop_latched() {
+        if claude && claude_reemission_stop_latched() {
             self.claude_history_emission.hold_permitted_for_latch();
         }
         let emission = &mut self.claude_history_emission;
@@ -1688,14 +1811,20 @@ impl ScanIndex {
             return false;
         };
         let key = index_key.to_owned();
+        let stopped = gated.held == Some(HistoryHold::FolderStopped);
+        let new_file = gated.previous.is_none();
+        let mut committed = None;
         let (last_snapshot_fingerprint, last_upload_body_witness, members, empty) =
             match gated.previous {
-                Some(previous) => (
-                    previous.last_snapshot_fingerprint,
-                    previous.last_upload_body_witness,
-                    previous.file_snapshot_fingerprints,
-                    previous.confirmed_empty,
-                ),
+                Some(previous) => {
+                    committed = previous.committed;
+                    (
+                        previous.last_snapshot_fingerprint,
+                        previous.last_upload_body_witness,
+                        previous.file_snapshot_fingerprints,
+                        previous.confirmed_empty,
+                    )
+                }
                 // The group names the local bodies, so the file is not an
                 // unknown outcome. Its exact membership is empty: none of
                 // these bodies passed upload policy or reached this
@@ -1710,8 +1839,34 @@ impl ScanIndex {
                 }
             };
         if let Some(entry) = self.files.get_mut(&key) {
-            entry.last_snapshot_fingerprint = last_snapshot_fingerprint;
-            entry.last_upload_body_witness = last_upload_body_witness;
+            match committed {
+                // Only the listing stamp and source identity are new. A
+                // replacement object brings its own opened stamps, and a
+                // newly sealed prefix keeps its tag.
+                Some(CommittedEntry { entry: committed }) => {
+                    let mut kept = *committed;
+                    kept.size_bytes = entry.size_bytes;
+                    kept.modified_unix_seconds = entry.modified_unix_seconds;
+                    kept.modified_unix_nanos = entry.modified_unix_nanos;
+                    kept.source_file_fingerprint =
+                        std::mem::take(&mut entry.source_file_fingerprint);
+                    if kept.opened_birth_nanos != entry.opened_birth_nanos {
+                        kept.opened_birth_nanos = entry.opened_birth_nanos;
+                        kept.opened_changed_nanos = entry.opened_changed_nanos;
+                    }
+                    kept.carry_prefix_provenance(entry);
+                    *entry = kept;
+                }
+                None => {
+                    entry.last_snapshot_fingerprint = last_snapshot_fingerprint;
+                    entry.last_upload_body_witness = last_upload_body_witness;
+                    // A never sent stopped file has no acceptance evidence.
+                    if stopped && new_file {
+                        entry.clear_codex_acceptance();
+                    }
+                }
+            }
+            entry.withheld |= stopped;
         }
         match members {
             Some(members) => {

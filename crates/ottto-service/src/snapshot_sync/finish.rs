@@ -1128,7 +1128,13 @@ pub(super) fn finish_sync_source(
     let LocalEvidence {
         mut backfill_succeeded,
         claude_authority_disposition,
-    } = fold_local_evidence(&env, &mut index, &mut scan_result, &mut upload_progress)?;
+    } = fold_local_evidence(
+        &env,
+        &mut index,
+        &committed_index,
+        &mut scan_result,
+        &mut upload_progress,
+    )?;
     if let Some(grant) = task_grant {
         let inputs = daemon.footprint_cwds.inputs();
         grant.offer(&inputs, support_dir, &scan_result.snapshots);
