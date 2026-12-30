@@ -858,7 +858,11 @@ impl ScanIndex {
                     self.quarantined_snapshot_fingerprints
                         .get(fingerprint)
                         .filter(|record| {
-                            record.disposition == SnapshotQuarantineDisposition::UnprovenTerminal
+                            matches!(
+                                record.disposition,
+                                SnapshotQuarantineDisposition::UnprovenTerminal
+                                    | SnapshotQuarantineDisposition::FolderStopped
+                            )
                         })
                         .and_then(|record| record.upload_body_witness.clone())
                 })

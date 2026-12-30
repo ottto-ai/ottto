@@ -683,6 +683,11 @@ impl SnapshotUploadProgress {
                     .get(fingerprint)
                     .is_some_and(|old| {
                         old.witness.item_wire_byte_limit < record.witness.item_wire_byte_limit
+                            // Start's retry outranks the stopped hold it replaced.
+                            || (old.disposition == SnapshotQuarantineDisposition::FolderStopped
+                                && record.disposition
+                                    == SnapshotQuarantineDisposition::RetryPending
+                                && old.upload_body_witness == record.upload_body_witness)
                     })
                 {
                     self.quarantined_fingerprints
@@ -852,6 +857,7 @@ impl SnapshotUploadProgress {
                 .get(fingerprint)
                 .is_some_and(|record| {
                     record.disposition != SnapshotQuarantineDisposition::SupersededTerminal
+                        && record.disposition != SnapshotQuarantineDisposition::FolderStopped
                         && record.upload_body_witness.as_deref()
                             == Some(refusal.body_witness.as_str())
                 });

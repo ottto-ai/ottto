@@ -1116,6 +1116,10 @@ pub(super) fn prepare_sync_source_inner(
         // advance. Existing generation CAS rejects overlapping stale writers.
         index.save(&index_path)?;
     }
+    // Start: what a stopped folder held is offered again, durable first.
+    if index.prepare_folder_start_reoffer(SNAPSHOT_QUARANTINE_RETRY_LIMIT_PER_CYCLE) {
+        index.save(&index_path)?;
+    }
     let admission_reoffer_pending =
         index.snapshot_admission_reoffer_pending_for_scan(source, receipt_window_days);
     // Due exact refusal re-offers are reserved from the loaded, committed

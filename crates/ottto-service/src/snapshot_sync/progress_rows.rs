@@ -475,7 +475,10 @@ impl SnapshotUploadProgress {
             || !self.accepted_body_witnesses.is_empty()
             || !self.accepted_cache_states.is_empty()
             || !self.accepted_cache_heads.is_empty()
-            || !self.quarantined_fingerprints.is_empty()
+            || self
+                .quarantined_fingerprints
+                .values()
+                .any(|record| record.disposition != SnapshotQuarantineDisposition::FolderStopped)
             || !self.permanent_rejections.is_empty()
     }
 

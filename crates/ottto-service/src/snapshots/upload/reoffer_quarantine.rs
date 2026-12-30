@@ -107,6 +107,7 @@ impl ScanIndex {
                     && !self.accepted_snapshot_fingerprints.contains(*fingerprint)
                     && record.witness.item_wire_byte_limit < MAX_SNAPSHOT_ITEM_WIRE_BYTES
                     && record.disposition != SnapshotQuarantineDisposition::SupersededTerminal
+                    && record.disposition != SnapshotQuarantineDisposition::FolderStopped
             })
             .take(limit)
             .map(|(fingerprint, _)| fingerprint.clone())
@@ -131,6 +132,54 @@ impl ScanIndex {
             }) {
                 self.traversal = None;
             }
+            self.mark_bounded_sweep_unsettled_by(UnsettledUploadCause::AdmissionReoffer);
+        }
+        !selected.is_empty()
+    }
+
+    /// Start: a stopped hold whose body a file outside every stopped folder
+    /// now carries is offered again through the ordinary retry path. Zero
+    /// deadline retries already pending count against the same `limit`.
+    pub(crate) fn prepare_folder_start_reoffer(&mut self, limit: usize) -> bool {
+        let records = &self.quarantined_snapshot_fingerprints;
+        if !records
+            .values()
+            .any(|record| record.disposition == SnapshotQuarantineDisposition::FolderStopped)
+        {
+            return false;
+        }
+        let pending = records
+            .values()
+            .filter(|record| {
+                record.disposition == SnapshotQuarantineDisposition::RetryPending
+                    && record.retry_after_unix_seconds == 0
+            })
+            .count();
+        let sending = self
+            .file_snapshot_fingerprints
+            .iter()
+            .filter(|(key, _)| !self.admission.stops(std::path::Path::new(key.as_str())))
+            .flat_map(|(_, fingerprints)| fingerprints)
+            .collect::<BTreeSet<_>>();
+        let selected = records
+            .iter()
+            .filter(|(fingerprint, record)| {
+                record.disposition == SnapshotQuarantineDisposition::FolderStopped
+                    && sending.contains(fingerprint)
+            })
+            .take(limit.saturating_sub(pending))
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .collect::<Vec<_>>();
+        for fingerprint in &selected {
+            let record = self
+                .quarantined_snapshot_fingerprints
+                .get_mut(fingerprint)
+                .unwrap();
+            record.retry_after_unix_seconds = 0;
+            record.failed_reconstruction_count = 0;
+            record.disposition = SnapshotQuarantineDisposition::RetryPending;
+        }
+        if !selected.is_empty() {
             self.mark_bounded_sweep_unsettled_by(UnsettledUploadCause::AdmissionReoffer);
         }
         !selected.is_empty()
@@ -249,9 +298,16 @@ impl ScanIndex {
         // selects one owning file, never every duplicate incidence.
         for (key, fingerprints) in &self.file_snapshot_fingerprints {
             for fingerprint in fingerprints.intersection(&leases) {
-                self.terminal_contract_retries
+                let owner = self
+                    .terminal_contract_retries
                     .entry(fingerprint.clone())
                     .or_insert_with(|| key.clone());
+                // Prefer an owning file outside a stopped folder.
+                if self.admission.stops(std::path::Path::new(owner.as_str()))
+                    && !self.admission.stops(std::path::Path::new(key.as_str()))
+                {
+                    owner.clone_from(key);
+                }
             }
         }
         // Use the same revalidated candidate admission as exact refusal re-offers.
