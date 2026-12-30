@@ -78,9 +78,9 @@ fn session_rows(source: SnapshotSource, session: &str, requests: u64) -> Vec<Val
     for n in 1..=requests {
         rows.push(
             json!({"timestamp":format!("2026-11-01T07:0{n}:00Z"),"type":"assistant",
-            "sessionId":session,"requestId":format!("req_{n}"),"cwd":"/synthetic/workspace",
-            "message":{"id":format!("m{n}"),"model":"claude-haiku-4-5",
-                "usage":{"input_tokens":10 * n,"output_tokens":n}}}),
+            "sessionId":session,"requestId":format!("req_{session}_{n}"),
+            "cwd":"/synthetic/workspace","message":{"id":format!("msg_{session}_{n}"),
+                "model":"claude-haiku-4-5","usage":{"input_tokens":10 * n,"output_tokens":n}}}),
         );
     }
     rows
@@ -114,7 +114,26 @@ fn write_session(source: SnapshotSource, tree: &Path, requests: u64) {
     write_rows_at(&tree.join("b.jsonl"), &second);
 }
 
-fn route(cycle: &Cycle, source: SnapshotSource, server: &OracleServer) -> transition::RouteResult {
+/// The cycle's route. A joined Codex group can finalize a member item it
+/// does not send; the route keeps the items that reached the wire.
+fn route(
+    cycle: &mut Cycle,
+    source: SnapshotSource,
+    server: &OracleServer,
+) -> transition::RouteResult {
+    if source == SnapshotSource::Codex {
+        let wire = cycle
+            .batches
+            .iter()
+            .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap())
+            .collect::<Vec<_>>();
+        let sent = |item: &SnapshotItem| {
+            wire.iter()
+                .flat_map(|batch| batch["snapshots"].as_array().unwrap())
+                .any(|body| body["snapshot_fingerprint"] == item.snapshot_fingerprint)
+        };
+        cycle.finalized.retain(sent);
+    }
     let mut route = emitted_route(cycle, source, server);
     if source == SnapshotSource::Codex {
         route.codex_evidence = transition::codex_evidence_of_items(&cycle.index, &cycle.finalized);
@@ -176,10 +195,10 @@ fn cold_route(home: &OracleHome, folders: &[&str]) -> transition::RouteResult {
         let folder = home.fixture.base.join(name);
         register(&control.support, &control.fixture.home, source, &folder);
     }
-    let cold = control.cycle(&server, &recording);
+    let mut cold = control.cycle(&server, &recording);
     assert!(cold.finish.is_ok(), "{:?}", cold.finish);
     assert_durable(&cold);
-    route(&cold, source, &server)
+    route(&mut cold, source, &server)
 }
 
 /// Row 1. A session sent and accepted grows while its only folder is
@@ -196,7 +215,7 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     }
     let tree = add_folder(&home, "stoppable");
     write_session(source, &tree, 2);
-    let sent = home.cycle(&server, &recording);
+    let mut sent = home.cycle(&server, &recording);
     assert!(sent.finish.is_ok(), "{:?}", sent.finish);
     let members = if source == SnapshotSource::Codex {
         2
@@ -205,7 +224,7 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     };
     assert_eq!(sent.finalized.len(), members);
     assert_durable(&sent);
-    let prior = route(&sent, source, &server);
+    let prior = route(&mut sent, source, &server);
     set_stopped(&home, "stoppable", true);
     let placement = server.placement.lock().unwrap().clone();
     write_session(source, &tree, 3);
@@ -221,15 +240,8 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     assert_eq!(started.batches.len(), 1);
     assert!(!started.finalized.is_empty());
     assert_durable(&started);
-    // A joined group's unchanged member is finalized again but not sent:
-    // the server already has that exact body.
-    let accepted = |item: &SnapshotItem| {
-        let same = |old: &SnapshotItem| old.snapshot_fingerprint == item.snapshot_fingerprint;
-        sent.finalized.iter().any(same)
-    };
-    started.finalized.retain(|item| !accepted(item));
     assert_eq!(stopped_holds(&started), 0);
-    let started_route = route(&started, source, &server);
+    let started_route = route(&mut started, source, &server);
     assert_quiet(&mut home, &server, &recording);
     let cold = cold_route(&home, &["stoppable"]);
     transition::money_oracle::assert_equivalent(&cold, &started_route);
