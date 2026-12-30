@@ -11,8 +11,8 @@ use super::{SnapshotBatchRequest, SnapshotItem, SnapshotItemWire, SnapshotSource
 use crate::snapshots::{
     row_key_from_model_usage, usage_totals_equal, usage_totals_from_item,
     usage_totals_from_model_usage, usage_totals_has_usage, RowKey, UsageTotals,
-    MAX_COMPACTION_TIMESTAMPS, MAX_MODEL_USAGE_ROWS, MAX_SEMANTIC_ENVELOPE_BYTES,
-    MAX_SNAPSHOT_BATCH_WIRE_BYTES, MAX_SNAPSHOT_ITEM_WIRE_BYTES, SNAPSHOT_SCHEMA_VERSION,
+    MAX_COMPACTION_TIMESTAMPS, MAX_SEMANTIC_ENVELOPE_BYTES, MAX_SNAPSHOT_BATCH_WIRE_BYTES,
+    MAX_SNAPSHOT_ITEM_WIRE_BYTES, SNAPSHOT_SCHEMA_VERSION,
 };
 
 pub fn validate_snapshot_batch_request(
@@ -118,11 +118,6 @@ pub(in crate::snapshots) fn validate_snapshot_item(
     index: usize,
     item: &SnapshotItem,
 ) -> Result<(), String> {
-    if item.model_usage.len() > MAX_MODEL_USAGE_ROWS {
-        return Err(format!(
-            "snapshot[{index}] has more than {MAX_MODEL_USAGE_ROWS} model_usage rows"
-        ));
-    }
     if item.compaction_timestamps.len() > MAX_COMPACTION_TIMESTAMPS {
         return Err(format!(
             "snapshot[{index}] has more than {MAX_COMPACTION_TIMESTAMPS} compaction_timestamps"
@@ -159,11 +154,6 @@ pub(in crate::snapshots) fn validate_snapshot_item(
     let mut bucket_totals = UsageTotals::default();
     let mut bucket_rows: BTreeMap<RowKey, UsageTotals> = BTreeMap::new();
     for (bucket_index, bucket) in item.usage_buckets.iter().enumerate() {
-        if bucket.model_usage.len() > MAX_MODEL_USAGE_ROWS {
-            return Err(format!(
-                "snapshot[{index}].usage_buckets[{bucket_index}] has more than {MAX_MODEL_USAGE_ROWS} model_usage rows"
-            ));
-        }
         if bucket.model_usage.is_empty() {
             return Err(format!(
                 "snapshot[{index}].usage_buckets[{bucket_index}] has no model_usage rows"

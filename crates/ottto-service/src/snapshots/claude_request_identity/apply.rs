@@ -7,7 +7,7 @@ use super::{
     record_refusal_causes, reproduces, row_costs, row_identity, strip, wire_grouping, Amounts,
     AuthorityKey, CapMeasurement, Grouping, Ineligible, OverCap, RowIdentity, Tagged, COLLECTOR,
     COST_MISSING_COLLAPSE, MAX_AUTHORITY_KEYS, MAX_EVIDENCE_ENTRIES, MAX_ITEM_BYTES,
-    MAX_PARTS_PER_ROW, MAX_ROWS, OVER_CAP_STRIP, REFUSAL_CAUSES,
+    MAX_PARTS_PER_ROW, OVER_CAP_STRIP, REFUSAL_CAUSES,
 };
 #[cfg(test)]
 use super::{bucket_row_count, cycle_contract, effective_item_cap, AcceptedBuckets, Contribution};
@@ -263,14 +263,6 @@ pub(super) fn apply_grouped_with_accepted(
     if total_parts > max_parts_per_item(max_item_bytes) {
         over_cap.insert(OverCap::PartsPerItem);
     }
-    if item.model_usage.len() > MAX_ROWS
-        || item
-            .usage_buckets
-            .iter()
-            .any(|bucket| bucket.model_usage.len() > MAX_ROWS)
-    {
-        over_cap.insert(OverCap::Rows);
-    }
 
     let lost = item
         .usage_buckets
@@ -366,7 +358,7 @@ pub(super) fn apply_grouped_with_accepted(
         over_cap.insert(OverCap::Bytes);
     }
     // All cap reasons share one exit after display shedding: bytes, authority
-    // keys, parts, rows and evidence entries preserve the same owed custody.
+    // keys, parts and evidence entries preserve the same owed custody.
     if (max_item_bytes > MAX_ITEM_BYTES || grouping.hold_over_cap) && !over_cap.is_empty() {
         over_cap.insert(OverCap::IdentityHeld);
         crate::local_resource_diagnostics::claude_identity_over_cap(
@@ -375,7 +367,7 @@ pub(super) fn apply_grouped_with_accepted(
             components.as_ref(),
         );
         // Local explanation only: an account-limit hold never uploads, so the
-        // app can say why. Other holds (rows, bytes) keep their reason.
+        // app can say why. Other holds keep their reason.
         if over_cap.contains(&OverCap::AuthorityKeys)
             || over_cap.contains(&OverCap::EvidenceEntries)
         {

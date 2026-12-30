@@ -507,8 +507,7 @@ fn fits_caps(
 
 /// Pure allocation over current proof; mutates only the supplied output body.
 /// Full-item serialization happens once for the untagged baseline and once
-/// for the finished body. Each bucket changes at most MAX_ROWS top rows; no
-/// per-bucket serialization traverses the growing session.
+/// for the finished body. Per-bucket serialization covers only changed rows.
 pub(super) fn select(
     item: &mut SnapshotItem,
     grouping: &Grouping,
@@ -594,14 +593,6 @@ pub(super) fn select(
         item.provenance.collector = cycle_contract(true).to_owned();
     }
     let base_bytes = grouping.item_bytes(item);
-    if item.model_usage.len() > MAX_ROWS
-        || item
-            .usage_buckets
-            .iter()
-            .any(|bucket| bucket.model_usage.len() > MAX_ROWS)
-    {
-        return None;
-    }
     let mut kept = vec![false; item.usage_buckets.len()];
     let mut bucket_identities = item
         .usage_buckets
