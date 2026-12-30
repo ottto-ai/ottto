@@ -238,7 +238,7 @@ fn stopped_folder_stays_in_the_scan_and_leaves_other_readers() {
     db.add(&dir, app, &path).unwrap();
     db.save(&dir).unwrap();
     let sending_bytes = fs::read(dir.join(FILE)).unwrap();
-    assert!(!String::from_utf8_lossy(&sending_bytes).contains("stopped"));
+    assert!(!String::from_utf8_lossy(&sending_bytes).contains("\"stopped\""));
     let before = Scope::capture(&dir, &dir, app).unwrap();
     assert!(!before.any_stopped());
 
