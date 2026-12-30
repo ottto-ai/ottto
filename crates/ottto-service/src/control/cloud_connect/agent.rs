@@ -1,5 +1,5 @@
 //! CLI requests use the setup-run token, but only the app can sign a write.
-use super::queue::unix_now;
+use super::queue::{unix_now, ConfirmState, SignQueue, CONFIRM_OFFER_SECONDS};
 use super::server::{
     approval_audience, claim_origin_pair, paired_connect_url, set_connect_url, BoundRun,
     DeviceChallenge, ServerError, SetupRunServer,
@@ -150,8 +150,70 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             let run = server.bound_run().map_err(server_failure)?;
             server.cancel(&run, &attempt_id, deadline(timeout_ms))
         }
+        Command::CloudConnectConfirmMac { confirm_id } => {
+            let run = server.bound_run().map_err(server_failure)?;
+            let scope = confirm_scope(&run.organization_id);
+            let id = match confirm_id {
+                Some(id) => id,
+                None => {
+                    let until = unix_now() + CONFIRM_OFFER_SECONDS;
+                    let id = queue_sign_request(SignKind::ConfirmMac, Vec::new(), until)
+                        .map_err(queue_failure)?;
+                    format!("{id}@{scope}")
+                }
+            };
+            confirm_reply(sign_queue(), &id, &scope)
+        }
         _ => unreachable!("only cloud connect control commands are dispatched here"),
     }
+}
+
+/// What a waiting command's id holds for: this workspace and this run of the service, whose queue
+/// counts its requests from one again after a restart.
+fn confirm_scope(organization_id: &str) -> String {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let run = RUN.get_or_init(|| getrandom::u64().unwrap_or_else(|_| std::process::id().into()));
+    format!("{organization_id}/{run:016x}")
+}
+
+/// What the command waiting for a person learns. It never carries a code, a link or a key. An id
+/// from another workspace or an earlier run of the service is over: it never reads another
+/// request's answer.
+pub(super) fn confirm_reply(
+    queue: &SignQueue,
+    confirm_id: &str,
+    scope: &str,
+) -> Result<Value, Failure> {
+    let state = match confirm_id.split_once('@') {
+        Some((id, asked_in)) if asked_in == scope => queue.confirm_state(id),
+        _ => ConfirmState::Stopped,
+    };
+    if state == ConfirmState::AppUnavailable {
+        let mut failure = app_unavailable();
+        // An app from before this request is open and never takes it.
+        failure.message =
+            "Open the Ottto app, or update it if it is open, and run the command again.".into();
+        return Err(failure);
+    }
+    Ok(json!({"confirm_id": confirm_id, "state": state}))
+}
+
+fn app_unavailable() -> Failure {
+    Failure::new(
+        "mac_app_unavailable",
+        "Open the Ottto app and run the command again.",
+        "open_app",
+    )
+}
+
+fn app_key_missing() -> Failure {
+    let mut error = Failure::new(
+        "keys_not_enrolled",
+        "The Ottto app has no key for this Mac.",
+        "set_up_on_mac",
+    );
+    error.reason = Some("app_key_missing".into());
+    error
 }
 
 fn deadline(ms: u64) -> Instant {
@@ -398,17 +460,18 @@ impl SetupRunServer<'_> {
             let wait = remaining(deadline)?.min(SIGN_WAIT);
             let queued = queue_sign_request(SignKind::DeviceProof, payload, checked.expires_at)
                 .map_err(queue_failure)?;
-            let Some(SignOutcome::Signed(signature)) = sign_queue().wait(
+            let answer = sign_queue().wait(
                 &queued,
                 wait.min(deadline.saturating_duration_since(Instant::now())),
-            ) else {
-                sign_queue().cancel(&queued);
-                remaining(deadline)?;
-                return Err(Failure::new(
-                    "mac_app_unavailable",
-                    "Open the Ottto app and run the command again.",
-                    "open_app",
-                ));
+            );
+            let signature = match answer {
+                Some(SignOutcome::Signed(signature)) => signature,
+                Some(SignOutcome::NoKey) => return Err(app_key_missing()),
+                _ => {
+                    sign_queue().cancel(&queued);
+                    remaining(deadline)?;
+                    return Err(app_unavailable());
+                }
             };
             let result = self.agent_call(
                 Some(run),
@@ -589,6 +652,8 @@ impl SetupRunServer<'_> {
                         }
                     }
                     Some(SignOutcome::Superseded | SignOutcome::Expired) => return Ok(attempt),
+                    // The queue takes none of these for an approval.
+                    Some(SignOutcome::NoKey | SignOutcome::Confirmed | SignOutcome::Stopped) => {}
                     None => {
                         attempt["local_approval"] = json!({"where": "mac", "browser_url": browser_url, "approval_id": approval_id});
                         return Ok(attempt);

@@ -37,7 +37,8 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         | Command::CloudConnectEnsure { .. }
         | Command::CloudConnectSubmit { .. }
         | Command::CloudConnectPoll { .. }
-        | Command::CloudConnectCancel { .. } => (Access::LocalCli, false),
+        | Command::CloudConnectCancel { .. }
+        | Command::CloudConnectConfirmMac { .. } => (Access::LocalCli, false),
         Command::AgentStatusCached { .. } => (Access::LocalNoPoisonCheck, false),
         Command::UpdateCheck => (Access::Public, false),
         // Admission does nothing for these two: their handlers' backend-token,

@@ -51,7 +51,15 @@ fn status(
     if status.get("approval_kinds").is_none() {
         return Err(super::service_outdated());
     }
-    check_features(&status)?;
+    check_features(&status).map_err(|mut error| {
+        if error.code == "keys_not_enrolled" {
+            // The app opens its check of this Mac only for AWS.
+            error.message =
+                "This Mac is not confirmed for cloud connect. Connect Google Vertex AI on the Ottto website.".into();
+            error.next_action = "use_web".into();
+        }
+        error
+    })?;
     Ok(status)
 }
 

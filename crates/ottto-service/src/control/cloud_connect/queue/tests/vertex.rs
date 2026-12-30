@@ -1,5 +1,5 @@
 //! Exercise dispatch with a listening signer but no connected app.
-use super::{Instant, APPROVAL_TAKE_TIMEOUT};
+use super::{Instant, TAKE_TIMEOUT};
 use crate::control::cloud_connect::{
     dispatch_agent, sign_queue, signer_listening, wire, SignOutcome,
 };
@@ -138,7 +138,7 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
         let mut state = sign_queue().lock();
         assert!(state.last_wake.is_some());
         state.last_wake = None;
-        state.requests[0].queued_at = Instant::now() - APPROVAL_TAKE_TIMEOUT;
+        state.requests[0].queued_at = Instant::now() - TAKE_TIMEOUT;
         state.requests[0].id.clone()
     };
     assert_eq!(poll()["cloud_error"]["code"], "mac_app_required");

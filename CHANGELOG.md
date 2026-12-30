@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Connecting AWS from a coding agent no longer needs a setting turned on first. On a Mac that is not confirmed yet, the Ottto app asks you to confirm it once in your browser, and the agent's command then carries on. You still approve every connection.
 - Redaction of error text covers paths on other disks (`/Volumes/`) and paths with spaces. It can also hide the words after such a path on the same line. In uploaded status reports, a message with a path on another disk is replaced as a whole.
 - Codex: a message from another thread that opens a session counts as an agent's message, and the session's start is divided into its parts. Tokens and costs stay the same.
 - Codex: every command and connector call that ran inside one result counts as a call of its own, also when it ended after the result came back. Tokens and costs stay the same.
