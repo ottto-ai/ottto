@@ -58,7 +58,7 @@ Review tier: `official`
 
 ## Upload Boundaries
 
-- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
+- Do not upload anything outside the categories in [`docs/privacy.md`](../../../docs/privacy.md).
 - Do not upload OAuth access tokens, ID tokens, refresh tokens, cookies, account pages, or raw provider responses.
 - Do not upload raw reset-bank source payloads. Emit only normalized counts, names, units, freshness, and timestamps. If no explicit reset-bank count is available, omit the reset-bank credit balance instead of inferring it from rate-limit windows or ChatGPT credits.
 - Preserve selector context v1 names such as `service_tier`, `batch_mode`, `billing_channel`, `auth_mode`, and `gateway_provider`.

@@ -29,5 +29,5 @@ Review tier: `official`
 
 ## Upload Boundaries
 
-- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
+- Do not upload anything outside the categories in [`docs/privacy.md`](../../../docs/privacy.md).
 - Use `gateway_provider` only for gateway/proxy/broker evidence.

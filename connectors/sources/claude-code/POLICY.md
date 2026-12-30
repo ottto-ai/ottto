@@ -39,5 +39,5 @@ Review tier: `official`
 
 ## Upload Boundaries
 
-- Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
+- Do not upload anything outside the categories in [`docs/privacy.md`](../../../docs/privacy.md).
 - Keep Claude selector context names stable, especially `speed`, `speed_mode`, `service_tier`, `batch_mode`, and residency selectors.

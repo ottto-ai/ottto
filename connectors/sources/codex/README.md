@@ -35,7 +35,7 @@ Collectors:
   the server's collector bindings retire it. It never read prompt, instruction,
   response, or tool output, and never uploaded raw content.
 
-Do not upload anything that [`docs/privacy.md`](../../../docs/privacy.md) does not list.
+Do not upload anything outside the categories in [`docs/privacy.md`](../../../docs/privacy.md).
 
 See [`docs/codex-accounts.md`](../../../docs/codex-accounts.md) for the additive
 default/durable connection contract and exact composite deduplication rules.
