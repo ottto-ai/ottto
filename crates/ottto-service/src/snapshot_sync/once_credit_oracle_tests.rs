@@ -4749,6 +4749,11 @@ mod finish_outcome_tests {
     include!("tests/finish_outcome_tests.rs");
 }
 
+// Stopped folders: held while stopped, sent once on Start.
+mod stopped_folder_oracle_tests {
+    include!("tests/stopped_folder_oracle_tests.rs");
+}
+
 // Cache contracts, refusal witnesses and the replacement marker, per source.
 mod tests {
     mod account_start_sessions;
