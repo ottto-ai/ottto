@@ -586,8 +586,7 @@ def check_privacy_docs_contracts() -> None:
             "- Source code, file contents and diffs, apart from what is listed above\n"
             "- Model responses, and the output of tools and commands in your sessions\n"
             "- Prompt text beyond the first words covered by Names and text\n"
-            "- Credentials and other secrets, such as API keys, sign-in tokens, passwords and\n"
-            "  browser cookies",
+            "- Saved credentials, such as API keys, sign-in tokens, passwords and browser cookies",
             "privacy docs must prohibit uploading raw private local data",
         ),
         (
