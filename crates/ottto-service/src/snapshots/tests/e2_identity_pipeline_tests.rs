@@ -1412,6 +1412,7 @@ fn e2_bound_trace_page(
             last_upload_body_witness: Some("owed-witness".into()),
             file_snapshot_fingerprints: Some(BTreeSet::from(["owed-member".into()])),
             confirmed_empty: false,
+            committed: None,
         };
         index.claude_history_emission.files.clear();
         for item in &scan.snapshots {

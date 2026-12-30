@@ -106,6 +106,15 @@ impl ScanIndex {
                 Some(CandidateParseReason::SourceChanged),
             );
         }
+        // A file read in full while its folder is stopped, unchanged since,
+        // owes no delivery-only work until a folder sends.
+        if entry.withheld
+            && self.folder_stopped(&candidate.path)
+            && entry.size_bytes == candidate.size_bytes
+            && entry.source_file_fingerprint == candidate.source_file_fingerprint
+        {
+            return (CandidateDecision::Skip, None);
+        }
         // A locally held Claude family above keeps its existing bounded retry
         // gate. Otherwise a projection change selects even an unchanged v2
         // file under an already admitted context, independently of parser age.
@@ -279,6 +288,12 @@ impl ScanIndex {
             (
                 CandidateDecision::Parse,
                 Some(CandidateParseReason::SourceChanged),
+            )
+        } else if self.resume_due(&candidate.path) {
+            // Its session is owed once a folder sends.
+            (
+                CandidateDecision::Parse,
+                Some(CandidateParseReason::Rearmed),
             )
         } else {
             (CandidateDecision::Skip, None)

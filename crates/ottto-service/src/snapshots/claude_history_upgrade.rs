@@ -1813,10 +1813,16 @@ impl ScanIndex {
         let key = index_key.to_owned();
         let stopped = gated.held == Some(HistoryHold::FolderStopped);
         let new_file = gated.previous.is_none();
+        // A stopped file with no prior group (new, or after a replay) takes
+        // its local group too, so it is not selected again on every walk.
+        let grouped = gated
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.last_snapshot_fingerprint.is_some());
         let mut committed = None;
         let (last_snapshot_fingerprint, last_upload_body_witness, members, empty) =
             match gated.previous {
-                Some(previous) => {
+                Some(previous) if grouped || !stopped => {
                     committed = previous.committed;
                     (
                         previous.last_snapshot_fingerprint,
@@ -1831,11 +1837,18 @@ impl ScanIndex {
                 // destination, so the source manifest does not advertise
                 // them, and a partial checkpoint keeps the entry (nothing
                 // in it awaits acceptance).
-                None => {
+                previous => {
+                    // Bodies a replay kept for a marked file stay its members.
+                    let (kept, members) = previous
+                        .map(|previous| (previous.committed, previous.file_snapshot_fingerprints))
+                        .unwrap_or_default();
+                    committed = kept;
                     let group = (!gated.local.is_empty())
                         .then(|| snapshot_file_entity_set_hex(&gated.local));
-                    let empty = gated.local.is_empty();
-                    (group, None, (!empty).then(BTreeSet::new), empty)
+                    let empty =
+                        gated.local.is_empty() && members.as_ref().is_none_or(BTreeSet::is_empty);
+                    let members = members.or_else(|| (!empty).then(BTreeSet::new));
+                    (group, None, members, empty)
                 }
             };
         if let Some(entry) = self.files.get_mut(&key) {
@@ -1857,15 +1870,12 @@ impl ScanIndex {
                     kept.carry_prefix_provenance(entry);
                     *entry = kept;
                 }
-                None => {
-                    entry.last_snapshot_fingerprint = last_snapshot_fingerprint;
-                    entry.last_upload_body_witness = last_upload_body_witness;
-                    // A never sent stopped file has no acceptance evidence.
-                    if stopped && new_file {
-                        entry.clear_codex_acceptance();
-                    }
-                }
+                // A never sent stopped file has no acceptance evidence.
+                None if stopped && new_file => entry.clear_codex_acceptance(),
+                None => {}
             }
+            entry.last_snapshot_fingerprint = last_snapshot_fingerprint;
+            entry.last_upload_body_witness = last_upload_body_witness;
             entry.withheld |= stopped;
         }
         match members {

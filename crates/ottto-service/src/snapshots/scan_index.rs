@@ -839,6 +839,10 @@ impl ScanIndex {
             if self.claude_account_deferred_holds.contains_key(&key) {
                 return true;
             }
+            // Read in full and kept while its folder is stopped.
+            if self.folder_stopped(path) && self.files.get(&key).is_some_and(|e| e.withheld) {
+                return true;
+            }
             let Some(body) = self
                 .files
                 .get(&key)

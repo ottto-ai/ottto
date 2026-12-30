@@ -508,6 +508,7 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
                 } else if indexed {
                     stamp_matches
                         && !index.owes_verification(&path)
+                        && !index.resume_due(&path)
                         && !(source == SnapshotSource::ClaudeCode
                             && index.claude_history_relist_owed(&path))
                 } else {

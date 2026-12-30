@@ -1091,7 +1091,9 @@ impl ScanIndex {
         path: &Path,
         metadata: &fs::Metadata,
     ) -> bool {
-        self.listing_stamp_matches(path, metadata) && !self.owes_verification(path)
+        self.listing_stamp_matches(path, metadata)
+            && !self.owes_verification(path)
+            && !self.resume_due(path)
     }
 
     /// The shared discovery obligation (`sampled_audit::path_requires_verification`).
