@@ -114,8 +114,9 @@ fn write_session(source: SnapshotSource, tree: &Path, requests: u64) {
     write_rows_at(&tree.join("b.jsonl"), &second);
 }
 
-/// The cycle's route. A joined Codex group can finalize a member item it
-/// does not send; the route keeps the items that reached the wire.
+/// The cycle's route. A joined Codex group can finalize a member item twice
+/// or without sending it; the route keeps each item that reached the wire
+/// once.
 fn route(
     cycle: &mut Cycle,
     source: SnapshotSource,
@@ -132,7 +133,9 @@ fn route(
                 .flat_map(|batch| batch["snapshots"].as_array().unwrap())
                 .any(|body| body["snapshot_fingerprint"] == item.snapshot_fingerprint)
         };
-        cycle.finalized.retain(sent);
+        let mut kept = BTreeSet::new();
+        let mut once = |item: &SnapshotItem| kept.insert(item.snapshot_fingerprint.clone());
+        cycle.finalized.retain(|item| sent(item) && once(item));
     }
     let mut route = emitted_route(cycle, source, server);
     if source == SnapshotSource::Codex {
@@ -319,7 +322,10 @@ fn shared_session(stop: bool) -> Vec<Value> {
         pass(&mut home, &mut counts);
         assert_eq!(count(OTHER), 2);
         counts.truncate(3);
-        assert_quiet(&mut home, &server, &recording);
+        // Two path twins: the restart reads both anchors, so no exact window.
+        let placement = server.placement.lock().unwrap().clone();
+        home.restart();
+        assert_holds(&home.cycle(&server, &recording), &server, &placement);
     }
     counts
 }
