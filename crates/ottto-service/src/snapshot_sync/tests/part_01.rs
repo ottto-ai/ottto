@@ -199,6 +199,7 @@ pub(in crate::snapshot_sync) fn pending_head_index_item() -> (ScanIndex, Snapsho
             opened_changed_nanos: 0,
             opened_birth_nanos: 0,
             upload_context_receipt: None,
+            withheld: false,
         },
     );
     index.file_snapshot_fingerprints.insert(

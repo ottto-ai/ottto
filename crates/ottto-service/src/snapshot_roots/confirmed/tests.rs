@@ -11,6 +11,7 @@ pub(crate) fn change_roster(support: &Path, source: SnapshotSource) {
         path: support.join("removed"),
         device: 1,
         inode: 1,
+        stopped: false,
     });
     registry.save(support).unwrap();
 }

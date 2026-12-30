@@ -9,8 +9,10 @@ pub(crate) struct Admission {
     pub(in crate::snapshots) unavailable: Vec<PathBuf>,
     incomplete: bool,
     legacy: Option<usize>,
+    /// Readable trees of stopped registrations, for this pass only.
+    stopped: Vec<PathBuf>,
 }
-crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy);
+crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy,stopped);
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -60,6 +62,7 @@ impl ScanIndex {
         if scope.registered_source {
             admission.legacy = Some(roots.len());
             scope.append(roots);
+            admission.stopped = scope.stopped_trees().cloned().collect();
             for (tree, invalid) in scope.unavailable_trees() {
                 // A running process can independently admit the same home.
                 if roots.contains(&tree) {
@@ -89,6 +92,17 @@ impl ScanIndex {
     }
     pub(crate) fn unavailable(&self, key: &str) -> bool {
         self.admission.excluded(Path::new(key))
+    }
+    /// Whether this pass has a stopped folder. Without one every folder sends.
+    pub(crate) fn any_folder_stopped(&self) -> bool {
+        !self.admission.stopped.is_empty()
+    }
+    /// Whether this path is in a stopped folder's tree.
+    pub(crate) fn folder_stopped(&self, path: &Path) -> bool {
+        self.admission
+            .stopped
+            .iter()
+            .any(|tree| path.starts_with(tree))
     }
 }
 #[cfg(test)]

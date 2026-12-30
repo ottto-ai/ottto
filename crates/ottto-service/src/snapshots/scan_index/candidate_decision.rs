@@ -339,6 +339,7 @@ impl ScanIndex {
             opened_birth_nanos: candidate.fingerprint_birth_nanos,
             codex_sent_counts: old.and_then(|entry| entry.codex_sent_counts.clone()),
             upload_context_receipt: old.and_then(|entry| entry.upload_context_receipt.clone()),
+            withheld: old.is_some_and(|entry| entry.withheld),
         }
     }
 

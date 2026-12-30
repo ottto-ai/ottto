@@ -2279,6 +2279,7 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
                 opened_changed_nanos: 0,
                 opened_birth_nanos: 0,
                 upload_context_receipt: None,
+                withheld: false,
             },
         )]),
         file_snapshot_fingerprints: SharedMap::from([(
@@ -19811,6 +19812,7 @@ fn session_owner_binding_survives_login_switch_and_missing_evidence() {
             opened_changed_nanos: 0,
             opened_birth_nanos: 0,
             upload_context_receipt: None,
+            withheld: false,
         },
     );
     let a = binding(&home_a, "account-a");
@@ -21750,6 +21752,7 @@ pub(super) fn manifest_index_entry(fingerprint: Option<&str>) -> ScanIndexEntry 
         opened_changed_nanos: 0,
         opened_birth_nanos: 0,
         upload_context_receipt: None,
+        withheld: false,
     }
 }
 
@@ -22629,6 +22632,7 @@ fn snapshot_manifest_v2_uses_semantic_half_open_window_not_file_mtime() {
             opened_changed_nanos: 0,
             opened_birth_nanos: 0,
             upload_context_receipt: None,
+            withheld: false,
         },
     );
     let manifest = index
