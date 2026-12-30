@@ -108,11 +108,6 @@ pub struct ScanIndexEntry {
     /// Local-only exact current-context acceptance. Appended for old readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upload_context_receipt: Option<upload_context_receipt::Receipt>,
-    /// Read completely while every present contributor of its session was in
-    /// a stopped folder: kept, not sent, and owed once a folder sends again.
-    /// Cleared by a stored acceptance or an exact no-op. Appended last.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) withheld: bool,
 }
 // Verify the EXISTING native entry-layout contract during compile-only checks.
 // No budget, whitelist or substitute bound is changed.
@@ -180,18 +175,6 @@ impl ScanIndexEntry {
             || self.codex_captured_tier_receipt.is_some()
             || self.codex_captured_uncommitted
     }
-    /// A file never sent here keeps no acceptance or capture evidence.
-    pub(in crate::snapshots) fn clear_codex_acceptance(&mut self) {
-        self.codex_joined_member_set = None;
-        self.codex_captured_joined_member_set = None;
-        self.codex_applied_tier_receipt = None;
-        self.codex_applied_tier_receipt_required = false;
-        self.codex_captured_tier_receipt = None;
-        self.codex_captured_tier_receipt_required = false;
-        self.codex_captured_uncommitted = false;
-        self.codex_sent_counts = None;
-        self.upload_context_receipt = None;
-    }
     pub(in crate::snapshots) fn codex_history_is_protected(&self) -> bool {
         self.codex_protected_owner.is_some()
             || self.codex_joined_member_set.is_some()
@@ -203,4 +186,4 @@ impl ScanIndexEntry {
             || self.codex_captured_uncommitted
     }
 }
-crate::heap_layout_bound::fields!(ScanIndexEntry; codex_fragment, size_bytes, modified_unix_seconds, modified_unix_nanos, source_file_fingerprint, last_snapshot_fingerprint, last_upload_body_witness, effective_upload_body_witness_revision, scan_identity_version, codex_joined_member_set, codex_captured_joined_member_set, codex_protected_owner, codex_applied_tier_receipt, codex_applied_tier_receipt_required, codex_captured_tier_receipt, codex_captured_tier_receipt_required, codex_captured_uncommitted, codex_counting_v2, codex_counting_owner, opened_changed_nanos, opened_birth_nanos, codex_sent_counts, upload_context_receipt, withheld);
+crate::heap_layout_bound::fields!(ScanIndexEntry; codex_fragment, size_bytes, modified_unix_seconds, modified_unix_nanos, source_file_fingerprint, last_snapshot_fingerprint, last_upload_body_witness, effective_upload_body_witness_revision, scan_identity_version, codex_joined_member_set, codex_captured_joined_member_set, codex_protected_owner, codex_applied_tier_receipt, codex_applied_tier_receipt_required, codex_captured_tier_receipt, codex_captured_tier_receipt_required, codex_captured_uncommitted, codex_counting_v2, codex_counting_owner, opened_changed_nanos, opened_birth_nanos, codex_sent_counts, upload_context_receipt);

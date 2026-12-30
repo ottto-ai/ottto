@@ -513,22 +513,17 @@ pub(crate) enum OwnedSourceScanStep {
 }
 
 impl OwnedSourceScan {
-    /// Labels follow the hint. A stopped folder needs the page whatever the
-    /// hint says, and a page that cannot be built then defers the pass.
     pub(crate) fn with_folders(
         mut self,
         home: &Path,
         roots: &[PathBuf],
-        labels: bool,
-        scope: &crate::snapshot_roots::confirmed::Scope,
-    ) -> anyhow::Result<Self> {
-        use crate::snapshot_roots::folders::Page;
-        if scope.any_stopped() {
-            self.folders = Page::prepared(self.source, home, roots, scope, labels)?;
-        } else if labels {
-            self.folders = Page::capture(self.source, home, roots).unwrap_or_default();
+        hint: &crate::snapshot_client::ActivityHintResponse,
+    ) -> Self {
+        if hint.config_root_enabled && hint.source == self.source.api_slug() {
+            self.folders = crate::snapshot_roots::folders::Page::capture(self.source, home, roots)
+                .unwrap_or_default();
         }
-        Ok(self)
+        self
     }
 
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]

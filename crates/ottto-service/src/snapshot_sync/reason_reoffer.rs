@@ -735,19 +735,14 @@ impl SnapshotUploadProgress {
                 &serde_json::json!({"action": "version_only_kept", "count": version_only_kept}),
             );
         }
-        // Bodies parked in a stopped folder keep their deadline unreserved.
-        let parked = reoffer
-            .map(|scope| scope.index.parked_snapshot_fingerprints())
-            .unwrap_or_default();
         let mut candidates = self
             .quarantined_fingerprints
             .iter()
             .filter(|(fingerprint, record)| {
-                !parked.contains(fingerprint.as_str())
-                    && !self
-                        .permanent_rejections
-                        .get(*fingerprint)
-                        .is_some_and(PermanentSnapshotRejection::has_stale_debt)
+                !self
+                    .permanent_rejections
+                    .get(*fingerprint)
+                    .is_some_and(PermanentSnapshotRejection::has_stale_debt)
                     && !record
                         .upload_body_witness
                         .as_deref()
@@ -821,10 +816,8 @@ impl SnapshotUploadProgress {
         if index.generation == 0 || self.permanent_rejections.is_empty() {
             return false;
         }
-        let parked = index.parked_snapshot_fingerprints();
         let current = index
             .eligible_snapshot_fingerprint_refs()
-            .filter(|fingerprint| !parked.contains(fingerprint))
             .collect::<BTreeSet<_>>();
         let latest = reason_reoffer::latest_valid_deadline(scope.now);
         let counts = &mut self.reason_reoffer_counts;

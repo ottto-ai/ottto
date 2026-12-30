@@ -1474,8 +1474,7 @@ pub(crate) fn harvest_source(
 
     let enabled = Some(&hint).filter(|h| h.codex_footprint_login_enabled);
     let roster =
-        crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, SnapshotSource::Codex)?
-            .sending();
+        crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, SnapshotSource::Codex)?;
     let (mut roots, mut folders) = if enabled.is_some() {
         crate::snapshot_roots::folders::footprint_roots(home)?
     } else {

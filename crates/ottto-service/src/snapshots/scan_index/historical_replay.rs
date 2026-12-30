@@ -21,10 +21,8 @@ impl ScanIndex {
         // Otherwise a missing member or expired trace can silently shrink or
         // reprice a previously joined contribution during ordinary replay. A
         // sealed-prefix tag is such evidence: the entry and its tag stay.
-        // A file read while its folder was stopped keeps its entry and mark.
-        self.files.retain(|_, entry| {
-            entry.retain_history_evidence() || entry.has_prefix_provenance() || entry.withheld
-        });
+        self.files
+            .retain(|_, entry| entry.retain_history_evidence() || entry.has_prefix_provenance());
         // Retired entries' ACK evidence resets with the entries it outlived.
         let active = self.active_effective_upload_body_witness_revision;
         for (_, entry) in self.files.slots_mut() {
@@ -51,29 +49,19 @@ impl ScanIndex {
         self.traversal = None;
         self.scan_residue_witness = None;
         self.confirmed_empty_files.clear();
-        // Only a marked file keeps its bodies, carried incidence and their
-        // activity: they are what its session owes once a folder sends.
-        let marked = self
-            .files
-            .iter()
-            .filter(|(_, entry)| entry.withheld)
-            .map(|(key, _)| key.clone())
-            .collect::<BTreeSet<_>>();
-        self.file_snapshot_fingerprints
-            .retain(|key, _| marked.contains(key));
-        self.accepted_rebuild_incidence
-            .retain(|key, _| marked.contains(key));
+        self.file_snapshot_fingerprints.clear();
         let retained = self
             .file_snapshot_fingerprints
             .values()
-            .chain(self.accepted_rebuild_incidence.values())
             .flat_map(|set| set.iter().map(String::as_str))
             .collect::<BTreeSet<_>>();
         self.snapshot_activity_at
             .retain(|fp, _| retained.contains(fp.as_str()));
-        self.accepted_snapshot_fingerprints = Default::default();
+        self.accepted_snapshot_fingerprints
+            .retain(|fp| retained.contains(fp.as_str()));
         self.accepted_snapshot_fingerprint_ledger_version = SNAPSHOT_ACCEPTED_LEDGER_VERSION;
         self.accepted_incidence_pending_census = false;
+        self.accepted_rebuild_incidence.clear();
         self.accepted_rebuild_pending_since_unix_seconds = None;
         self.accepted_rebuild_last_alarm_unix_seconds = None;
         // A replay re-enters terminal entities that are still present because

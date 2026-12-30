@@ -208,9 +208,6 @@ pub fn finalize_scan_after_policy_with_body_witness(
         if let Some(entry) = index.files.get_mut(&pending.index_key) {
             entry.last_snapshot_fingerprint = final_group_fingerprint.clone();
             entry.last_upload_body_witness = final_upload_body_witness.clone();
-            // Offered or an exact no-op: the mark goes with this checkpoint,
-            // which commits only once its bodies settle.
-            entry.withheld = false;
         }
         let stamped = index.stamp_effective_upload_body_witness_revision(
             &pending.index_key,

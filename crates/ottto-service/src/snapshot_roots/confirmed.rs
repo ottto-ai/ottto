@@ -29,10 +29,6 @@ pub(crate) struct Row {
     pub(crate) path: PathBuf,
     device: u64,
     inode: u64,
-    /// A stopped folder is still read here, but its sessions are sent only
-    /// through a folder that sends. Omitted when false; appended last.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) stopped: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,7 +118,6 @@ impl Registry {
             path,
             device,
             inode,
-            stopped: false,
         };
         validate(
             &row,
@@ -295,9 +290,6 @@ pub(crate) struct Scope {
     entries: Vec<Entry>,
     stale: Cell<bool>,
     pub(crate) registered_source: bool,
-    /// The other readers' view: stopped registrations contribute nothing.
-    /// `current()` still compares every row.
-    sending_only: bool,
 }
 
 impl Scope {
@@ -316,7 +308,6 @@ impl Scope {
             entries,
             stale: Cell::new(false),
             registered_source: registry.is_some_and(|db| !db.absent),
-            sending_only: false,
         })
     }
     fn entries(registry: &Registry, home: &Path, source: SnapshotSource) -> Vec<Entry> {
@@ -347,11 +338,8 @@ impl Scope {
                         db.rows.iter().filter(|r| r.source == self.source).collect();
                     rows.sort_by(|a, b| a.id.cmp(&b.id));
                     rows.into_iter()
-                        .map(|r| (&r.id, &r.path, r.stopped))
-                        .eq(self
-                            .entries
-                            .iter()
-                            .map(|e| (&e.row.id, &e.row.path, e.row.stopped)))
+                        .map(|r| (&r.id, &r.path))
+                        .eq(self.entries.iter().map(|e| (&e.row.id, &e.row.path)))
                 }))
         {
             return true;
@@ -363,29 +351,8 @@ impl Scope {
     pub(crate) fn incomplete(&self) -> bool {
         self.entries.iter().any(|e| e.invalid)
     }
-    /// The same scope for readers other than the session scan.
-    pub(crate) fn sending(mut self) -> Self {
-        self.sending_only = true;
-        self
-    }
-    /// Whether any registration of this source is stopped.
-    pub(crate) fn any_stopped(&self) -> bool {
-        self.entries.iter().any(|e| e.row.stopped)
-    }
-    /// The readable trees of stopped registrations.
-    pub(crate) fn stopped_trees(&self) -> impl Iterator<Item = &PathBuf> {
-        self.entries
-            .iter()
-            .filter(|e| e.row.stopped)
-            .flat_map(|e| e.trees.iter().map(|(tree, _)| tree))
-    }
-    fn visible(&self) -> impl Iterator<Item = &Entry> {
-        self.entries
-            .iter()
-            .filter(|e| !(self.sending_only && e.row.stopped))
-    }
-    pub(crate) fn registrations(&self) -> impl Iterator<Item = (&Row, bool)> {
-        self.visible().map(|e| (&e.row, !e.trees.is_empty()))
+    pub(crate) fn registrations(&self) -> impl ExactSizeIterator<Item = (&Row, bool)> {
+        self.entries.iter().map(|e| (&e.row, !e.trees.is_empty()))
     }
     pub(crate) fn folders(&self) -> impl Iterator<Item = Folder> + '_ {
         self.registrations()
@@ -399,21 +366,13 @@ impl Scope {
     }
     pub(crate) fn registration(&self, root: &Path) -> Option<[u8; 39]> {
         let entry = self
-            .visible()
+            .entries
+            .iter()
             .find(|e| e.trees.iter().any(|(tree, _)| tree == root))?;
         entry.row.id.as_bytes().try_into().ok()
     }
-    /// Whether this path is in a stopped registration's tree.
-    pub(crate) fn stops(&self, path: &Path) -> bool {
-        self.stopped_trees().any(|tree| path.starts_with(tree))
-    }
     pub(crate) fn append(&self, roots: &mut Vec<PathBuf>) {
-        // A reader other than the session scan never reads a stopped tree,
-        // even one a process also supplied.
-        if self.sending_only {
-            roots.retain(|root| !self.stopped_trees().any(|tree| tree == root));
-        }
-        for (root, _) in self.visible().flat_map(|e| &e.trees) {
+        for (root, _) in self.entries.iter().flat_map(|e| &e.trees) {
             if !roots.contains(root) {
                 roots.push(root.clone())
             }
@@ -427,7 +386,7 @@ impl Scope {
 
 impl Scope {
     pub(crate) fn unavailable_trees(&self) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
-        self.visible().flat_map(|entry| {
+        self.entries.iter().flat_map(|entry| {
             folder_roots(self.source, &entry.row.path)
                 .filter(move |tree| !entry.trees.iter().any(|(p, _)| p == tree))
                 .map(move |tree| (tree, entry.invalid))

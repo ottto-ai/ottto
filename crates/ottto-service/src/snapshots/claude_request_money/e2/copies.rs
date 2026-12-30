@@ -11,7 +11,7 @@ use super::{
     IdentityCaller, Located, PageSpent, PrefixTally, SLACK,
 };
 use crate::snapshots::claude_history_upgrade::{
-    claude_path_twin_groups, path_twins, probe_opened_birth, ClaudeTwinGroups, HistoryHold,
+    claude_path_twin_groups, path_twins, probe_opened_birth, ClaudeTwinGroups,
 };
 use crate::snapshots::claude_money_birth_store::{location_key, LocationKey};
 use crate::snapshots::claude_request_census::claude_request_hash;
@@ -19,7 +19,7 @@ use crate::snapshots::claude_request_identity::LentSlot;
 use crate::snapshots::upload_context_receipt::receipt_binds_bytes;
 use crate::snapshots::{
     claude_index_path_family_member, claude_index_path_member_ref, claude_snapshot_family_root_ref,
-    rfc3339_unix_nanos, ClaudeTranscriptUsageOccurrence, ScanIndex, ScanIndexEntry, SnapshotItem,
+    rfc3339_unix_nanos, ClaudeTranscriptUsageOccurrence, ScanIndex, SnapshotItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1512,7 +1512,7 @@ fn local_owned(index: &ScanIndex, page: &[SnapshotItem], key: &str, need_census:
         }
         None => {
             (!index.confirmed_empty_files.contains(key)
-                && (bodies.is_some_and(|fps| !fps.is_empty()) || withheld_main(index, entry, key)))
+                && bodies.is_some_and(|fps| !fps.is_empty()))
                 || (need_census
                     && index.confirmed_empty_files.contains(key)
                     && cutoff.is_some_and(|cutoff| cutoff_owner(index, key, cutoff)))
@@ -1561,18 +1561,6 @@ fn cutoff_owner(index: &ScanIndex, key: &str, cutoff: i128) -> bool {
             locations.next() == Some(here) && locations.all(|location| location == here)
         })
 }
-/// A present main read completely while its folder was stopped: its group
-/// was counted here, though no body was sent. Only its current census proves
-/// a request; the mark alone proves nothing.
-fn withheld_main(index: &ScanIndex, entry: &ScanIndexEntry, key: &str) -> bool {
-    entry.withheld
-        && entry.last_snapshot_fingerprint.is_some()
-        && index
-            .claude_request_census
-            .get(key)
-            .is_some_and(|record| record.current_for(&entry.source_file_fingerprint))
-        && std::fs::symlink_metadata(key).is_ok_and(|m| m.is_file())
-}
 fn twin_carrier(index: &ScanIndex, key: &str) -> bool {
     index.file_upload_context_enabled()
         && !index.file_upload_context_requires_adoption(key)
@@ -1604,10 +1592,9 @@ fn copy_held(index: &ScanIndex, key: &str) -> bool {
         || index
             .effective_upload_body_witness_revision_excluded_source_files
             .contains(&entry.source_file_fingerprint)
-        // A stopped folder holds sending only, never local ownership.
         || index
             .claude_history_emission_held(&entry.source_file_fingerprint)
-            .is_some_and(|hold| hold != HistoryHold::FolderStopped)
+            .is_some()
         || index
             .claude_history_emission
             .literal_denied(&entry.source_file_fingerprint)

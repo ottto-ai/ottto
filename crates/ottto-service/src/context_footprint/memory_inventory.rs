@@ -345,7 +345,6 @@ fn pass_steps(
             pass.home,
             SnapshotSource::ClaudeCode,
         )
-        .map(crate::snapshot_roots::confirmed::Scope::sending)
     });
     *tasks = Some(if tasks_on {
         scheduled_tasks::run(
@@ -366,8 +365,8 @@ fn pass_steps(
     let Some(Ok(roster)) = roster else {
         return Outcome::status("registry_unavailable");
     };
-    let registrations: Vec<_> = roster.registrations().collect();
-    let has_folders = !registrations.is_empty();
+    let registrations = roster.registrations();
+    let has_folders = registrations.len() != 0;
     if has_folders && !pass.hint.agent_memory_inventory_folders {
         return Outcome::status("registry_unavailable");
     }
@@ -389,7 +388,7 @@ fn pass_steps(
     let Ok(mut specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
-    specs.extend(registrations.into_iter().map(|(row, readable)| RootSpec {
+    specs.extend(registrations.map(|(row, readable)| RootSpec {
         root_id: row.id.clone(),
         kind: RootKind::CustomEnv,
         dir: row.path.clone(),

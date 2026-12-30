@@ -2199,14 +2199,6 @@ fn observer_drops_long_cwds_skips_other_sources_and_counts_incomplete() {
     assert_eq!((state.cwd_dropped, state.incomplete_files), (1, 1));
     drop(state);
 
-    // A file under a stopped folder's root adds no cwd and no count.
-    let before = projected(&projection, &view);
-    let mut observer = projection.observer().skipping(vec![0]);
-    assert_eq!(observer.begin(&view), Want::Skip);
-    observer.end(&view, &DeliveryEnd::Incomplete);
-    assert_eq!(projected(&projection, &view), before);
-    assert_eq!(projection.lock().incomplete_files, 1);
-
     let codex = FileView {
         source: SnapshotSource::Codex,
         ..view

@@ -90,8 +90,7 @@
     "upload_context_receipt.body_witness",
     "upload_context_receipt.context_fingerprint",
     "upload_context_receipt.replay_generation",
-    "upload_context_receipt.source_witness",
-    "withheld"
+    "upload_context_receipt.source_witness"
   ],
   "file.terminal": [
     "loss",

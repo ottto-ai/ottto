@@ -2,7 +2,7 @@
 use super::*;
 use crate::snapshots::SnapshotItem;
 use ottto_protocol::ClaudeConfigSlotOwnership;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,18 +131,10 @@ fn pair(configured: PathBuf) -> Result<(PathBuf, PathBuf)> {
 
 /// The page owns one ordinal per emitted session. No path or label enters
 /// a snapshot, even temporarily. Missing proof and disagreements are sticky.
-/// While a folder is stopped the page also records which sessions have a
-/// present contributor in a folder that sends.
 #[derive(Default, Clone)]
 pub(crate) struct Page {
     bindings: Vec<Binding>,
     sessions: BTreeMap<String, Option<usize>>,
-    /// Captured only to enforce a stop: no label goes on the wire.
-    no_labels: bool,
-    stopped: Vec<PathBuf>,
-    sending: BTreeSet<String>,
-    /// Source file fingerprints read for each session.
-    files: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for Page {
@@ -155,44 +147,20 @@ impl std::fmt::Debug for Page {
 
 impl Page {
     pub(crate) fn capture(source: SnapshotSource, home: &Path, roots: &[PathBuf]) -> Result<Self> {
-        // An unreadable optional registry cannot invalidate legacy labels.
-        let scope =
-            confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source).ok();
-        Self::capture_in(source, home, roots, scope.as_ref())
-    }
-
-    /// The page of a prepared scope. Pass `labels: false` to keep it for
-    /// stop enforcement only.
-    pub(crate) fn prepared(
-        source: SnapshotSource,
-        home: &Path,
-        roots: &[PathBuf],
-        scope: &confirmed::Scope,
-        labels: bool,
-    ) -> Result<Self> {
-        let mut page = Self::capture_in(source, home, roots, Some(scope))?;
-        page.no_labels = !labels;
-        Ok(page)
-    }
-
-    fn capture_in(
-        source: SnapshotSource,
-        home: &Path,
-        roots: &[PathBuf],
-        scope: Option<&confirmed::Scope>,
-    ) -> Result<Self> {
-        let mut folders = match source {
+        let folders = match source {
             SnapshotSource::ClaudeCode => claude(home, &Default::default())?,
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
             SnapshotSource::Pi => return Ok(Self::default()),
         };
-        if let Some(registered) = scope {
-            folders.extend(registered.folders());
-        }
-        Self::bind_readable(folders, roots, scope)
+        Self::with_registry(
+            folders,
+            roots,
+            &ottto_core::default_support_dir(),
+            home,
+            source,
+        )
     }
 
-    #[cfg(test)]
     pub(crate) fn with_registry(
         mut folders: Vec<Folder>,
         roots: &[PathBuf],
@@ -247,9 +215,6 @@ impl Page {
         }
         Ok(Self {
             bindings,
-            stopped: scope
-                .map(|s| s.stopped_trees().cloned().collect())
-                .unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -261,51 +226,7 @@ impl Page {
             .filter(|b| b.id.is_none())
             .flat_map(|b| b.roots.iter().map(|(root, _)| root.clone()))
             .collect::<Vec<_>>();
-        Self::capture(source, home, &unknown)
-            .is_ok_and(|now| self.bindings == now.bindings && self.stopped == now.stopped)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stopping_for_test(stopped: Vec<PathBuf>) -> Self {
-        Self {
-            stopped,
-            ..Default::default()
-        }
-    }
-
-    /// Whether this page enforces a stopped folder.
-    pub(crate) fn enforcing(&self) -> bool {
-        !self.stopped.is_empty()
-    }
-
-    /// A file read for this item's session; `sending` when a present
-    /// contributor of it is in a folder that sends.
-    pub(crate) fn note_contributor(&mut self, item: &SnapshotItem, file: &str, sending: bool) {
-        if !self.enforcing() {
-            return;
-        }
-        let session = &item.source_session_id;
-        if sending && !self.sending.contains(session) {
-            self.sending.insert(session.clone());
-        }
-        self.files
-            .entry(session.clone())
-            .or_default()
-            .insert(file.to_owned());
-    }
-
-    /// Every file read for a session that nothing sends.
-    pub(crate) fn withheld_files(&self) -> impl Iterator<Item = &str> {
-        self.files
-            .iter()
-            .filter(|(session, _)| !self.sending.contains(*session))
-            .flat_map(|(_, files)| files.iter().map(String::as_str))
-    }
-
-    /// Every present contributor of this item's session is in a stopped
-    /// folder, or none was observed: it is read and kept, but not sent.
-    pub(crate) fn withholds(&self, item: &SnapshotItem) -> bool {
-        self.enforcing() && !self.sending.contains(&item.source_session_id)
+        Self::capture(source, home, &unknown).is_ok_and(|now| self.bindings == now.bindings)
     }
 
     pub(crate) fn transcript_id(&self, path: &Path) -> Option<String> {
@@ -351,7 +272,7 @@ impl Page {
     }
 
     pub(crate) fn has_labels<'a>(&self, mut items: impl Iterator<Item = &'a SnapshotItem>) -> bool {
-        !self.no_labels && !self.sessions.is_empty() && items.any(|item| self.id(item).is_some())
+        !self.sessions.is_empty() && items.any(|item| self.id(item).is_some())
     }
 
     pub(crate) fn id(&self, item: &SnapshotItem) -> Option<&str> {

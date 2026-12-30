@@ -2,7 +2,6 @@
 use super::ScanIndex;
 use crate::snapshot_roots::confirmed::Scope;
 use crate::snapshots::SnapshotSource;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Default)]
@@ -10,10 +9,8 @@ pub(crate) struct Admission {
     pub(in crate::snapshots) unavailable: Vec<PathBuf>,
     incomplete: bool,
     legacy: Option<usize>,
-    /// Readable trees of stopped registrations, for this pass only.
-    stopped: Vec<PathBuf>,
 }
-crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy,stopped);
+crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy);
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -63,7 +60,6 @@ impl ScanIndex {
         if scope.registered_source {
             admission.legacy = Some(roots.len());
             scope.append(roots);
-            admission.stopped = scope.stopped_trees().cloned().collect();
             for (tree, invalid) in scope.unavailable_trees() {
                 // A running process can independently admit the same home.
                 if roots.contains(&tree) {
@@ -93,45 +89,6 @@ impl ScanIndex {
     }
     pub(crate) fn unavailable(&self, key: &str) -> bool {
         self.admission.excluded(Path::new(key))
-    }
-    /// Whether this pass has a stopped folder. Without one every folder sends.
-    pub(crate) fn any_folder_stopped(&self) -> bool {
-        !self.admission.stopped.is_empty()
-    }
-    /// Whether this path is in a stopped folder's tree.
-    pub(crate) fn folder_stopped(&self, path: &Path) -> bool {
-        self.admission
-            .stopped
-            .iter()
-            .any(|tree| path.starts_with(tree))
-    }
-    /// A file read in full while its folder was stopped, now in a folder that
-    /// sends: its session is owed again.
-    pub(crate) fn resume_due(&self, path: &Path) -> bool {
-        self.files
-            .get(&crate::snapshots::local_index_key(path))
-            .is_some_and(|entry| entry.withheld)
-            && !self.folder_stopped(path)
-    }
-    /// Bodies of marked files whose folder is still stopped. They wait: no
-    /// retry, re-offer or walk is owed for them.
-    pub(crate) fn parked_snapshot_fingerprints(&self) -> BTreeSet<&str> {
-        if !self.any_folder_stopped() {
-            return BTreeSet::new();
-        }
-        self.files
-            .iter()
-            .filter(|(key, entry)| entry.withheld && self.folder_stopped(Path::new(key.as_str())))
-            .filter_map(|(key, _)| self.file_snapshot_fingerprints.get(key))
-            .flatten()
-            .map(String::as_str)
-            .collect()
-    }
-}
-#[cfg(test)]
-impl ScanIndex {
-    pub(in crate::snapshots) fn stop_folders_for_test(&mut self, trees: Vec<PathBuf>) {
-        self.admission.stopped = trees;
     }
 }
 #[cfg(test)]

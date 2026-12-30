@@ -69,11 +69,6 @@ impl<'a> DiscoveryRetention<'a> {
     pub(in crate::snapshots) fn owes(&self, path: &Path) -> bool {
         sampled_audit::path_requires_verification(self.files, self.confirmed_empty, path)
             || self.account_holds.contains_key(&local_index_key(path))
-            // A file read while its folder was stopped is kept until sent.
-            || self
-                .files
-                .get(&local_index_key(path))
-                .is_some_and(|entry| entry.withheld)
     }
 
     pub(in crate::snapshots) fn owes_stamped(

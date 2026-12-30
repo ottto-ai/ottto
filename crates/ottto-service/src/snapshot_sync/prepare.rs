@@ -1288,12 +1288,7 @@ pub(super) fn prepare_sync_source_inner(
         walk_idle,
     )
     .with_sampled_acquisition(daemon.transcript_cache.clone(), sampled_scope.clone())
-    .with_folders(
-        home,
-        &roots,
-        activity_hint.config_root_enabled && activity_hint.source == source.api_slug(),
-        &scope,
-    )?
+    .with_folders(home, &roots, &activity_hint)
     .with_host_dispatch(home, &daemon.transcript_cache, &activity_hint)
     .with_launch_events(home)
     .with_codex_versions(daemon.codex_versions.clone());
@@ -1354,15 +1349,10 @@ pub(super) fn upload_owes(
         .identity_503_pending
         .as_ref()
         .is_none_or(BTreeSet::is_empty);
-    let parked = index.parked_snapshot_fingerprints();
-    let quarantine_due = progress
-        .quarantined_fingerprints
-        .iter()
-        .any(|(fingerprint, record)| {
-            record.disposition == SnapshotQuarantineDisposition::RetryPending
-                && (1..=now).contains(&record.retry_after_unix_seconds)
-                && !parked.contains(fingerprint.as_str())
-        });
+    let quarantine_due = progress.quarantined_fingerprints.values().any(|record| {
+        record.disposition == SnapshotQuarantineDisposition::RetryPending
+            && (1..=now).contains(&record.retry_after_unix_seconds)
+    });
     let continuation =
         !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
             .unwrap_or(false);

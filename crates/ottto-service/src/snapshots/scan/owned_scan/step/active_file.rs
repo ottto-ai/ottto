@@ -928,23 +928,6 @@ impl OwnedSourceScan {
                     paths().map(PathBuf::as_path),
                 )
                 && paths().any(|path| !self.index.files.contains_key(&local_index_key(path)));
-            // While a folder is stopped, note every contributor of each
-            // session read, complete or not. A file read now is present; an
-            // indexed twin must still be.
-            if self.folders.enforcing() {
-                let sending = std::iter::once(&candidate)
-                    .chain(&aliases)
-                    .any(|file| !self.index.folder_stopped(&file.path))
-                    || self
-                        .history_upgrade
-                        .sending_twin(&self.index, &candidate.path);
-                for item in &parsed {
-                    for file in std::iter::once(&candidate).chain(&aliases) {
-                        self.folders
-                            .note_contributor(item, &file.source_file_fingerprint, sending);
-                    }
-                }
-            }
             // All members, including earlier folded contributions, belong
             // to the same emitted session. Observe the whole group before
             // alias copies or the later family and path-twin selection.

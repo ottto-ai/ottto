@@ -1770,7 +1770,6 @@ pub(super) fn prepare_continuation_source(
     )
     .with_continuation_deadline(deadline)
     .with_sampled_acquisition(std::sync::Arc::clone(cache), sampled_scope)
-    .with_folders(home, &roots, false, &scope)?
     .with_conductor(home, &inputs.activity_hint)
     .with_launch_events(home)
     .with_codex_versions(inputs.codex_versions.clone());

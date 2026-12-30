@@ -125,7 +125,6 @@ impl Harness {
         };
         let io = Io {
             roots: &roots,
-            current: &|| true,
             fetch_hint: &fetch_hint,
             post: &post,
         };

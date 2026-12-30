@@ -769,8 +769,6 @@ impl std::fmt::Display for Outcome {
 pub(crate) struct Io<'a> {
     /// The source's transcript roots (`registered_scan_roots`).
     pub(crate) roots: &'a dyn Fn() -> Result<Vec<PathBuf>>,
-    /// Whether the folder list behind `roots` is unchanged.
-    pub(crate) current: &'a dyn Fn() -> bool,
     /// A fresh activity hint and the instant its fetch began.
     pub(crate) fetch_hint: &'a dyn Fn() -> Result<(ActivityHintResponse, SystemTime)>,
     /// One POST; `Ok(None)` is HTTP 413.
@@ -915,7 +913,6 @@ pub(crate) fn run_tick(
 ) -> (Outcome, Option<ActivityHintResponse>) {
     let Ok(scope) =
         crate::snapshot_roots::confirmed::Scope::capture(seen.support_dir, home, seen.source)
-            .map(crate::snapshot_roots::confirmed::Scope::sending)
     else {
         return (Outcome::status("stopped"), None);
     };
@@ -940,10 +937,8 @@ pub(crate) fn run_tick(
             post_catalog(client, relay_token, body)
         })
     };
-    let current = || scope.current();
     let io = Io {
         roots: &roots,
-        current: &current,
         fetch_hint: &fetch_hint,
         post: &post,
     };
@@ -1024,10 +1019,6 @@ pub(crate) fn tick(
                 &mut outcome,
             );
         }
-    }
-    // A folder stopped during this tick: what it read is not kept.
-    if !(io.current)() {
-        fresh.clear();
     }
     let merged = with_owner(&permit.key, |owner| {
         if !permit.valid_in(owner) {
