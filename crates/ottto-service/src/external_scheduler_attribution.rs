@@ -539,7 +539,10 @@ pub(crate) fn matched_timers(
         (&file).read_exact(&mut bytes).ok()?;
         let plist = Value::from_reader(std::io::Cursor::new(&bytes)).ok()?;
         let root = plist.as_dictionary()?;
-        let (_, id) = launchd_id(root, key)?;
+        // A file without a usable `Label` names no job, so it cannot be a duplicate.
+        let Some((_, id)) = launchd_id(root, key) else {
+            continue;
+        };
         if let Some(id) = wanted.get(&id) {
             found
                 .entry(id)
