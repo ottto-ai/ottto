@@ -840,7 +840,7 @@ impl OracleHome {
             );
             plan
         });
-        let roots = self.source.default_roots(&self.fixture.home);
+        let roots = self.scan_roots();
         let index_path = frame.index_path.clone();
         let progress_path = frame.upload_progress_path.clone();
         let destination = frame.upload_destination_namespace.clone();

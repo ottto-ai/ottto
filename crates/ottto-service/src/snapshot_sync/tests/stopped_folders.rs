@@ -3,7 +3,7 @@
 //! Full reads it. Passes save and reload; `restart` drops the in-memory
 //! service state. Every input is synthetic.
 use super::super::*;
-use crate::snapshot_roots::confirmed::Registry;
+use crate::snapshot_roots::confirmed::{Registry, Scope};
 
 const SESSION: &str = IDENTITY_PIPELINE_ROOT;
 const OTHER: &str = "3448a80a-f36e-4cbc-a5bb-50fc66430ba5";
@@ -19,6 +19,19 @@ fn register(support: &Path, home: &Path, source: SnapshotSource, folder: &Path) 
     registry.add(home, source, folder).unwrap();
     registry.save(support).unwrap();
     tree
+}
+
+impl OracleHome {
+    /// The scan roots the trace labels: the home's own and every listed
+    /// folder's.
+    pub(crate) fn scan_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.source.default_roots(&self.fixture.home);
+        let support = &self.support;
+        if let Ok(scope) = Scope::capture(support, &self.fixture.home, self.source) {
+            scope.append(&mut roots);
+        }
+        roots
+    }
 }
 
 fn add_folder(home: &OracleHome, name: &str) -> PathBuf {
@@ -299,9 +312,7 @@ fn linked_home_of_an_invalid_stopped_folder_sends_nothing() {
     let linked = home.fixture.home.join(".codex");
     let _ = std::fs::remove_dir_all(&linked);
     std::os::unix::fs::symlink(home.fixture.base.join("stopped"), &linked).unwrap();
-    let scope =
-        crate::snapshot_roots::confirmed::Scope::capture(&home.support, &home.fixture.home, source)
-            .unwrap();
+    let scope = Scope::capture(&home.support, &home.fixture.home, source).unwrap();
     assert!(scope.incomplete(), "the row is no longer valid");
     write_session(source, &tree, 2);
     let placement = server.placement.lock().unwrap().clone();
