@@ -423,6 +423,7 @@ fn signer_wire_matches_the_shared_fixture() {
         for queued in exchange["queue_before"].as_array().into_iter().flatten() {
             let kind = match text(queued, "kind") {
                 "device_proof" => SignKind::DeviceProof,
+                "confirm_mac" => SignKind::ConfirmMac,
                 _ => SignKind::Approval {
                     attempt_id: text(queued, "attempt_id").to_string(),
                     approval_id: text(queued, "approval_id").to_string(),

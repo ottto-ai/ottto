@@ -2986,7 +2986,10 @@ pub fn expected_local_control_protocol_version(command: &LocalControlCommand) ->
         | LocalControlCommand::CloudConnectEnsure { .. }
         | LocalControlCommand::CloudConnectSubmit { .. }
         | LocalControlCommand::CloudConnectPoll { .. }
-        | LocalControlCommand::CloudConnectCancel { .. } => CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
+        | LocalControlCommand::CloudConnectCancel { .. }
+        | LocalControlCommand::CloudConnectConfirmMac { .. } => {
+            CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION
+        }
         LocalControlCommand::ProviderDailyReferenceControl { .. } => {
             PROVIDER_DAILY_REFERENCE_CONTROL_PROTOCOL_VERSION
         }
@@ -4411,6 +4414,12 @@ pub enum LocalControlCommand {
     CloudConnectCancel {
         attempt_id: String,
         timeout_ms: u64,
+    },
+    /// Asks the Ottto app to have a person confirm this Mac for cloud connect. Without a
+    /// `confirm_id` it opens a request or joins the open one; with one it only reads it.
+    CloudConnectConfirmMac {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_id: Option<String>,
     },
     AuthStart,
     AuthComplete {

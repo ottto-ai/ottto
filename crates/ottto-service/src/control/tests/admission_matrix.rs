@@ -238,6 +238,12 @@ const ROWS: &[Row] = &[
         cells: [I, N, N, N, A, A, O, A, A, P, P, A],
     },
     Row {
+        name: "CloudConnectConfirmMac",
+        authority: "LocalCli",
+        sample: || LocalControlCommand::CloudConnectConfirmMac { confirm_id: None },
+        cells: [I, N, N, N, A, A, O, A, A, P, P, A],
+    },
+    Row {
         name: "CloudConnectPoll",
         authority: "LocalCli",
         sample: || LocalControlCommand::CloudConnectPoll {
@@ -690,6 +696,7 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
         LocalControlCommand::CloudConnectSubmit { .. } => "CloudConnectSubmit",
         LocalControlCommand::CloudConnectPoll { .. } => "CloudConnectPoll",
         LocalControlCommand::CloudConnectCancel { .. } => "CloudConnectCancel",
+        LocalControlCommand::CloudConnectConfirmMac { .. } => "CloudConnectConfirmMac",
         LocalControlCommand::CloudStatus { .. } => "CloudStatus",
         LocalControlCommand::AuthStart => "AuthStart",
         LocalControlCommand::AuthComplete { .. } => "AuthComplete",

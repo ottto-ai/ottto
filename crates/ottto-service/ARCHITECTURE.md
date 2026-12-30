@@ -2291,6 +2291,14 @@ never sees a key.
   server's attempt limits bound how many requests arrive. A request goes to the first verified
   connection that polls it, only that connection's answer counts, and a DER shape check guards signatures.
   An ended connection drops its prepares and returns its requests to the queue.
+- **Confirming this Mac.** `cloud_connect_confirm_mac` queues one `confirm_mac` request for the
+  app, or joins the open one. It carries no text or data from the caller, and its reply is only
+  where the request stands: no code, link or key. The app decides whether to show it and runs the
+  check. An offer ends after five minutes without an answer, or after 15 seconds when no app takes
+  it. A started check ends with the app's answer, with the app's connection, or after 40 minutes.
+  The app's `confirmed` grants nothing: the CLI goes on only when the server reports a key for this
+  Mac. An app without a key answers a device proof with `no_key`, and the CLI then asks for the
+  check instead of waiting for a signature.
 - **Wake.** A new request can trigger a wake if no hello or wake attempt occurred in the last
   three seconds. The service checks its app bundle and runs `open -g -a <app> ottto://cloud/sign`.
   This unauthenticated hint carries no data. The app obtains requests over verified XPC.
@@ -2319,6 +2327,10 @@ never sees a key.
   of the requested projects. Only Touch ID can approve Vertex. If the app or
   Touch ID is unavailable, the service drops that request so a retry of the
   same approval can show a fresh prompt.
+- **First connection.** On a Mac without a confirmed key, `connect --source bedrock` first settles
+  everything that needs no person: workspace, app, admin role, an existing connection, AWS CLI and
+  its sign-in. Only then does it ask for the check. A confirmed Mac keeps its order. Every ending
+  keeps the code `keys_not_enrolled` and names itself in `reason`.
 - **AWS.** The CLI checks the same compiled template pin as the daemon and uses a
   single exported AWS credential session for identity and CloudFormation. Setup
   state lives on the server. A resume re-reads the attempt and reconciles the verified

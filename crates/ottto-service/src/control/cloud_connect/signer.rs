@@ -2,6 +2,7 @@
 //! queue's poll and answer, and cloud-key enrollment and revoke, each with its body and challenge
 //! frozen on the connection that prepared it and sent at most once.
 
+use super::queue::AnswerRefused;
 use super::queue::SignOutcome;
 use super::queue::SignQueue;
 use super::server::ClaimStartBody;
@@ -361,16 +362,31 @@ fn signature(encoded: &str) -> Result<Vec<u8>, Refusal> {
 }
 
 fn sign_result(queue: &SignQueue, connection: u64, args: SignResultArgs) -> Result<Value, Refusal> {
+    let refused = |error| {
+        Refusal::new(match error {
+            AnswerRefused::NotLive => "request_not_live",
+            AnswerRefused::WrongKind => "invalid_argument",
+        })
+    };
+    if args.outcome == "started" && args.signature_b64.is_none() {
+        queue
+            .start_check(connection, &args.request_id)
+            .map_err(refused)?;
+        return Ok(json!({}));
+    }
     let outcome = match (args.outcome.as_str(), args.signature_b64.as_deref()) {
         ("signed", Some(encoded)) => SignOutcome::Signed(signature(encoded)?),
         ("declined", None) => SignOutcome::Declined,
         ("biometric_unavailable", None) => SignOutcome::BiometricUnavailable,
         ("app_unavailable", None) => SignOutcome::AppUnavailable,
+        ("no_key", None) => SignOutcome::NoKey,
+        ("confirmed", None) => SignOutcome::Confirmed,
+        ("stopped", None) => SignOutcome::Stopped,
         _ => return Err(Refusal::new("invalid_argument")),
     };
     queue
         .answer(connection, &args.request_id, outcome)
-        .map_err(|_| Refusal::new("request_not_live"))?;
+        .map_err(refused)?;
     Ok(json!({}))
 }
 

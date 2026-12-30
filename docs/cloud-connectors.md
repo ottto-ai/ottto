@@ -8,14 +8,21 @@ where command-line connect is enabled for your workspace.
 ## Connect Bedrock from the CLI
 
 Use the release Ottto app, AWS CLI v2 with `configure export-credentials`, and
-an Ottto workspace where command-line connect is enabled. In the app's
-Settings, choose **Set up command-line connect** once. You need to be a current
-workspace admin with a verified email address.
+an Ottto workspace where command-line connect is enabled. You need to be a
+current workspace admin with a verified email address, and Touch ID or a passkey
+to approve the connection.
 
 ```bash
 ottto cloud connect --source bedrock
 ottto cloud connect --source bedrock --profile billing --json --watch
 ```
+
+The first time, Ottto asks you to confirm this Mac. The Ottto app opens a window
+that says a coding agent on this Mac wants to connect AWS. **Continue** opens your
+browser to sign in and compare a code, and you type a second code into the app.
+The command waits and then carries on. It ends if nobody answers within five
+minutes. Choose **I didn't ask for this** if you did not start it. Before the
+window opens, the CLI checks your workspace, your admin role and your AWS sign-in.
 
 The CLI uses your AWS sign-in to create one CloudFormation stack with a read-only
 role in `us-east-1`. AWS billing permissions cover more than Bedrock. Ottto

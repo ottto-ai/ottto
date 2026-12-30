@@ -1,5 +1,5 @@
 //! CLI requests use the setup-run token, but only the app can sign a write.
-use super::queue::unix_now;
+use super::queue::{unix_now, ConfirmState, SignQueue, CONFIRM_OFFER_SECONDS};
 use super::server::{
     approval_audience, claim_origin_pair, paired_connect_url, set_connect_url, BoundRun,
     DeviceChallenge, ServerError, SetupRunServer,
@@ -150,8 +150,46 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
             let run = server.bound_run().map_err(server_failure)?;
             server.cancel(&run, &attempt_id, deadline(timeout_ms))
         }
+        Command::CloudConnectConfirmMac { confirm_id } => {
+            let id = match confirm_id {
+                Some(id) => id,
+                None => {
+                    server.bound_run().map_err(server_failure)?;
+                    let until = unix_now() + CONFIRM_OFFER_SECONDS;
+                    queue_sign_request(SignKind::ConfirmMac, Vec::new(), until)
+                        .map_err(queue_failure)?
+                }
+            };
+            confirm_reply(sign_queue(), &id)
+        }
         _ => unreachable!("only cloud connect control commands are dispatched here"),
     }
+}
+
+/// What the command waiting for a person learns. It never carries a code, a link or a key.
+pub(super) fn confirm_reply(queue: &SignQueue, id: &str) -> Result<Value, Failure> {
+    match queue.confirm_state(id) {
+        ConfirmState::AppUnavailable => Err(app_unavailable()),
+        state => Ok(json!({"confirm_id": id, "state": state})),
+    }
+}
+
+fn app_unavailable() -> Failure {
+    Failure::new(
+        "mac_app_unavailable",
+        "Open the Ottto app and run the command again.",
+        "open_app",
+    )
+}
+
+fn app_key_missing() -> Failure {
+    let mut error = Failure::new(
+        "keys_not_enrolled",
+        "The Ottto app has no key for this Mac.",
+        "set_up_on_mac",
+    );
+    error.reason = Some("app_key_missing".into());
+    error
 }
 
 fn deadline(ms: u64) -> Instant {
@@ -398,17 +436,18 @@ impl SetupRunServer<'_> {
             let wait = remaining(deadline)?.min(SIGN_WAIT);
             let queued = queue_sign_request(SignKind::DeviceProof, payload, checked.expires_at)
                 .map_err(queue_failure)?;
-            let Some(SignOutcome::Signed(signature)) = sign_queue().wait(
+            let answer = sign_queue().wait(
                 &queued,
                 wait.min(deadline.saturating_duration_since(Instant::now())),
-            ) else {
-                sign_queue().cancel(&queued);
-                remaining(deadline)?;
-                return Err(Failure::new(
-                    "mac_app_unavailable",
-                    "Open the Ottto app and run the command again.",
-                    "open_app",
-                ));
+            );
+            let signature = match answer {
+                Some(SignOutcome::Signed(signature)) => signature,
+                Some(SignOutcome::NoKey) => return Err(app_key_missing()),
+                _ => {
+                    sign_queue().cancel(&queued);
+                    remaining(deadline)?;
+                    return Err(app_unavailable());
+                }
             };
             let result = self.agent_call(
                 Some(run),
@@ -589,6 +628,8 @@ impl SetupRunServer<'_> {
                         }
                     }
                     Some(SignOutcome::Superseded | SignOutcome::Expired) => return Ok(attempt),
+                    // The queue takes none of these for an approval.
+                    Some(SignOutcome::NoKey | SignOutcome::Confirmed | SignOutcome::Stopped) => {}
                     None => {
                         attempt["local_approval"] = json!({"where": "mac", "browser_url": browser_url, "approval_id": approval_id});
                         return Ok(attempt);

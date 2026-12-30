@@ -194,6 +194,10 @@ permission can read every CloudWatch metric in the account (see
 `docs/cloud-connectors.md`); add `--billing-only` only if they ask for cost
 alone, and `--reconnect` only if they ask to replace an existing connection.
 
+The first time on a Mac, the person confirms it. When `confirm_mac_required`
+appears, tell the user to look for the Ottto window and confirm this Mac there.
+Keep the command running: it carries on by itself.
+
 When `approval_required` appears, tell the user where to approve, using
 `detail.where` and `detail.browser_url` when present. The user approves in
 the Ottto app with Touch ID or in the browser with their passkey.
@@ -201,7 +205,9 @@ the Ottto app with Touch ID or in the browser with their passkey.
 Follow the final `next_action`:
 
 - `use_web` or `approve_in_browser` → Share `connect_url`.
-- `set_up_on_mac` → Ask the user to open Ottto Settings and set up command-line connect.
+- `set_up_on_mac` → Tell the user what `message` says. Run the command again only
+  when they ask for it. After `reason` `turned_off` the person said no: don't retry.
+- `verify_email` → Ask the user to verify their email address in Ottto first.
 - `fix_aws_sign_in` → Ask the user to sign in to AWS and then run `resume.argv`.
 - `run_again` → Run `resume.argv` when the user is ready. Keep its
   `--request-id`: it resumes the same attempt instead of creating a new stack.

@@ -1,6 +1,6 @@
 {
   "schema_version": "signer_wire_v1",
-  "notes": "Synthetic values. The Mac app's signer channel (XPC service net.ottto.service.signer). Each XPC message carries one request as the JSON string under \"request\"; the reply carries one response as the JSON string under \"response\". Exchanges run in order on one connection (connection 1). The service's clock reads 1764000010. Enroll and revoke reuse enroll_wire_v1.json: the same challenges, body and signatures. Every other outcome the app can send to cloud_sign_result is one of signed (with signature_b64), declined, biometric_unavailable, app_unavailable. Any command but signer_hello before a hello reply on the connection returns hello_required. error.status is the server's HTTP status when the server refused; error.outcome_unknown is true when the server may have acted, so read the claim state before trying again.",
+  "notes": "Synthetic values. The Mac app's signer channel (XPC service net.ottto.service.signer). Each XPC message carries one request as the JSON string under \"request\"; the reply carries one response as the JSON string under \"response\". Exchanges run in order on one connection (connection 1). The service's clock reads 1764000010. Enroll and revoke reuse enroll_wire_v1.json: the same challenges, body and signatures. Every other outcome the app can send to cloud_sign_result is one of signed (with signature_b64), declined, biometric_unavailable, app_unavailable. A device_proof can also be answered no_key when the app holds no key. A confirm_mac request asks for a person to confirm this Mac: it has an empty payload and is answered started (not final) when the person starts the check, then confirmed or stopped, or else declined or app_unavailable. Any command but signer_hello before a hello reply on the connection returns hello_required. error.status is the server's HTTP status when the server refused; error.outcome_unknown is true when the server may have acted, so read the claim state before trying again.",
   "service_state": {
     "binding": {
       "device_id": "22222222-2222-4222-8222-222222222222",
@@ -395,6 +395,142 @@
         "error": {
           "code": "unknown_command"
         }
+      }
+    },
+    {
+      "name": "sign_poll_confirm_mac",
+      "queue_before": [
+        {
+          "kind": "confirm_mac",
+          "payload_b64": "",
+          "expires_at": 4102444800
+        }
+      ],
+      "request": {
+        "signer_protocol": 1,
+        "id": "r18",
+        "command": "cloud_sign_poll",
+        "args": {}
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r18",
+        "ok": true,
+        "result": {
+          "requests": [
+            {
+              "request_id": "sign_3",
+              "kind": "confirm_mac",
+              "payload_b64": "",
+              "expires_at": 4102444800
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sign_result_started",
+      "request": {
+        "signer_protocol": 1,
+        "id": "r19",
+        "command": "cloud_sign_result",
+        "args": {
+          "request_id": "sign_3",
+          "outcome": "started"
+        }
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r19",
+        "ok": true,
+        "result": {}
+      }
+    },
+    {
+      "name": "sign_result_wrong_kind",
+      "request": {
+        "signer_protocol": 1,
+        "id": "r20",
+        "command": "cloud_sign_result",
+        "args": {
+          "request_id": "sign_3",
+          "outcome": "no_key"
+        }
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r20",
+        "ok": false,
+        "error": {
+          "code": "invalid_argument"
+        }
+      }
+    },
+    {
+      "name": "sign_result_confirmed",
+      "request": {
+        "signer_protocol": 1,
+        "id": "r21",
+        "command": "cloud_sign_result",
+        "args": {
+          "request_id": "sign_3",
+          "outcome": "confirmed"
+        }
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r21",
+        "ok": true,
+        "result": {}
+      }
+    },
+    {
+      "name": "sign_poll_device_proof_without_key",
+      "queue_before": [
+        {
+          "kind": "device_proof",
+          "payload_b64": "AAAA",
+          "expires_at": 4102444800
+        }
+      ],
+      "request": {
+        "signer_protocol": 1,
+        "id": "r22",
+        "command": "cloud_sign_poll",
+        "args": {}
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r22",
+        "ok": true,
+        "result": {
+          "requests": [
+            {
+              "request_id": "sign_4",
+              "kind": "device_proof",
+              "payload_b64": "AAAA",
+              "expires_at": 4102444800
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sign_result_no_key",
+      "request": {
+        "signer_protocol": 1,
+        "id": "r23",
+        "command": "cloud_sign_result",
+        "args": {
+          "request_id": "sign_4",
+          "outcome": "no_key"
+        }
+      },
+      "response": {
+        "signer_protocol": 1,
+        "id": "r23",
+        "ok": true,
+        "result": {}
       }
     }
   ]

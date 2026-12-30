@@ -1,6 +1,7 @@
 //! Cloud setup orchestration and CLI output.
 
 mod aws;
+mod confirm;
 mod gcp;
 mod stack;
 
@@ -501,6 +502,19 @@ fn daemon_failure(error: CliError) -> Failure {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
         CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
+        // The server refuses even the status read to anyone but an admin.
+        CliErrorCode::BackendRejected
+            if matches!(
+                error.details.get("reason_code"),
+                Some(RedactedValue::String(reason)) if reason == "not_org_admin"
+            ) =>
+        {
+            return Failure::new(
+                "not_org_admin",
+                "Only a workspace admin can connect a cloud account.",
+                "ask_admin",
+            );
+        }
         CliErrorCode::UnsafeSocketPath => {
             let mut failure = Failure::new(
                 "unsafe_socket_path",
@@ -549,7 +563,12 @@ fn connect(
         source: Some("bedrock".into()),
     })?;
     result.web_url = web_url(&features);
-    check_features(&features)?;
+    check_workspace(&features)?;
+    let confirmed = check_mac(&features).is_ok();
+    // The server says this again for every request. Say it before a person is asked for anything.
+    if !confirmed && args.attempt.is_none() && args.request_id.is_none() && !args.reconnect {
+        already_connected(&features)?;
+    }
 
     let verbose = args.verbose
         && invocation.output_mode == OutputMode::Human
@@ -582,6 +601,10 @@ fn connect(
         }
     }
 
+    // Everything that needs no person is settled now, so a person is asked last and once.
+    if !confirmed {
+        confirm_this_mac(invocation, deadline)?;
+    }
     let body = CloudConnectEnsure {
         source: args.source.slug().into(),
         reconnect: args.reconnect,
@@ -591,12 +614,23 @@ fn connect(
         observed_aws_account_id: Some(account.clone()),
         gcp_target: None,
     };
-    let mut attempt = call(invocation, deadline, |timeout_ms| {
-        Command::CloudConnectEnsure {
-            body: body.clone(),
-            timeout_ms,
+    let ensure = || {
+        call(invocation, deadline, |timeout_ms| {
+            Command::CloudConnectEnsure {
+                body: body.clone(),
+                timeout_ms,
+            }
+        })
+    };
+    let mut attempt = match ensure() {
+        // The server has a key for this Mac but the app does not, for example on a new Mac set up
+        // from an old one: keys are never copied. Nothing was sent, so confirm and send it once.
+        Err(error) if confirmed && app_key_missing(&error) => {
+            confirm_this_mac(invocation, deadline)?;
+            ensure()?
         }
-    })?;
+        reply => reply?,
+    };
     result.state = string(&attempt, "state").map(str::to_owned);
     result.web_url = web_url(&attempt).or(result.web_url.take());
     if let Some(id) = string(&attempt, "attempt_id").filter(|id| cloud_uuid(id)) {
@@ -758,6 +792,12 @@ fn plan_lines(attempt: &Value, metrics: bool) -> Vec<String> {
 }
 
 fn check_features(status: &Value) -> Result<(), Failure> {
+    check_workspace(status)?;
+    check_mac(status)
+}
+
+/// Whether this workspace, app and Mac can connect at all, confirmed or not.
+fn check_workspace(status: &Value) -> Result<(), Failure> {
     let agent = status["agent_connect"].as_object().ok_or_else(|| {
         Failure::new(
             "server_unsupported",
@@ -779,16 +819,59 @@ fn check_features(status: &Value) -> Result<(), Failure> {
             "use_web",
         ));
     }
+    Ok(())
+}
+
+/// Whether the server has a key a person confirmed for this Mac.
+fn check_mac(status: &Value) -> Result<(), Failure> {
     if status["agent_connect"]["keys"]["device"] != true {
         let mut error = Failure::new(
             "keys_not_enrolled",
-            "Open Ottto Settings and set up command-line connect.",
+            "This Mac is not confirmed for cloud connect.",
             "set_up_on_mac",
         );
         error.reason = string(&status["agent_connect"]["keys"], "reason").map(Into::into);
         return Err(error);
     }
     Ok(())
+}
+
+fn already_connected(status: &Value) -> Result<(), Failure> {
+    let connected = status["accounts"].as_array().is_some_and(|accounts| {
+        accounts.iter().any(|account| {
+            account["source"] == "bedrock"
+                && account["scope"] == "organization"
+                && account["is_active"] == true
+        })
+    });
+    if connected {
+        return Err(reconnect_required());
+    }
+    Ok(())
+}
+
+fn reconnect_required() -> Failure {
+    Failure::new(
+        "reconnect_required",
+        "Bedrock is already connected. Add --reconnect to replace it.",
+        "fix_flags",
+    )
+}
+
+/// Has a person confirm this Mac. The app's word alone is not enough: go on only when the server
+/// has the key.
+fn confirm_this_mac(invocation: &Invocation, deadline: Instant) -> Result<(), Failure> {
+    confirm::confirm_mac(invocation, deadline)?;
+    let features = call(invocation, deadline, |_| Command::CloudStatus {
+        source: Some("bedrock".into()),
+    })?;
+    check_mac(&features).map_err(|_| confirm::check_stopped())?;
+    progress(invocation, "mac_confirmed", json!({}));
+    Ok(())
+}
+
+fn app_key_missing(error: &Failure) -> bool {
+    error.code == "keys_not_enrolled" && error.reason.as_deref() == Some("app_key_missing")
 }
 
 fn poll_command(id: &str, expect: &Expect, timeout_ms: u64) -> Command {
@@ -1009,11 +1092,11 @@ fn ensure_settled(attempt: &Value, result: &mut ResultState) -> Option<Result<()
         // connection may be another AWS account than this sign-in, so name no account.
         Some("connected") => {
             result.account_id = None;
+            let known = reconnect_required();
             Some(Err(normalize_error(Failure::new(
-                string(attempt, "code").unwrap_or("reconnect_required"),
-                string(attempt, "message")
-                    .unwrap_or("Bedrock is already connected. Add --reconnect to replace it."),
-                "fix_flags",
+                string(attempt, "code").unwrap_or(&known.code),
+                string(attempt, "message").unwrap_or(&known.message),
+                &known.next_action,
             ))))
         }
         Some("saved") => Some(Ok(())),
@@ -1103,6 +1186,10 @@ fn resume_after(
                 && args.setup_code.is_none()
                 && error.next_action != "restart"))
     {
+        return None;
+    }
+    // The person said no to connecting from this Mac: offer no command to repeat it.
+    if error.reason.as_deref() == Some(confirm::TURNED_OFF) {
         return None;
     }
     let request_id = result
@@ -1326,7 +1413,7 @@ mod tests {
     use crate::Cli;
     use clap::Parser;
 
-    fn connect_args(extra: &[&str]) -> CloudConnectArgs {
+    pub(super) fn connect_args(extra: &[&str]) -> CloudConnectArgs {
         let mut argv = vec!["ottto", "cloud", "connect", "--source", "bedrock"];
         argv.extend_from_slice(extra);
         let cli = Cli::try_parse_from(argv).unwrap();
@@ -2283,8 +2370,74 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(missing_key.next_action, "set_up_on_mac");
+        assert!(check_workspace(&json!({
+            "signer": "available",
+            "agent_connect": {"enabled": true, "keys": {"device": false, "reason": "no_keys"}},
+        }))
+        .is_ok());
         assert_eq!(missing_key.reason.as_deref(), Some("revoked"));
         assert_eq!(exit_code(&timed_out()), 61);
         assert_eq!(exit_code(&invalid_server()), 17);
+    }
+
+    /// [regress] A member's refusal used to read as an invalid server response.
+    #[test]
+    fn a_refused_status_read_says_who_can_connect() {
+        let mut details = std::collections::BTreeMap::new();
+        details.insert(
+            "reason_code".to_string(),
+            RedactedValue::String("not_org_admin".into()),
+        );
+        let mut error = CliError {
+            code: CliErrorCode::BackendRejected,
+            message: "Ottto rejected the request.".into(),
+            retryable: false,
+            details,
+        };
+        let refused = daemon_failure(error.clone());
+        assert_eq!(refused.code, "not_org_admin");
+        assert_eq!(refused.next_action, "ask_admin");
+        error.details.clear();
+        assert_eq!(daemon_failure(error).code, "invalid_server_field");
+    }
+
+    /// [behaviour] Only an active workspace connection of this source stops a new connect.
+    #[test]
+    fn an_active_workspace_connection_is_named_before_a_person_is_asked() {
+        let accounts = |source: &str, scope: &str, active: bool| json!({"accounts": [{"source": source, "scope": scope, "is_active": active}]});
+        let error = already_connected(&accounts("bedrock", "organization", true)).unwrap_err();
+        assert_eq!(error.code, "reconnect_required");
+        assert_eq!(error.next_action, "fix_flags");
+        for open in [
+            accounts("vertex", "organization", true),
+            accounts("bedrock", "user", true),
+            accounts("bedrock", "organization", false),
+            json!({}),
+        ] {
+            assert!(already_connected(&open).is_ok(), "{open}");
+        }
+    }
+
+    /// [behaviour] What the server still refuses after the check keeps its own words, so the
+    /// person learns what is missing.
+    #[test]
+    fn refusals_after_the_check_say_what_is_missing() {
+        let email = normalize_error(Failure::new(
+            "email_not_verified",
+            "Verify your email address before connecting a cloud account.",
+            "verify_email",
+        ));
+        assert_eq!(email.next_action, "verify_email");
+        assert!(email.message.contains("email address"));
+        let mut method = Failure::new(
+            "use_web",
+            "Set up Touch ID or a passkey to approve cloud connect",
+            "use_web",
+        );
+        method.reason = Some("no_approval_method".into());
+        let method = normalize_error(method);
+        assert_eq!(method.code, "no_approval_method");
+        assert_eq!(method.next_action, "use_web");
+        assert!(method.message.contains("Touch ID or a passkey"));
     }
 }

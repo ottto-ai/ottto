@@ -1208,7 +1208,8 @@ fn handle_command_with_work(
         | LocalControlCommand::CloudConnectEnsure { .. }
         | LocalControlCommand::CloudConnectSubmit { .. }
         | LocalControlCommand::CloudConnectPoll { .. }
-        | LocalControlCommand::CloudConnectCancel { .. }) => {
+        | LocalControlCommand::CloudConnectCancel { .. }
+        | LocalControlCommand::CloudConnectConfirmMac { .. }) => {
             Ok(cloud_connect::dispatch_agent(daemon, command))
         }
         LocalControlCommand::AuthStart => to_value(auth_start(daemon, &authorization)?),
