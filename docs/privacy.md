@@ -77,8 +77,7 @@ policy lists the data and the companies.
 - Source code, file contents and diffs, apart from what is listed above
 - Model responses, and the output of tools and commands in your sessions
 - Prompt text beyond the first words covered by Names and text
-- Credentials and other secrets, such as API keys, sign-in tokens, passwords and
-  browser cookies
+- Saved credentials, such as API keys, sign-in tokens, passwords and browser cookies
 
 Names, short text and tool descriptions are sent as written. They can contain anything
 a person or a tool's author put there.
