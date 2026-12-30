@@ -18,6 +18,7 @@ use crate::snapshots::claude_request_money::body::{
     reported_model_effort, ClaudeLiveKey, ClaudeRequestUsageOrigin,
 };
 use crate::snapshots::claude_request_money::ClaudeMoneyTokens;
+use crate::snapshots::sources::claude::census::usage_ledger::claude_api_can_attach;
 use crate::snapshots::{
     claude_api_cache_creation, claude_api_matches_transcript_occurrence,
     claude_index_path_family_member, claude_index_path_member_ref, claude_trace_owner_session_id,
@@ -73,7 +74,7 @@ pub(super) fn holders(
 
 /// Move one matched transcript request from its estimated grain to its
 /// reported grain: priced => telemetry_matched, no cost => telemetry_unpriced
-/// (server rule). Counts never change. False when the estimated grain cannot
+/// (server rule). False when the estimated grain cannot
 /// give it back (then it stays estimated and is disclosed).
 fn attach_one(
     item: &mut SnapshotItem,
@@ -92,6 +93,11 @@ fn attach_one(
     let Some(occurrence) = claude_usage_occurrences.get_mut(row.request_id.as_str()) else {
         return false;
     };
+    // A zero-usage response has no grain. Taking its request count could
+    // consume another response in the same slot.
+    if occurrence.usage.is_zero() {
+        return false;
+    }
     // The hour the estimated key is placed in (`occurrence_key`): its clock,
     // else the file's fallback; none or unreadable places no key.
     let clock = occurrence.timestamp.as_deref();
@@ -176,6 +182,9 @@ fn attach_one(
     if !taken {
         return false;
     }
+    // Take the file's tokens first. Identity and usage rows must now see
+    // the same output as the reported slot.
+    occurrence.usage.output_tokens = row.output_tokens;
     let tokens = ClaudeMoneyTokens::from_usage(&if row.cost_usd_micros.is_some() {
         occurrence.usage_with_advisor()
     } else {
@@ -443,9 +452,8 @@ fn grain_near_miss(
 
 /// Attach the page's already-decoded API rows (`ClaudeApiEvidenceRead`, the
 /// live sidecar read incl. its paid preload) to transcript-counted requests
-/// through the source-neutral join, once per family root. Compatibility is
-/// the existing owner `claude_api_matches_transcript_occurrence` (a sidecar
-/// thinking count of 0 matches). Row-driven: no per-row map is built.
+/// through the source-neutral join, once per family root. Row-driven:
+/// no per-row map is built.
 pub(crate) fn attach_page(items: &mut [SnapshotItem], read: &ClaudeApiEvidenceRead) {
     let _spent = PageSpent::start("page.attach");
     let families = timed("attach.families", || page_families(items));
@@ -540,9 +548,7 @@ pub(crate) fn attach_page(items: &mut [SnapshotItem], read: &ClaudeApiEvidenceRe
                             && items.borrow()[*holder]
                                 .claude_usage_occurrences
                                 .get(row.request_id.as_str())
-                                .is_some_and(|occurrence| {
-                                    claude_api_matches_transcript_occurrence(row, occurrence)
-                                })
+                                .is_some_and(|occurrence| claude_api_can_attach(row, occurrence))
                     })
                 },
                 |event| match event {

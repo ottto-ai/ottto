@@ -42,6 +42,7 @@ mod claude_family_stamp_removal_tests {
     include!("tests/claude_family_stamp_removal_tests.rs");
 }
 mod e2_identity_pipeline_tests {
+    mod reported_output;
     mod telemetry_coverage;
     include!("tests/e2_identity_pipeline_tests.rs");
 }
