@@ -3,7 +3,7 @@
 //! Full reads it. Passes save and reload; `restart` drops the in-memory
 //! service state. Every input is synthetic.
 use super::super::*;
-use crate::snapshot_roots::confirmed::{Registry, Scope};
+use crate::snapshot_roots::confirmed::{tests::SAVES, Registry, Scope};
 
 const SESSION: &str = IDENTITY_PIPELINE_ROOT;
 const OTHER: &str = "3448a80a-f36e-4cbc-a5bb-50fc66430ba5";
@@ -49,6 +49,8 @@ fn set_stopped(home: &OracleHome, name: &str, stopped: bool) {
 }
 
 fn command(home: &OracleHome, mut value: Value) -> Option<Value> {
+    // Keep control dispatch out of the scan runner's ordered effect trace.
+    let _dispatch = Recording::start();
     let _home = EnvVarGuard::set_path("HOME", &home.fixture.home);
     value["request_id"] = json!("folders");
     value["protocol_version"] = json!(16);
@@ -75,21 +77,14 @@ fn change_sending(home: &OracleHome, id: &str, stopped: bool) {
     let mut stale = change.clone();
     stale["id"] = json!("unknown");
     assert!(command(home, stale).is_none());
-    let recording = Recording::start();
+    let before = SAVES.get();
     for _ in 0..2 {
         assert_eq!(
             command(home, change.clone()).unwrap(),
             json!({"schema_version":1,"source":source,"id":id,"stopped":stopped})
         );
     }
-    assert_eq!(
-        recording
-            .take()
-            .iter()
-            .filter(|e| e.label == "save_transcript_folders")
-            .count(),
-        1
-    );
+    assert_eq!(SAVES.get() - before, 1);
     let list = command(
         home,
         json!({"command":"transcript_folders_list","source":source}),
@@ -121,6 +116,7 @@ fn automatic_and_command_admission_send_identical_bodies() {
         let recording = Recording::start();
         let server = OracleServer::new(source, recording.handle());
         let mut auto = OracleHome::new(source, &server);
+        auto.row = "automatic_folder";
         if source == SnapshotSource::ClaudeCode {
             std::fs::remove_file(auto.transcript()).unwrap();
         }
@@ -134,7 +130,12 @@ fn automatic_and_command_admission_send_identical_bodies() {
         let registered = Registry::load(&auto.support).unwrap();
         let server = OracleServer::new(source, recording.handle());
         let mut manual = OracleHome::new(source, &server);
+        manual.row = "command_folder";
         manual.fixture.home.clone_from(&auto.fixture.home);
+        let _secrets = EnvVarGuard::set_path(
+            OTTTO_SECRET_FALLBACK_DIR_ENV,
+            &auto.fixture.base.join("oracle-secrets"),
+        );
         let reply = command(
             &manual,
             json!({"command":"transcript_folder_add","source":source,"path":path}),
@@ -680,7 +681,7 @@ fn replay_after_deletion(stop: bool) -> Replayed {
         let after = home.cycle(&server, &recording);
         assert_holds(&after, &server, &placement);
         holds.push(stopped_holds(&after));
-        change_sending(&home, &id, false);
+        set_stopped(&home, "stoppable", false);
     }
     let mut last = home.cycle(&server, &recording);
     assert!(last.finish.is_ok(), "{:?}", last.finish);

@@ -106,7 +106,7 @@ impl Registry {
 
     pub(crate) fn save(&self, support: &Path) -> Checked<()> {
         #[cfg(test)]
-        crate::test_effects::record("save_transcript_folders", vec![]);
+        tests::SAVES.set(tests::SAVES.get() + 1);
         let bytes = serde_json::to_vec(self).map_err(|_| "save_failed")?;
         ottto_core::write_owner_only_file_atomic(&support.join(FILE), &bytes)
             .map_err(|_| "save_failed")

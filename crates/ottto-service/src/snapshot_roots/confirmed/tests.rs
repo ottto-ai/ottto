@@ -3,6 +3,10 @@ use super::*;
 use crate::test_scratch::ScratchDir;
 use std::os::unix::fs::symlink;
 
+thread_local! {
+    pub(crate) static SAVES: Cell<usize> = const { Cell::new(0) };
+}
+
 pub(crate) fn change_roster(support: &Path, source: SnapshotSource) {
     let mut registry = Registry::load(support).unwrap();
     registry.rows.push(Row {
@@ -308,6 +312,7 @@ fn recognition_saves_only_new_marked_homes_together() {
         let mut db = Registry::load(&support).unwrap();
         db.add(&home, source, &known).unwrap();
         db.rows[0].stopped = true;
+        let original = db.rows[0].clone();
         db.save(&support).unwrap();
         let first = mark(&format!("{prefix}-work"));
         let second = mark(&format!("{container}/personal"));
@@ -320,12 +325,12 @@ fn recognition_saves_only_new_marked_homes_together() {
         let broken = home.join(broken);
         use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(&broken).unwrap();
-        fs::set_permissions(&broken, fs::Permissions::from_mode(0)).unwrap();
-        let recording = crate::test_effects::Recording::start();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = SAVES.get();
         assert!(db.recognize(&support, &home, source, &[]));
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
         let mut saved = Registry::load(&support).unwrap();
-        assert!(saved.rows[0] == db.rows[0] && saved.rows[0].stopped);
+        assert!(saved.rows[0] == original);
         let added: Vec<_> = saved.rows[1..]
             .iter()
             .map(|r| (&r.path, r.stopped))
@@ -334,14 +339,7 @@ fn recognition_saves_only_new_marked_homes_together() {
         expected.sort();
         assert_eq!(added, expected);
         assert!(!saved.recognize(&support, &home, source, &[]));
-        assert_eq!(
-            recording
-                .take()
-                .iter()
-                .filter(|e| e.label == "save_transcript_folders")
-                .count(),
-            1
-        );
+        assert_eq!(SAVES.get() - before, 1);
         mark(&format!("{prefix}-later"));
         let old = saved.rows.clone();
         assert!(!saved.recognize(&support.join(FILE), &home, source, &[]));
@@ -357,6 +355,7 @@ fn codex_recognition_skips_a_copy_even_at_another_depth() {
     for (dir, name) in [
         (".codex", "sessions/2026/01/a.jsonl"),
         (".codex-copy", "archived_sessions/a.jsonl"),
+        (".codex-linked-copy", "sessions/c.jsonl"),
         (".codex-new", "sessions/2026/02/b.jsonl.zst"),
         (".codex-other", "sessions/b.jsonl.zst"),
     ] {
@@ -365,6 +364,10 @@ fn codex_recognition_skips_a_copy_even_at_another_depth() {
         fs::write(file, []).unwrap();
         fs::write(home.join(dir).join("config.toml"), []).unwrap();
     }
+    let relocated = home.join("archive");
+    fs::create_dir(&relocated).unwrap();
+    fs::write(relocated.join("c.jsonl"), []).unwrap();
+    symlink(relocated, home.join(".codex/archived_sessions")).unwrap();
     let mut db = Registry::load(&support).unwrap();
     assert!(db.recognize(&support, &home, source, &[]));
     assert_eq!(db.rows.len(), 1);

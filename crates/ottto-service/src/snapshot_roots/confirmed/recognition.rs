@@ -81,7 +81,11 @@ impl Registry {
                     continue;
                 }
                 let path = entry.path();
-                if !skip(&path) && !support.starts_with(&path) {
+                // A regular home file such as .claude.json needs no slot lookup.
+                if !skip(&path)
+                    && !support.starts_with(&path)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                {
                     paths.push(path);
                 }
             }
@@ -130,23 +134,35 @@ fn overlaps_codex(
     scan_homes: &[PathBuf],
 ) -> io::Result<bool> {
     let source = SnapshotSource::Codex;
-    let earlier = rows.iter().filter(|r| r.source == source).map(|r| &r.path);
-    let homes = covered
+    let configured = covered
         .iter()
-        .chain(earlier)
         .chain(scan_homes)
-        .map(PathBuf::as_path);
+        .map(|home| (home.as_path(), true));
+    let registered = rows
+        .iter()
+        .filter(|r| r.source == source)
+        .map(|r| (r.path.as_path(), false));
     let mut seen = HashSet::new();
     let mut names = HashSet::new();
-    for home in std::iter::once(candidate)
-        .chain(homes)
-        .filter(|p| seen.insert(*p))
+    for (home, configured) in std::iter::once((candidate, false))
+        .chain(configured)
+        .chain(registered)
     {
+        if !seen.insert(home) {
+            continue;
+        }
         if home != candidate && names.is_empty() {
             break;
         }
         for root in folder_roots(source, home) {
-            match fs::symlink_metadata(&root) {
+            // The existing scan can read a relocated configured root. Never
+            // follow a link in a candidate or below any root.
+            let metadata = if configured {
+                fs::metadata(&root)
+            } else {
+                fs::symlink_metadata(&root)
+            };
+            match metadata {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
                 Ok(m) if !m.is_dir() => continue,
@@ -159,18 +175,17 @@ fn overlaps_codex(
                     let kind = entry.file_type()?;
                     if kind.is_dir() {
                         dirs.push(entry.path());
-                    } else if kind.is_file() {
-                        let name = entry.file_name();
-                        if home != candidate {
-                            if names.contains(&name) {
-                                return Ok(true);
-                            }
-                        } else if crate::snapshots::transcript_path_admitted(
-                            source,
-                            Path::new(&name),
-                        ) {
-                            names.insert(name);
+                    }
+                    if !kind.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    if home != candidate {
+                        if names.contains(&name) {
+                            return Ok(true);
                         }
+                    } else if crate::snapshots::transcript_path_admitted(source, Path::new(&name)) {
+                        names.insert(name);
                     }
                 }
             }
