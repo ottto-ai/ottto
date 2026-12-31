@@ -284,7 +284,7 @@ expect_no_log 'gh enqueue'
 # Two runs start at once and the older one is cancelled; its checks have the
 # higher ids. The newer run is judged alone.
 LINUX_RUN="510|pull_request|7|main||.github/workflows/linux-tests.yml"
-green_case cancelled-run-is-left-out-for-a-newer-one
+green_case newer-run-is-judged-alone
 workflow_runs "490|pull_request|7|main|||cancelled" "500|pull_request" "$LINUX_RUN"
 pr_checks checks 500 "10|Rust contracts|completed|skipped|500" \
   "95|Public surface checks|completed|skipped|490" \
@@ -319,18 +319,24 @@ expect_output '"Rust contracts" notready:cancelled run'
 expect_output '"Public surface checks" notready:cancelled run'
 expect_no_log 'gh enqueue'
 
-# A cancelled run that is the newest one is not replaced by an older green one.
+# The newest run was cancelled: an older green one doesn't replace it, whichever
+# has the higher check ids.
 green_case newest-run-cancelled-is-not-green
 workflow_runs "500|pull_request" "520|pull_request|7|main|||cancelled" "$LINUX_RUN"
-pr_checks checks 500 "10|Rust contracts|completed|skipped|500" "95|Public surface checks|completed|skipped|520"
+pr_checks checks 500 "10|Rust contracts|completed|skipped|500" "20|Public surface checks|completed|success|520"
 run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" missing'
 expect_output '"Public surface checks" notready:cancelled run'
 expect_no_log 'gh enqueue'
 
-# A cancelled run of another workflow has no newer run of its own.
-green_case newer-run-of-another-workflow-does-not-count
-workflow_runs "500|pull_request|7|main|||cancelled" "$LINUX_RUN"
+# Green, then cancelled, then one that has only started: the old green is no
+# evidence for the newest run.
+green_case older-green-does-not-stand-in-for-the-newest-run
+workflow_runs "480|pull_request" "490|pull_request|7|main|||cancelled" "500|pull_request" "$LINUX_RUN"
+pr_checks checks 480 "10|Rust contracts|completed|skipped|480" "95|Public surface checks|completed|skipped|490"
 run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" missing'
+expect_output '"Public surface checks" missing'
 expect_no_log 'gh enqueue'
 
 # A busy commit lists its check runs over several pages: the guard reads them

@@ -297,14 +297,13 @@ refuse_denied_text() {
 }
 
 # Prints "<verdict>|<detail>" for the required checks on $1, judging for each
-# name the newest check run that belongs to a pull_request workflow run for
-# this PR and base in that check's workflow. <verdict> is success (all passed), red (at least one
+# name the newest check run in the newest pull_request run of that check's workflow for
+# this PR and base. <verdict> is success (all passed), red (at least one
 # finished without success; <detail> names them) or wait (<detail> lists the
 # others as missing, pending or notready:<skipped|neutral|cancelled run>).
-# A push or marking the PR ready can start two runs of a workflow, and GitHub
-# cancels one. Its checks can get higher ids than those of the run that goes on, so a
-# cancelled run is left out once a newer run of its workflow exists. Without a
-# newer one, a check that passed in a cancelled run is not ready. Check runs are read
+# Only the newest run counts: a push or marking the PR ready can start two runs
+# at once, and the checks of the older one, which GitHub cancels, can get the higher
+# ids. What passed in a cancelled run is not ready. Check runs are read
 # page by page (a busy commit can have more than 100); a listing that still does
 # not hold every run of the commit is "wait", never a verdict.
 # Returns non-zero on API errors. GitHub leaves pull_requests empty on runs for
@@ -339,9 +338,8 @@ checks_status() {
                 and ((.pull_requests // []) | length) == 0
                 and .head_branch == $pr_view.headRefName
                 and .head_repository.full_name == $head_repo))
-        | {id: .check_suite_id, path, run: .id, cancelled: (.conclusion == "cancelled")} ] as $all
-      | [ $all[] | . as $one
-          | select((.cancelled and any($all[]; .path == $one.path and .run > $one.run)) | not) ] as $suites
+        | {id: .check_suite_id, path, run: .id, cancelled: (.conclusion == "cancelled")} ]
+      | (group_by(.path) | map(max_by(.run))) as $suites
       | [ $checks.check_runs[]?
           | select(.head_sha == $sha)
           | .check_suite.id as $id
