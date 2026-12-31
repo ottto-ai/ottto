@@ -492,13 +492,16 @@ fn held_file_is_read_once_while_a_sending_sibling_is_shed() {
     assert_eq!(on_wire(&again, SESSION), 0);
 }
 
+/// Row 5's result: offered sessions, request counts and holds.
+type Replayed = (Vec<String>, BTreeMap<String, Value>, Vec<usize>);
+
 /// Row 5's flow: two sessions sent; then both grow, one file is deleted
 /// and a replay is pending under a new generation, so the next pass resets
 /// the index. With `stop` the folder is stopped across those changes, every pass
 /// holds, and it starts again; without it the service meets the changes at
-/// once. Returns the sessions the last pass offered and the server's request
-/// counts.
-fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
+/// once. Returns the sessions the last pass offered, the server's request
+/// counts and, with `stop`, the holds on the reset pass and the one after.
+fn replay_after_deletion(stop: bool) -> Replayed {
     let source = SnapshotSource::ClaudeCode;
     let recording = Recording::start();
     let server = OracleServer::new(source, recording.handle());
@@ -542,6 +545,7 @@ fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
     namespaces.remove(source.api_slug());
     crate::backfill::save_backfill_state(&home.support, &state).unwrap();
     std::fs::remove_file(&gone).unwrap();
+    let mut holds = Vec::new();
     let reset = |cycle: &mut Cycle| {
         let generation = cycle.index.replay_generation_for_test();
         assert_ne!(generation.as_deref(), Some("stale-generation"), "reset");
@@ -550,12 +554,15 @@ fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
         let mut replay = home.cycle(&server, &recording);
         reset(&mut replay);
         assert_holds(&replay, &server, &placement);
-        assert_eq!(stopped_holds(&replay), 1);
+        holds.push(stopped_holds(&replay));
         let held = &replay.index.quarantined_snapshot_fingerprints;
         assert!(
             !held.contains_key(held_other.as_ref().unwrap()),
             "deleted hold"
         );
+        let after = home.cycle(&server, &recording);
+        assert_holds(&after, &server, &placement);
+        holds.push(stopped_holds(&after));
         set_stopped(&home, "stoppable", false);
     }
     let mut last = home.cycle(&server, &recording);
@@ -575,7 +582,7 @@ fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
         .iter()
         .map(|(id, body)| (id.clone(), body["request_count"].clone()))
         .collect();
-    (offered, counts)
+    (offered, counts, holds)
 }
 
 /// Row 5. A replay and a file deleted while stopped send nothing. Start
@@ -585,7 +592,10 @@ fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn replay_and_deletion_while_stopped_then_start() {
-    let started = replay_after_deletion(true);
-    assert_eq!(started, replay_after_deletion(false));
-    assert_eq!(started.1[SESSION], 3, "the growth arrives");
+    let (offered, counts, holds) = replay_after_deletion(true);
+    let control = replay_after_deletion(false);
+    let seen = format!("{offered:?} {counts:?}, holds {holds:?}; without the stop {control:?}");
+    assert_eq!((&offered, &counts), (&control.0, &control.1), "{seen}");
+    assert_eq!(counts[SESSION], 3, "the growth arrives: {seen}");
+    assert_eq!(holds, [1, 1], "the live session stays held: {seen}");
 }
