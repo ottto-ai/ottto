@@ -718,3 +718,74 @@ fn replay_and_deletion_while_stopped_then_start() {
     assert_eq!(counts[OTHER], 2, "{seen}");
     assert_eq!(holds, [1, 1], "{seen}");
 }
+
+/// [money] An automatically registered older copy must not replace an
+/// accepted session with fewer requests when the original disappears.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn older_claude_copy_after_cleanup() {
+    let source = SnapshotSource::ClaudeCode;
+    let mut checks = vec![];
+    for before in [true, false] {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let mut home = OracleHome::new(source, &server);
+        home.row = if before {
+            "copy_before_cleanup"
+        } else {
+            "copy_after_cleanup"
+        };
+        let original = home.transcript();
+        let folder = home.fixture.home.join(".claude-work");
+        let copy = transcript_in(source, &folder.join("projects"), SESSION);
+        home.write_rows(&session_rows(source, SESSION, 2));
+        let first = home.cycle(&server, &recording);
+        assert_durable(&first);
+        assert_eq!(placed_bodies(&server)[SESSION]["request_count"], 2);
+        write_rows_at(&copy, &session_rows(source, SESSION, 2));
+        home.write_rows(&session_rows(source, SESSION, 3));
+        let grown = home.cycle(&server, &recording);
+        assert_durable(&grown);
+        let prior = emitted_route(&grown, source, &server);
+        assert_eq!(prior.accepted[SESSION].body["request_count"], 3);
+
+        for pass in 0..5 {
+            if pass == 0 || pass == 2 {
+                if (pass == 0) == before {
+                    std::fs::write(folder.join("settings.json"), b"{}").unwrap();
+                } else {
+                    std::fs::remove_file(&original).unwrap();
+                    home.age_listing();
+                }
+            }
+            if pass == 4 {
+                home.cold_restart();
+            }
+            let cycle = home.cycle(&server, &recording);
+            assert!(cycle.finish.is_ok(), "{:?}", cycle.finish);
+            let route = emitted_route(&cycle, source, &server);
+            let sent = route.snapshots.get(SESSION);
+            eprintln!(
+                "copy before_cleanup={before} pass={pass} sent={:?} accepted={}",
+                sent.map(|body| &body["request_count"]),
+                route.accepted[SESSION].body["request_count"]
+            );
+            if pass >= 2 {
+                assert_eq!(Registry::load(&home.support).unwrap().rows[0].path, folder);
+                checks.push((prior.clone(), route));
+            } else {
+                assert_eq!(route.accepted[SESSION].body["request_count"], 3);
+            }
+        }
+    }
+    for (prior, route) in checks {
+        transition::money_oracle::assert_no_smaller_reemit(
+            SESSION,
+            &prior,
+            &route,
+            &prior,
+            !route.snapshots.contains_key(SESSION),
+        );
+    }
+}

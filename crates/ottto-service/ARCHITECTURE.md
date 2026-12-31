@@ -305,8 +305,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   marked homes under the user's home and known profile containers before
   capturing the scan scope. New folders pass the same checks as a companion
   addition and share one atomic save. A Codex home sharing a session filename
-  with another covered home is left out of automatic registration. The check
-  compares names across active and archived trees without opening sessions.
+  with a covered home or another marked candidate is left out of automatic
+  registration. The comparison ignores a final `.zst` across active and
+  archived trees without opening sessions.
   The trusted companion lists, adds, removes and stops or resumes sending
   from registered folders through protocol 16. The daemon owns
   `transcript-folders.json` in its support directory. The schema 1 registry

@@ -948,6 +948,9 @@ pub(super) fn prepare_sync_source_inner(
 
     let scope =
         crate::snapshot_roots::confirmed::Scope::capture_with(support_dir, home, source, |db| {
+            if paced_due {
+                return;
+            }
             if db.recognize(
                 support_dir,
                 home,

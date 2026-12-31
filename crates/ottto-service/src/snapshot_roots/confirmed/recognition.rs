@@ -96,20 +96,21 @@ impl Registry {
         let Ok(covered) = legacy(home, source) else {
             return false;
         };
+        paths.retain(|path| !covered.contains(path) && marked(source, path));
         paths.sort_unstable();
         let before = self.rows.len();
         let mut comparisons = Comparisons::new();
-        for path in paths {
-            if covered.contains(&path)
-                || !marked(source, &path)
-                || self
-                    .add_with(source, &path, &covered, &mut comparisons)
-                    .is_err()
+        for path in &paths {
+            if self
+                .add_with(source, path, &covered, &mut comparisons)
+                .is_err()
             {
                 continue;
             }
             if let SnapshotSource::Codex = source {
-                if overlaps_codex(&path, &self.rows, &covered, scan_homes).unwrap_or(true) {
+                if overlaps_codex(path, &paths, &self.rows[..before], &covered, scan_homes)
+                    .unwrap_or(true)
+                {
                     self.rows.pop();
                 }
             }
@@ -121,6 +122,11 @@ impl Registry {
             self.rows.truncate(before);
             return false;
         }
+        eprintln!(
+            "transcript folders added source={} count={}",
+            source.api_slug(),
+            self.rows.len() - before
+        );
         self.absent = false;
         true
     }
@@ -129,6 +135,7 @@ impl Registry {
 /// Compare basenames even across dates and archives. Never open a transcript.
 fn overlaps_codex(
     candidate: &Path,
+    marked: &[PathBuf],
     rows: &[super::Row],
     covered: &[PathBuf],
     scan_homes: &[PathBuf],
@@ -137,11 +144,14 @@ fn overlaps_codex(
     let configured = covered
         .iter()
         .chain(scan_homes)
-        .map(|home| (home.as_path(), true));
+        .map(|home| (home.as_path(), !marked.contains(home)));
     let registered = rows
         .iter()
         .filter(|r| r.source == source)
-        .map(|r| (r.path.as_path(), false));
+        .map(|r| &r.path)
+        // All marked peers count, including those rejected earlier in this pass.
+        .chain(marked)
+        .map(|home| (home.as_path(), false));
     let mut seen = HashSet::new();
     let mut names = HashSet::new();
     for (home, configured) in std::iter::once((candidate, false))
@@ -180,12 +190,15 @@ fn overlaps_codex(
                         continue;
                     }
                     let name = entry.file_name();
-                    if home != candidate {
-                        if names.contains(&name) {
-                            return Ok(true);
-                        }
-                    } else if crate::snapshots::transcript_path_admitted(source, Path::new(&name)) {
-                        names.insert(name);
+                    if !crate::snapshots::transcript_path_admitted(source, Path::new(&name)) {
+                        continue;
+                    }
+                    let bytes = name.as_encoded_bytes();
+                    let session = bytes.strip_suffix(b".zst").unwrap_or(bytes);
+                    if home == candidate {
+                        names.insert(session.to_vec());
+                    } else if names.contains(session) {
+                        return Ok(true);
                     }
                 }
             }

@@ -26,7 +26,7 @@ fn view(row: &Row, available: bool) -> Value {
     } else {
         "unavailable"
     };
-    json!({"source":row.source,"id":row.id,"path":row.path,"state":state})
+    json!({"source":row.source,"id":row.id,"path":row.path,"state":state,"stopped":row.stopped})
 }
 
 pub(super) fn run(cmd: Command) -> Checked<Value> {
@@ -66,9 +66,7 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
         let mut folders = vec![];
         let mut last = None;
         for row in rows.by_ref().take(64) {
-            let mut folder = view(row, scope.folders().any(|f| f.id == row.id));
-            folder["stopped"] = json!(row.stopped);
-            folders.push(folder);
+            folders.push(view(row, scope.folders().any(|f| f.id == row.id)));
             last = Some(&row.id);
         }
         if !scope.current() {

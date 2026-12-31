@@ -354,10 +354,13 @@ fn codex_recognition_skips_a_copy_even_at_another_depth() {
     let source = SnapshotSource::Codex;
     for (dir, name) in [
         (".codex", "sessions/2026/01/a.jsonl"),
-        (".codex-copy", "archived_sessions/a.jsonl"),
+        (".codex-copy", "archived_sessions/a.jsonl.zst"),
         (".codex-linked-copy", "sessions/c.jsonl"),
-        (".codex-new", "sessions/2026/02/b.jsonl.zst"),
-        (".codex-other", "sessions/b.jsonl.zst"),
+        (".codex-old", "sessions/2026/02/b.jsonl.zst"),
+        (".codex-work", "sessions/b.jsonl"),
+        ("current", "sessions/recent.jsonl.zst"),
+        (".codex-current-copy", "sessions/recent.jsonl"),
+        (".codex-new", "sessions/unique.jsonl"),
     ] {
         let file = home.join(dir).join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -369,7 +372,7 @@ fn codex_recognition_skips_a_copy_even_at_another_depth() {
     fs::write(relocated.join("c.jsonl"), []).unwrap();
     symlink(relocated, home.join(".codex/archived_sessions")).unwrap();
     let mut db = Registry::load(&support).unwrap();
-    assert!(db.recognize(&support, &home, source, &[]));
+    assert!(db.recognize(&support, &home, source, &[home.join("current")]));
     assert_eq!(db.rows.len(), 1);
     assert_eq!(db.rows[0].path, home.join(".codex-new"));
 }
