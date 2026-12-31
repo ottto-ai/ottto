@@ -460,9 +460,17 @@ pub(crate) fn change_transcript_folders<T, E>(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let result = change()?;
+    change()
+}
+
+/// Called under the sync lock only after the registry is durable.
+pub(crate) fn transcript_folders_changed(source: SnapshotSource) {
+    use crate::snapshot_watcher::{defer_listing, ListingRequest, ListingTrigger};
     continuation::discard_retained();
-    Ok(result)
+    crate::snapshots::walk_idle::clear(source, "listing");
+    let mut listing = ListingRequest::default();
+    listing.record(ListingTrigger::Rescan);
+    defer_listing(source, listing);
 }
 
 #[cfg(test)]

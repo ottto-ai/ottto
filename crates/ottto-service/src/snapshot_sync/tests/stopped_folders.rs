@@ -48,6 +48,118 @@ fn set_stopped(home: &OracleHome, name: &str, stopped: bool) {
     registry.save(&home.support).unwrap();
 }
 
+fn command(home: &OracleHome, mut value: Value) -> Option<Value> {
+    let _home = EnvVarGuard::set_path("HOME", &home.fixture.home);
+    value["request_id"] = json!("folders");
+    value["protocol_version"] = json!(16);
+    value["schema_version"] = json!(1);
+    value["client_kind"] = json!("companion_app");
+    let response = crate::control::handle_request_with_peer(
+        &home.daemon,
+        serde_json::from_value(value).unwrap(),
+        Some(crate::control::LocalClientPeer::trusted_for_tests()),
+    );
+    response.payload
+}
+
+fn change_sending(home: &OracleHome, id: &str, stopped: bool) {
+    let source = home.source;
+    let change = json!({"command":"transcript_folder_set_stopped","source":source,"id":id,"stopped":stopped});
+    let mut wrong = change.clone();
+    wrong["source"] = json!(if source == SnapshotSource::Codex {
+        "claude_code"
+    } else {
+        "codex"
+    });
+    assert!(command(home, wrong).is_none());
+    let mut stale = change.clone();
+    stale["id"] = json!("unknown");
+    assert!(command(home, stale).is_none());
+    let recording = Recording::start();
+    for _ in 0..2 {
+        assert_eq!(
+            command(home, change.clone()).unwrap(),
+            json!({"schema_version":1,"source":source,"id":id,"stopped":stopped})
+        );
+    }
+    assert_eq!(
+        recording
+            .take()
+            .iter()
+            .filter(|e| e.label == "save_transcript_folders")
+            .count(),
+        1
+    );
+    let list = command(
+        home,
+        json!({"command":"transcript_folders_list","source":source}),
+    )
+    .unwrap();
+    assert_eq!(list["supports_stop"], true);
+    assert_eq!(list["folders"][0]["stopped"], stopped);
+}
+
+/// [money] Same physical files and registration id, two fresh destinations.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn automatic_and_command_admission_send_identical_bodies() {
+    for (source, name, marker, tree) in [
+        (
+            SnapshotSource::ClaudeCode,
+            ".claude-work",
+            ".claude.json",
+            "projects",
+        ),
+        (
+            SnapshotSource::Codex,
+            ".codex-work",
+            "config.toml",
+            "sessions",
+        ),
+    ] {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let mut auto = OracleHome::new(source, &server);
+        if source == SnapshotSource::ClaudeCode {
+            std::fs::remove_file(auto.transcript()).unwrap();
+        }
+        let path = auto.fixture.home.join(name);
+        std::fs::create_dir_all(path.join(tree)).unwrap();
+        std::fs::write(path.join(marker), []).unwrap();
+        write_session(source, &path.join(tree), 2);
+        let first = auto.cycle(&server, &recording);
+        assert_durable(&first);
+        assert_eq!(on_wire(&first, SESSION), 1);
+        let registered = Registry::load(&auto.support).unwrap();
+        let server = OracleServer::new(source, recording.handle());
+        let mut manual = OracleHome::new(source, &server);
+        manual.fixture.home.clone_from(&auto.fixture.home);
+        let reply = command(
+            &manual,
+            json!({"command":"transcript_folder_add","source":source,"path":path}),
+        )
+        .unwrap();
+        let mut db = Registry::load(&manual.support).unwrap();
+        assert_eq!(reply["folder"]["id"], db.rows[0].id);
+        db.rows[0].id.clone_from(&registered.rows[0].id);
+        db.save(&manual.support).unwrap();
+        let second = manual.cycle(&server, &recording);
+        assert_durable(&second);
+        let saved = |home: &OracleHome| {
+            std::fs::read(home.support.join("transcript-folders.json")).unwrap()
+        };
+        assert_eq!(
+            (saved(&auto), first.batches),
+            (saved(&manual), second.batches)
+        );
+        std::fs::rename(&path, auto.fixture.base.join("away")).unwrap();
+        change_sending(&manual, &db.rows[0].id, true);
+        std::fs::create_dir(path).unwrap();
+        change_sending(&manual, &db.rows[0].id, false);
+    }
+}
+
 fn transcript_in(source: SnapshotSource, tree: &Path, session: &str) -> PathBuf {
     match source {
         SnapshotSource::Codex => tree.join(format!("{session}.jsonl")),
@@ -278,7 +390,8 @@ fn stop_grow_restart_start(source: SnapshotSource) {
         );
     }
     let prior = route(&mut sent, source, &server);
-    set_stopped(&home, "stoppable", true);
+    let id = Registry::load(&home.support).unwrap().rows.remove(0).id;
+    change_sending(&home, &id, true);
     let placement = server.placement.lock().unwrap().clone();
     write_session(source, &tree, 3);
     let grown = home.cycle(&server, &recording);
@@ -292,10 +405,11 @@ fn stop_grow_restart_start(source: SnapshotSource) {
     let quiet = assert_quiet(&mut home, &server, &recording);
     assert_eq!(stopped_holds(&quiet), 1);
 
-    set_stopped(&home, "stoppable", false);
+    change_sending(&home, &id, false);
     let mut started = home.cycle(&server, &recording);
     assert!(started.finish.is_ok(), "{:?}", started.finish);
     assert_eq!(started.batches.len(), 1);
+    assert_eq!(on_wire(&started, SESSION), 1);
     assert!(!started.finalized.is_empty());
     assert_durable(&started);
     assert_eq!(stopped_holds(&started), 0);
@@ -566,7 +680,7 @@ fn replay_after_deletion(stop: bool) -> Replayed {
         let after = home.cycle(&server, &recording);
         assert_holds(&after, &server, &placement);
         holds.push(stopped_holds(&after));
-        set_stopped(&home, "stoppable", false);
+        change_sending(&home, &id, false);
     }
     let mut last = home.cycle(&server, &recording);
     assert!(last.finish.is_ok(), "{:?}", last.finish);

@@ -120,6 +120,17 @@ const ROWS: &[Row] = &[
         cells: [I, N, N, N, A, A, N, N, I, P, P, A],
     },
     Row {
+        name: "TranscriptFolderSetStopped",
+        authority: "Local",
+        sample: || LocalControlCommand::TranscriptFolderSetStopped {
+            schema_version: 0,
+            source: ottto_protocol::SessionLaunchProviderV1::Codex,
+            id: SecretString::new("synthetic"),
+            stopped: true,
+        },
+        cells: [I, N, N, N, A, A, N, N, I, P, P, A],
+    },
+    Row {
         name: "TranscriptFolderRemove",
         authority: "Local",
         sample: || LocalControlCommand::TranscriptFolderRemove {
@@ -679,6 +690,7 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
         LocalControlCommand::SessionLaunchRecentFolders { .. } => "SessionLaunchRecentFolders",
         LocalControlCommand::TranscriptFoldersList { .. } => "TranscriptFoldersList",
         LocalControlCommand::TranscriptFolderAdd { .. } => "TranscriptFolderAdd",
+        LocalControlCommand::TranscriptFolderSetStopped { .. } => "TranscriptFolderSetStopped",
         LocalControlCommand::TranscriptFolderRemove { .. } => "TranscriptFolderRemove",
         LocalControlCommand::AccountNicknames => "AccountNicknames",
         LocalControlCommand::AccountNicknameSet { .. } => "AccountNicknameSet",
@@ -1207,7 +1219,7 @@ fn vertex_hello_and_disabled_status_leave_no_state() {
 fn matrix_names_are_unique_exhaustive_and_cells_match_authority() {
     let names: BTreeSet<_> = ROWS.iter().map(|row| row.name).collect();
     let samples: BTreeSet<_> = ROWS.iter().map(|row| row_name(&(row.sample)())).collect();
-    assert_eq!(ROWS.len(), 68);
+    assert_eq!(ROWS.len(), 69);
     assert_eq!(names.len(), ROWS.len());
     assert_eq!(names, samples);
     assert_eq!(

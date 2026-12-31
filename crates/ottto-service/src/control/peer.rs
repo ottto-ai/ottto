@@ -43,7 +43,7 @@ impl LocalClientPeer {
     }
 
     #[cfg(test)]
-    pub(super) fn trusted_for_tests() -> Self {
+    pub(crate) fn trusted_for_tests() -> Self {
         Self {
             pid: None,
             euid: None,

@@ -66,13 +66,15 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
         let mut folders = vec![];
         let mut last = None;
         for row in rows.by_ref().take(64) {
-            folders.push(view(row, scope.folders().any(|f| f.id == row.id)));
+            let mut folder = view(row, scope.folders().any(|f| f.id == row.id));
+            folder["stopped"] = json!(row.stopped);
+            folders.push(folder);
             last = Some(&row.id);
         }
         if !scope.current() {
             return Err("registry_unavailable");
         }
-        let mut reply = json!({"schema_version":1,"folders":folders,"covered_paths":covered,"recent_process_homes":recent});
+        let mut reply = json!({"schema_version":1,"supports_stop":true,"folders":folders,"covered_paths":covered,"recent_process_homes":recent});
         if rows.next().is_some() {
             reply["next_after_id"] = json!(last)
         }
@@ -80,7 +82,7 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
     }
     crate::snapshot_sync::change_transcript_folders(|| {
         let mut registry = Registry::load(&support)?;
-        let reply = match cmd {
+        let (source, reply) = match cmd {
             Command::TranscriptFolderAdd {
                 schema_version,
                 source,
@@ -91,7 +93,10 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
                     app(schema_version, source)?,
                     std::path::Path::new(path.expose_secret()),
                 )?;
-                json!({"schema_version":1,"folder":view(&row,true)})
+                (
+                    row.source,
+                    json!({"schema_version":1,"folder":view(&row,true)}),
+                )
             }
             Command::TranscriptFolderRemove {
                 schema_version,
@@ -99,12 +104,34 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
                 id,
             } => {
                 let reply = json!({"schema_version":1,"id":id.expose_secret()});
-                registry.remove(app(schema_version, source)?, id.expose_secret())?;
-                reply
+                let source = app(schema_version, source)?;
+                registry.remove(source, id.expose_secret())?;
+                (source, reply)
+            }
+            Command::TranscriptFolderSetStopped {
+                schema_version,
+                source,
+                id,
+                stopped,
+            } => {
+                let source = app(schema_version, source)?;
+                let id = id.expose_secret();
+                let row = registry
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.source == source && r.id == id)
+                    .ok_or("stale_folder")?;
+                let reply = json!({"schema_version":1,"source":source,"id":id,"stopped":stopped});
+                if row.stopped == stopped {
+                    return Ok(reply);
+                }
+                row.stopped = stopped;
+                (source, reply)
             }
             _ => return Err("invalid_folder"),
         };
         registry.save(&support)?;
+        crate::snapshot_sync::transcript_folders_changed(source);
         Ok(reply)
     })
 }

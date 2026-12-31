@@ -48,6 +48,7 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         }
         Command::TranscriptFoldersList { .. }
         | Command::TranscriptFolderAdd { .. }
+        | Command::TranscriptFolderSetStopped { .. }
         | Command::TranscriptFolderRemove { .. } => (Access::Companion, false),
         Command::SessionLaunchPrepare { .. }
         | Command::SessionLaunchStatus { .. }
