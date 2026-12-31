@@ -522,6 +522,7 @@ struct Cycle {
     first_import_pages: usize,
     /// This pass's `codex_side_only_reselect` and `codex_side_only_first_binding` counts.
     side_only: [u64; 2],
+    pages: Vec<Value>,
 }
 
 impl Cycle {
@@ -928,7 +929,8 @@ impl OracleHome {
         let mut unacked_lost = BTreeMap::<String, u64>::new();
         let mut first_import_pages = 0;
         let mut side_only = [0; 2];
-        for page in pages.into_inner().unwrap() {
+        let pages = pages.into_inner().unwrap();
+        for page in &pages {
             for (slot, stage) in ["codex_side_only_reselect", "codex_side_only_first_binding"]
                 .into_iter()
                 .enumerate()
@@ -1068,6 +1070,7 @@ impl OracleHome {
             unacked_lost,
             first_import_pages,
             side_only,
+            pages,
         };
         let mut expected = Vec::new();
         if self.restarted {
@@ -3009,8 +3012,7 @@ fn scheduling_corpus(home: &OracleHome, seed_only: bool) -> Vec<(PathBuf, String
     paths
 }
 
-/// Every transcript `scheduling_corpus` writes for Claude, in name order,
-/// relative to the root.
+/// Every transcript `scheduling_corpus` writes for Claude, in name order, relative to the root.
 fn scheduling_claude_files() -> Vec<String> {
     [
         (0, IDENTITY_PIPELINE_ROOT),
@@ -4143,8 +4145,7 @@ fn settle_trio(
 /// [money] With Codex alone importing, the first page reads A and B at the
 /// first-import total and offers them in one POST, with C pending past it.
 /// With Claude also importing, each ordinary page offers one entity. Either
-/// way each entity earns one exact ACK, and the placed bodies, money and
-/// identity, are equal.
+/// way each entity earns one exact ACK, and the placed bodies, money and identity, are equal.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -4281,8 +4282,7 @@ fn first_import_pair_b_not_stored_gets_no_receipt() {
 
 /// [money] A reply that omits B from the shared first-import POST fails exact
 /// response validation: neither A nor B gets credit from it, though the
-/// server stored A. Both are offered again and each settles from its own
-/// exact ACK.
+/// server stored A. Both are offered again and each settles from its own exact ACK.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]

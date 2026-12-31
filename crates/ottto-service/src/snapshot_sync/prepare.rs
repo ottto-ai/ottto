@@ -1361,8 +1361,7 @@ pub(super) fn upload_owes(
         !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
             .unwrap_or(false);
     // A stopped file's pending head waits for Start; it owes no walk now.
-    let stopped_heads = index
-        .any_folder_stopped()
+    let stopped_heads = (index.any_folder_stopped() && !progress.pending_cache_heads.is_empty())
         .then(|| index.files.keys())
         .into_iter()
         .flatten()

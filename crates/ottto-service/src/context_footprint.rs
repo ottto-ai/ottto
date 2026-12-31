@@ -2084,7 +2084,6 @@ impl CwdProjection {
             projection: Arc::clone(self),
             cwds: Vec::new(),
             dropped: 0,
-            stopped: Vec::new(),
         })
     }
 
@@ -2193,26 +2192,13 @@ pub(crate) struct CwdObserver {
     projection: Arc<CwdProjection>,
     cwds: Vec<ObservedCwd>,
     dropped: u64,
-    /// Ordinals of scan roots in stopped folders: their files add no cwd.
-    stopped: Vec<u16>,
-}
-
-impl CwdObserver {
-    pub(crate) fn skipping(mut self: Box<Self>, stopped: Vec<u16>) -> Box<Self> {
-        self.stopped = stopped;
-        self
-    }
-    fn takes(&self, file: &FileView) -> bool {
-        file.source == SnapshotSource::ClaudeCode
-            && !file.root.is_some_and(|root| self.stopped.contains(&root))
-    }
 }
 
 impl LineObserver for CwdObserver {
     fn begin(&mut self, file: &FileView) -> Want {
         self.cwds.clear();
         self.dropped = 0;
-        if self.takes(file) {
+        if file.source == SnapshotSource::ClaudeCode {
             Want::Lines
         } else {
             Want::Skip
@@ -2238,7 +2224,7 @@ impl LineObserver for CwdObserver {
     }
 
     fn end(&mut self, file: &FileView, end: &DeliveryEnd) {
-        if self.takes(file) {
+        if file.source == SnapshotSource::ClaudeCode {
             let cwds = std::mem::take(&mut self.cwds);
             let incomplete = *end == DeliveryEnd::Incomplete;
             self.projection.merge(file, cwds, self.dropped, incomplete);
