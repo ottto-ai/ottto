@@ -134,15 +134,17 @@ pr_checks() {
     "93|Dependency review|completed|success|$suite"
 }
 
-# workflow_runs [<suite>|<event>[|<pr>|<base>|<head-owner>[|<path>]]]...
+# workflow_runs [<suite>|<event>[|<pr>|<base>|<head-owner>[|<path>[|<conclusion>]]]]...
+# The run's id is its suite's; a higher one is newer. <conclusion> defaults to
+# success; "none" is a run that has not ended.
 # <pr> defaults to 7 and <base> to main; an empty <pr> leaves pull_requests
 # empty, as GitHub does for fork PR runs. <head-owner> defaults to example,
 # <path> to .github/workflows/ci.yml.
 workflow_runs() {
-  local spec suite event prnum base owner path
+  local spec suite event prnum base owner path conclusion
   printf '[]' > "$case_dir/runs.tmp"
   for spec in "$@"; do
-    IFS='|' read -r suite event prnum base owner path <<EOF_SPEC
+    IFS='|' read -r suite event prnum base owner path conclusion <<EOF_SPEC
 $spec
 EOF_SPEC
     case "$spec" in
@@ -152,7 +154,9 @@ EOF_SPEC
     jq --argjson s "$suite" --arg e "$event" --arg h "$SHA" \
       --arg pr "$prnum" --arg base "${base:-main}" --arg owner "${owner:-example}" \
       --arg path "${path:-.github/workflows/ci.yml}" \
-      '. + [{check_suite_id: $s, event: $e, head_sha: $h, path: $path,
+      --arg conclusion "${conclusion:-success}" \
+      '. + [{id: $s, check_suite_id: $s, event: $e, head_sha: $h, path: $path,
+             conclusion: (if $conclusion == "none" then null else $conclusion end),
              head_branch: "feature",
              head_repository: {full_name: "\($owner)/repo"},
              pull_requests: (if $pr == "" then []
@@ -276,6 +280,66 @@ green_case linux-run-required
 workflow_runs "500|pull_request"
 run_guard 6 --timeout 0 7
 expect_output '"Rust tests (Linux)" missing'
+expect_no_log 'gh enqueue'
+
+# Two runs start at once and the older one is cancelled; its checks have the
+# higher ids. The newer run is judged alone.
+LINUX_RUN="510|pull_request|7|main||.github/workflows/linux-tests.yml"
+green_case newer-run-is-judged-alone
+workflow_runs "490|pull_request|7|main|||cancelled" "500|pull_request" "$LINUX_RUN"
+pr_checks checks 500 "10|Rust contracts|completed|skipped|500" \
+  "95|Public surface checks|completed|skipped|490" \
+  "96|Rust advisory audit|completed|cancelled|490"
+queue_json queue.1 OPEN "$SHA" QUEUED
+queue_json queue MERGED "$SHA" ""
+run_guard 0 7
+expect_count "$ENQUEUE_CALL" 1
+
+# The newer run has no checks yet: wait for them, neither green nor red.
+green_case cancelled-run-is-no-verdict-for-a-newer-one
+workflow_runs "490|pull_request|7|main|||cancelled" "500|pull_request|7|main|||none" "$LINUX_RUN"
+pr_checks checks 490 "10|Rust contracts|completed|cancelled|490"
+run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" missing'
+expect_output '"Public surface checks" missing'
+expect_no_log 'gh enqueue'
+
+# A failure in the newer run counts, whatever the cancelled one says.
+green_case newer-run-red-is-refused
+workflow_runs "490|pull_request|7|main|||cancelled" "500|pull_request" "$LINUX_RUN"
+pr_checks checks 490 "10|Rust contracts|completed|skipped|500" "20|Public surface checks|completed|failure|500"
+run_guard 4 7
+expect_output '"Public surface checks" concluded failure'
+expect_no_log 'gh enqueue'
+
+# Only a cancelled run: what passed in it is no evidence.
+green_case only-a-cancelled-run-is-not-green
+workflow_runs "500|pull_request|7|main|||cancelled" "$LINUX_RUN"
+run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" notready:cancelled run'
+expect_output '"Public surface checks" notready:cancelled run'
+expect_no_log 'gh enqueue'
+
+# The newest run was cancelled: an older green one doesn't replace it, whichever
+# has the higher check ids.
+green_case newest-run-cancelled-is-not-green
+workflow_runs "500|pull_request" "520|pull_request|7|main|||cancelled" "$LINUX_RUN"
+pr_checks checks 500 "10|Rust contracts|completed|skipped|500" "20|Public surface checks|completed|success|520" \
+  "95|Rust advisory audit|completed|success|520"
+run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" missing'
+expect_output '"Public surface checks" notready:cancelled run'
+expect_output '"Rust advisory audit" notready:cancelled run'
+expect_no_log 'gh enqueue'
+
+# Green, then cancelled, then one that has only started: the old green is no
+# evidence for the newest run.
+green_case older-green-does-not-stand-in-for-the-newest-run
+workflow_runs "480|pull_request" "490|pull_request|7|main|||cancelled" "500|pull_request|7|main|||none" "$LINUX_RUN"
+pr_checks checks 480 "10|Rust contracts|completed|skipped|480" "95|Public surface checks|completed|skipped|490"
+run_guard 6 --timeout 0 7
+expect_output '"Rust contracts" missing'
+expect_output '"Public surface checks" missing'
 expect_no_log 'gh enqueue'
 
 # A busy commit lists its check runs over several pages: the guard reads them

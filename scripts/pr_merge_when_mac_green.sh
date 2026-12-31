@@ -297,10 +297,13 @@ refuse_denied_text() {
 }
 
 # Prints "<verdict>|<detail>" for the required checks on $1, judging for each
-# name the newest check run that belongs to a pull_request workflow run for
-# this PR and base in that check's workflow. <verdict> is success (all passed), red (at least one
+# name the newest check run in the newest pull_request run of that check's workflow for
+# this PR and base. <verdict> is success (all passed), red (at least one
 # finished without success; <detail> names them) or wait (<detail> lists the
-# others as missing, pending or notready:<skipped|neutral>). Check runs are read
+# others as missing, pending or notready:<skipped|neutral|cancelled run>).
+# Only the newest run counts: a push or marking the PR ready can start two runs
+# at once, and the checks of the older one, which GitHub cancels, can get the higher
+# ids. What passed in a cancelled run is not ready. Check runs are read
 # page by page (a busy commit can have more than 100); a listing that still does
 # not hold every run of the commit is "wait", never a verdict.
 # Returns non-zero on API errors. GitHub leaves pull_requests empty on runs for
@@ -335,17 +338,20 @@ checks_status() {
                 and ((.pull_requests // []) | length) == 0
                 and .head_branch == $pr_view.headRefName
                 and .head_repository.full_name == $head_repo))
-        | {id: .check_suite_id, path} ] as $suites
+        | {id: .check_suite_id, path, run: .id, cancelled: (.conclusion == "cancelled")} ]
+      | (group_by(.path) | map(max_by(.run))) as $suites
       | [ $checks.check_runs[]?
           | select(.head_sha == $sha)
           | .check_suite.id as $id
-          | . + {path: ([ $suites[] | select(.id == $id) | .path ] | first)}
+          | . + ([ $suites[] | select(.id == $id) | {path, cancelled} ] | first // {})
           | select(.path != null) ] as $pr_checks
       | [ $required | to_entries[] | .key as $name | .value as $path
           | ([ $pr_checks[] | select(.name == $name and .path == $path) ] | sort_by(.id) | last)
           | { name: $name,
               state: (if . == null then "missing"
                 elif .status != "completed" then "pending"
+                elif .cancelled and any(.conclusion; . == "success" or . == "skipped" or . == "neutral")
+                  then "notready:cancelled run"
                 elif .conclusion == "success" then "success"
                 elif $name == "Rust contracts" and .conclusion == "skipped"
                   then "success"
