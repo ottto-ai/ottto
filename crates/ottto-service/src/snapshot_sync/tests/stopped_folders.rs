@@ -493,8 +493,8 @@ fn held_file_is_read_once_while_a_sending_sibling_is_shed() {
 }
 
 /// Row 5's flow: two sessions sent; then both grow, one file is deleted
-/// and the saved replay generation goes stale, so the next pass resets the
-/// index. With `stop` the folder is stopped across those changes, every pass
+/// and a replay is pending under a new generation, so the next pass resets
+/// the index. With `stop` the folder is stopped across those changes, every pass
 /// holds, and it starts again; without it the service meets the changes at
 /// once. Returns the sessions the last pass offered and the server's request
 /// counts.
@@ -534,6 +534,13 @@ fn replay_after_deletion(stop: bool) -> (Vec<String>, BTreeMap<String, Value>) {
     assert!(generation.is_some());
     *generation = Some("stale-generation".into());
     index.save_fixture(&home.index_path()).unwrap();
+    // A replay resets the index only while one is pending.
+    let mut state = crate::backfill::load_backfill_state(&home.support);
+    let replays = &mut state.completed_destination_replays;
+    replays.remove(source.api_slug());
+    let namespaces = &mut state.completed_destination_namespaces;
+    namespaces.remove(source.api_slug());
+    crate::backfill::save_backfill_state(&home.support, &state).unwrap();
     std::fs::remove_file(&gone).unwrap();
     let reset = |cycle: &mut Cycle| {
         let generation = cycle.index.replay_generation_for_test();

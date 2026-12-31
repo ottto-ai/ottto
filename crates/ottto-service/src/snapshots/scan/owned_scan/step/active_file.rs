@@ -29,7 +29,9 @@ impl OwnedSourceScan {
                 return true;
             }
             let before_body_read = active.parser.reader.consumed_bytes();
-            if let Some(delivery) = self.line_delivery.as_mut() {
+            // A stopped folder's file reaches no line observer.
+            let stopped = self.index.folder_stopped(&active.candidate.path);
+            if let Some(delivery) = self.line_delivery.as_mut().filter(|_| !stopped) {
                 delivery.begin_armed(&active, &self.roots);
             }
             let mut group_end = None;
