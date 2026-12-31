@@ -55,6 +55,11 @@ impl ScanIndex {
         self.save(path)
     }
 
+    /// The saved replay generation; a test sets it to meet a new one.
+    pub(crate) fn replay_generation_for_test(&mut self) -> &mut Option<String> {
+        &mut self.historical_replay_generation
+    }
+
     pub(crate) fn save_fixture_for_source(
         &mut self,
         path: &Path,

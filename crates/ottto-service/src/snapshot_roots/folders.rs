@@ -2,7 +2,7 @@
 use super::*;
 use crate::snapshots::SnapshotItem;
 use ottto_protocol::ClaudeConfigSlotOwnership;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,10 +131,14 @@ fn pair(configured: PathBuf) -> Result<(PathBuf, PathBuf)> {
 
 /// The page owns one ordinal per emitted session. No path or label enters
 /// a snapshot, even temporarily. Missing proof and disagreements are sticky.
+/// While a folder is stopped it also notes the sessions read, whatever the
+/// labels, and which of them a file in a folder that sends contributed to.
 #[derive(Default, Clone)]
 pub(crate) struct Page {
     bindings: Vec<Binding>,
     sessions: BTreeMap<String, Option<usize>>,
+    noted: BTreeSet<String>,
+    sending: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Page {
@@ -269,6 +273,25 @@ impl Page {
                 }
             })
             .or_insert(proof);
+    }
+
+    /// One file read for this item's session; `sending` when it is not in a
+    /// stopped folder.
+    pub(crate) fn note(&mut self, item: &SnapshotItem, sending: bool) {
+        let session = &item.source_session_id;
+        if !self.noted.contains(session) {
+            self.noted.insert(session.clone());
+        }
+        if sending && !self.sending.contains(session) {
+            self.sending.insert(session.clone());
+        }
+    }
+
+    /// Read only from stopped folders on this page: kept here, not sent.
+    /// A body with no noted file, such as live telemetry, is never held.
+    pub(crate) fn withholds(&self, item: &SnapshotItem) -> bool {
+        self.noted.contains(&item.source_session_id)
+            && !self.sending.contains(&item.source_session_id)
     }
 
     pub(crate) fn has_labels<'a>(&self, mut items: impl Iterator<Item = &'a SnapshotItem>) -> bool {

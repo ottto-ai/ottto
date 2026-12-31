@@ -29,7 +29,9 @@ impl OwnedSourceScan {
                 return true;
             }
             let before_body_read = active.parser.reader.consumed_bytes();
-            if let Some(delivery) = self.line_delivery.as_mut() {
+            // A stopped folder's file reaches no line observer.
+            let stopped = self.index.folder_stopped(&active.candidate.path);
+            if let Some(delivery) = self.line_delivery.as_mut().filter(|_| !stopped) {
                 delivery.begin_armed(&active, &self.roots);
             }
             let mut group_end = None;
@@ -928,6 +930,16 @@ impl OwnedSourceScan {
                     paths().map(PathBuf::as_path),
                 )
                 && paths().any(|path| !self.index.files.contains_key(&local_index_key(path)));
+            // While a folder is stopped, note who contributed to each parsed
+            // session, by its in-file id, whatever the labels.
+            if self.index.any_folder_stopped() {
+                let sending = std::iter::once(&candidate)
+                    .chain(&aliases)
+                    .any(|file| !self.index.folder_stopped(&file.path));
+                for item in &parsed {
+                    self.folders.note(item, sending);
+                }
+            }
             // All members, including earlier folded contributions, belong
             // to the same emitted session. Observe the whole group before
             // alias copies or the later family and path-twin selection.

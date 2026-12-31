@@ -9,8 +9,10 @@ pub(crate) struct Admission {
     pub(in crate::snapshots) unavailable: Vec<PathBuf>,
     incomplete: bool,
     legacy: Option<usize>,
+    /// Stopped homes and trees, and scan roots that resolve into one.
+    stopped: Vec<PathBuf>,
 }
-crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy);
+crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy,stopped);
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -22,6 +24,10 @@ impl std::fmt::Debug for Admission {
 impl Admission {
     pub(crate) fn excluded(&self, path: &Path) -> bool {
         self.unavailable.iter().any(|root| path.starts_with(root))
+    }
+    /// Whether this path lies in a stopped folder.
+    pub(crate) fn stops(&self, path: &Path) -> bool {
+        self.stopped.iter().any(|tree| path.starts_with(tree))
     }
     pub(in crate::snapshots) fn probe<T>(
         &self,
@@ -60,6 +66,11 @@ impl ScanIndex {
         if scope.registered_source {
             admission.legacy = Some(roots.len());
             scope.append(roots);
+            admission.stopped = scope.stopped_trees().to_vec();
+            // A root linked into a stopped folder is stopped as spelled.
+            admission
+                .stopped
+                .extend(roots.iter().filter(|root| scope.stops_root(root)).cloned());
             for (tree, invalid) in scope.unavailable_trees() {
                 // A running process can independently admit the same home.
                 if roots.contains(&tree) {
@@ -89,6 +100,20 @@ impl ScanIndex {
     }
     pub(crate) fn unavailable(&self, key: &str) -> bool {
         self.admission.excluded(Path::new(key))
+    }
+    /// Whether this pass has a stopped folder. Without one every folder sends.
+    pub(crate) fn any_folder_stopped(&self) -> bool {
+        !self.admission.stopped.is_empty()
+    }
+    /// Whether this path lies in a stopped folder.
+    pub(crate) fn folder_stopped(&self, path: &Path) -> bool {
+        self.admission.stops(path)
+    }
+}
+#[cfg(test)]
+impl ScanIndex {
+    pub(in crate::snapshots) fn stop_folders_for_test(&mut self, trees: Vec<PathBuf>) {
+        self.admission.stopped = trees;
     }
 }
 #[cfg(test)]

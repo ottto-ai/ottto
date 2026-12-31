@@ -913,6 +913,7 @@ pub(crate) fn run_tick(
 ) -> (Outcome, Option<ActivityHintResponse>) {
     let Ok(scope) =
         crate::snapshot_roots::confirmed::Scope::capture(seen.support_dir, home, seen.source)
+            .map(crate::snapshot_roots::confirmed::Scope::sending)
     else {
         return (Outcome::status("stopped"), None);
     };

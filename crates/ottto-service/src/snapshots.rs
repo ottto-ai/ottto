@@ -596,6 +596,8 @@ pub struct SourceScanResult {
     pub census_residue_index_key_count: usize,
     pub census_residue_archived_rollout_count: usize,
     pub(crate) folders: crate::snapshot_roots::folders::Page,
+    /// (fingerprint, body witness) of each item held for a stopped folder.
+    pub(crate) folder_stopped_bodies: Vec<(String, String)>,
     pub snapshots: Vec<SnapshotItem>,
     /// Forced Claude twins held for a newer build on this acquisition page.
     pub(crate) newer_build_held: BTreeSet<String>,
@@ -2002,7 +2004,8 @@ crate::heap_layout_bound::unit_enum!(true;
         | CodexCapture | UnknownOutcome | LegacyActivity | LegacyIdentity | Rearmed
         | SourceChanged | ForcedFamily;
     ClaudeCompactionKind: LegacySummary | CurrentBoundary;
-    SnapshotQuarantineDisposition: RetryPending | UnprovenTerminal | SupersededTerminal;
+    SnapshotQuarantineDisposition: RetryPending | UnprovenTerminal | SupersededTerminal
+        | FolderStopped;
     ClaudeUsageAuthorityQuarantineDisposition: RetryPending | UnprovenTerminal;
     SnapshotSource: Pi | Codex | ClaudeCode;
     AccountSource: CarriedForward | CarriedBackward;

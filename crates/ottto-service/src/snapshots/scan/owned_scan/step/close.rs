@@ -708,6 +708,7 @@ impl OwnedSourceScan {
             census_residue_index_key_count,
             census_residue_archived_rollout_count,
             folders: self.folders,
+            folder_stopped_bodies: Vec::new(),
             snapshots: self.snapshots,
             newer_build_held: self.newer_build_held,
             pending_finalization: self.pending_finalization,

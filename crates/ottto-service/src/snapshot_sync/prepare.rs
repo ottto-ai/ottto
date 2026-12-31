@@ -1116,6 +1116,10 @@ pub(super) fn prepare_sync_source_inner(
         // advance. Existing generation CAS rejects overlapping stale writers.
         index.save(&index_path)?;
     }
+    // Start: what a stopped folder held is offered again, durable first.
+    if index.prepare_folder_start_reoffer(SNAPSHOT_QUARANTINE_RETRY_LIMIT_PER_CYCLE) {
+        index.save(&index_path)?;
+    }
     let admission_reoffer_pending =
         index.snapshot_admission_reoffer_pending_for_scan(source, receipt_window_days);
     // Due exact refusal re-offers are reserved from the loaded, committed
@@ -1356,12 +1360,24 @@ pub(super) fn upload_owes(
     let continuation =
         !with_source_cadence_state(source, |cadence| cadence.continuation_work().is_none())
             .unwrap_or(false);
+    // A stopped file's pending head waits for Start; it owes no walk now.
+    let stopped_heads = (index.any_folder_stopped() && !progress.pending_cache_heads.is_empty())
+        .then(|| index.files.keys())
+        .into_iter()
+        .flatten()
+        .filter(|key| index.folder_stopped(std::path::Path::new(key.as_str())))
+        .map(|key| super::upload::cache_head_index_key(key))
+        .collect::<BTreeSet<_>>();
+    let cache_heads = progress
+        .pending_cache_heads
+        .keys()
+        .any(|key| !stopped_heads.contains(key));
     [
         (
             "ack_capacity",
             progress.accepted_fingerprints.len() >= progress.ack_capacity,
         ),
-        ("cache_heads", !progress.pending_cache_heads.is_empty()),
+        ("cache_heads", cache_heads),
         (
             "context_resend",
             progress.context_resend.has_pending_ordinary(),

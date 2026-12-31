@@ -109,7 +109,8 @@ fn normalize_snapshot_quarantine_record(record: &mut SnapshotQuarantineRecord, n
                 record.retry_after_unix_seconds = now;
             }
         }
-        SnapshotQuarantineDisposition::UnprovenTerminal => {
+        SnapshotQuarantineDisposition::UnprovenTerminal
+        | SnapshotQuarantineDisposition::FolderStopped => {
             record.failed_reconstruction_count = MAX_SNAPSHOT_RECONSTRUCTION_FAILURES;
             record.retry_after_unix_seconds = 0;
         }

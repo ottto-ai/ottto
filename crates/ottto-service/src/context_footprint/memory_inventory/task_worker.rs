@@ -128,9 +128,16 @@ impl Grant {
             .is_some_and(|s| Arc::ptr_eq(s, &self.0))
     }
 
-    pub(crate) fn offer(self, inputs: &FootprintInputs, dir: &Path, items: &[SnapshotItem]) {
+    pub(crate) fn offer<'a>(
+        self,
+        inputs: &FootprintInputs,
+        dir: &Path,
+        items: impl IntoIterator<Item = &'a SnapshotItem>,
+    ) {
         let source = self.0.source;
-        let ids = items.iter().filter_map(|item| matched_id(source, item));
+        let ids = items
+            .into_iter()
+            .filter_map(|item| matched_id(source, item));
         let ids: BTreeSet<_> = ids.map(str::to_owned).collect();
         if let (Ok(mut slots), Ok(mut ready)) = (SLOTS.try_lock(), inputs.0.try_lock()) {
             let slot = &mut slots.entry(dir.into()).or_default()[source.slot()];

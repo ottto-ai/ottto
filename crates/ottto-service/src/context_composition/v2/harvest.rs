@@ -852,6 +852,7 @@ pub(super) fn run_for_device(
         }
         let Ok(roster) =
             crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, snapshot_source)
+                .map(crate::snapshot_roots::confirmed::Scope::sending)
         else {
             reservation.first_binding = None;
             continue;

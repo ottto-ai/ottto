@@ -783,6 +783,10 @@ impl<'a> Page<'a> {
     /// Reconcile one listed file, once per walk, and stage what changed. A head
     /// this build cannot read is counted unknown and never written.
     pub(in crate::snapshots) fn listed(&mut self, index: &ScanIndex, listing: Listing<'_>) {
+        // A stopped folder's file owes no upload while it is stopped.
+        if index.folder_stopped(listing.path) {
+            return self.excluded(listing.path);
+        }
         if !self.roster(listing.path) || self.route.is_none() {
             return;
         }
