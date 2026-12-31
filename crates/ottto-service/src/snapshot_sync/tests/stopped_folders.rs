@@ -537,12 +537,15 @@ fn replay_after_deletion(stop: bool) -> Replayed {
     assert!(generation.is_some());
     *generation = Some("stale-generation".into());
     index.save_fixture(&home.index_path()).unwrap();
-    // A replay resets the index only while one is pending.
+    // An older completed revision arms the replay, as an upgrade does. A
+    // missing record would read as a move, which holds old Claude history.
     let mut state = crate::backfill::load_backfill_state(&home.support);
     let replays = &mut state.completed_destination_replays;
-    replays.remove(source.api_slug());
-    let namespaces = &mut state.completed_destination_namespaces;
-    namespaces.remove(source.api_slug());
+    let completed = replays.get_mut(source.api_slug()).unwrap();
+    assert_eq!(completed.len(), 1);
+    completed
+        .values_mut()
+        .for_each(|revision| *revision = "stale-revision".into());
     crate::backfill::save_backfill_state(&home.support, &state).unwrap();
     std::fs::remove_file(&gone).unwrap();
     let mut holds = Vec::new();
@@ -585,9 +588,9 @@ fn replay_after_deletion(stop: bool) -> Replayed {
     (offered, counts, holds)
 }
 
-/// Row 5. A replay and a file deleted while stopped send nothing. Start
-/// then sends what the service sends when it meets the same changes at
-/// once.
+/// Row 5. A replay and a file deleted while stopped send nothing, and the
+/// reset holds the live session again. Start then sends what the service
+/// sends when it meets the same changes at once: the grown session.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -595,7 +598,8 @@ fn replay_and_deletion_while_stopped_then_start() {
     let (offered, counts, holds) = replay_after_deletion(true);
     let control = replay_after_deletion(false);
     let seen = format!("{offered:?} {counts:?}, holds {holds:?}; without the stop {control:?}");
-    // The reset drops the live session's hold and, as without the stop, no
-    // pass here sends its growth; the message shows both.
     assert_eq!((&offered, &counts), (&control.0, &control.1), "{seen}");
+    assert_eq!(counts[SESSION], 3, "{seen}");
+    assert_eq!(counts[OTHER], 2, "{seen}");
+    assert_eq!(holds, [1, 1], "{seen}");
 }
