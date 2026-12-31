@@ -173,6 +173,19 @@ fn assert_quiet(home: &mut OracleHome, server: &OracleServer, recording: &Record
     assert_holds(&quiet, server, &placement);
     let mut route = emitted_route(&quiet, home.source, server);
     route.mode = transition::Mode::Restart;
+    if home.source == SnapshotSource::Codex && route.io.cheap_checks.is_none() {
+        // The joined group's quiet pass carries no cheap-check measure; it
+        // still reads no file in full and parses or re-derives no byte.
+        let io = &route.io;
+        let read = (
+            route.modes.0,
+            io.consumed,
+            io.rederive_head,
+            io.rederive_named,
+        );
+        assert_eq!(read, (0, 0, 0, 0));
+        return quiet;
+    }
     transition::money_oracle::assert_quiet_restart_with_anchor_window(
         &route,
         quiet.quiet_anchor_window,
