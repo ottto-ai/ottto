@@ -747,7 +747,8 @@ fn older_claude_copy_after_cleanup() {
         home.write_rows(&session_rows(source, SESSION, 3));
         let grown = home.cycle(&server, &recording);
         assert_durable(&grown);
-        let prior = emitted_route(&grown, source, &server);
+        let mut prior = emitted_route(&grown, source, &server);
+        drop((first, grown));
         assert_eq!(prior.accepted[SESSION].body["request_count"], 3);
 
         for pass in 0..5 {
@@ -767,15 +768,23 @@ fn older_claude_copy_after_cleanup() {
             let route = emitted_route(&cycle, source, &server);
             let sent = route.snapshots.get(SESSION);
             eprintln!(
-                "copy before_cleanup={before} pass={pass} sent={:?} accepted={}",
+                "copy before_cleanup={before} pass={pass} sent={:?} accepted={} original={} copy={}",
                 sent.map(|body| &body["request_count"]),
-                route.accepted[SESSION].body["request_count"]
+                route.accepted[SESSION].body["request_count"],
+                cycle.index.files.contains_key(&index_key(&original)),
+                cycle.index.files.contains_key(&index_key(&copy))
             );
+            if pass == 4 {
+                assert!(cycle.index.files.contains_key(&index_key(&copy)));
+            }
             if pass >= 2 {
                 assert_eq!(Registry::load(&home.support).unwrap().rows[0].path, folder);
                 checks.push((prior.clone(), route));
             } else {
                 assert_eq!(route.accepted[SESSION].body["request_count"], 3);
+                if sent.is_some() {
+                    prior = route;
+                }
             }
         }
     }
