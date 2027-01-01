@@ -21,9 +21,8 @@ struct Reads {
 
 /// More names than can wait for a result.
 const MAX_NAMES: usize = 64;
-/// What the variables of one call may add to its text.
+/// What the variables and the heredocs of one call may have together.
 const MAX_WRITTEN: usize = 64 * 1024;
-const MAX_HEREDOCS: usize = 32;
 
 impl Reads {
     fn add(&mut self, name: String, read: Read) {
@@ -48,7 +47,7 @@ impl Reads {
         }
     }
 
-    /// Whether a variable may be written out once more.
+    /// Whether this may be looked at too.
     fn write(&mut self, value: &str) -> bool {
         self.written += value.len();
         let fits = self.written <= MAX_WRITTEN;
@@ -67,8 +66,10 @@ impl Reads {
             }
         }
         // A skill and another file of its name can show the same block.
-        let named = |name| self.named.get(name) > Some(&Read::Mention);
-        self.lost |= self.others.iter().any(named);
+        self.lost |= self.named.iter().any(|(name, read)| {
+            let same = |other: &String| other.eq_ignore_ascii_case(name);
+            *read > Read::Mention && self.others.iter().any(same)
+        });
         if self.unnamed > Some(Read::Mention) && !self.others.is_empty() {
             self.lost = true;
             self.unnamed = None;
@@ -110,7 +111,7 @@ pub(super) fn file(acc: &mut SnapshotAccumulator, id: &str, path: &str, search: 
 }
 
 pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
-    if path.ends_with("/SKILL.md") {
+    if path.ends_with("/SKILL.md") && fits(acc, path) {
         let unknown = references(&without_spaces(path), |name, skill| {
             if skill {
                 acc.opened(&name);
@@ -172,8 +173,12 @@ fn references(text: &str, mut put: impl FnMut(String, bool)) -> bool {
                 let expanded = format!("{}{word}{}/SKILL.md", &parts[1], &parts[3]);
                 unknown |= !for_each_skill_md_reference(&expanded, &mut put) && !other;
             }
-        } else {
-            unknown |= !for_each_skill_md_reference(path, &mut put) && !other;
+        } else if !for_each_skill_md_reference(path, &mut put) {
+            if other {
+                put(name.to_owned());
+            } else {
+                unknown = true;
+            }
         }
     }
     unknown
@@ -369,10 +374,6 @@ impl<'a> Stage<'a> {
         }
     }
 
-    fn reads(&self) -> bool {
-        self.kind == Kind::File
-    }
-
     fn passes(&self) -> bool {
         matches!(
             self.program,
@@ -388,7 +389,7 @@ impl<'a> Stage<'a> {
                 | "expand"
                 | "fmt"
                 | "tee"
-        ) || self.program == "sed" && self.reads()
+        ) || self.program == "sed" && self.kind == Kind::File
     }
 
     fn unknown(&self) -> bool {
@@ -417,7 +418,7 @@ impl<'a> Stage<'a> {
     }
 
     fn edge(&self, last: bool) -> Option<String> {
-        if !self.reads() || self.text.contains("$(") || self.text.contains('`') {
+        if self.kind != Kind::File || self.text.contains("$(") || self.text.contains('`') {
             return None;
         }
         let mut files = self
@@ -451,7 +452,7 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
     let context = std::iter::once(stage)
         .chain(rest)
         .any(|s| pattern!(r"[ \t\r\n]-[ABC][ \t\r\n]*([3-9]|[0-9][0-9])").is_match(&s.text));
-    if stage.reads() {
+    if stage.kind == Kind::File {
         if rest.iter().all(Stage::passes) {
             return Read::File;
         }
@@ -515,19 +516,16 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
     let mut folder = None::<String>;
     let mut printed = false;
     if script.contains("<<") {
-        for (i, m) in
-            pattern!(r#"(?m)^([^\n]*?)<<-?[ \t\r\n]*\\?['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n"#)
-                .captures_iter(script)
-                .take(MAX_HEREDOCS + 1)
-                .enumerate()
+        for m in pattern!(r#"(?m)^([^\n]*?)<<-?[ \t\r\n]*\\?['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n"#)
+            .captures_iter(script)
         {
-            if i == MAX_HEREDOCS {
-                reads.lost = true;
-            }
             let rest = &script[m.get(0).unwrap().end()..];
             let body = rest
                 .split_once(&format!("\n{}", &m[2]))
                 .map_or(rest, |(b, _)| b);
+            if !reads.write(body) {
+                break;
+            }
             let read = pattern!(r"python|node|bash|sh(?-u:\b)|ruby|perl").is_match(&m[1])
                 && (script_read(body) || pattern!(r"(?-u:\b)cat(?-u:\b)").is_match(body))
                 && !body.contains("write_text")
@@ -640,7 +638,7 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
                 if let Some(paths) = files.get(&var[1])
                     && reads.write(paths)
                 {
-                    if stage.reads() && rest.iter().all(Stage::passes) {
+                    if stage.kind == Kind::File && rest.iter().all(Stage::passes) {
                         reads.paths(paths, Read::File);
                     } else if matches!(stage.kind, Kind::Shell | Kind::Script) || stage.unknown() {
                         reads.paths(paths, Read::Script);
@@ -663,7 +661,9 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
             if matches!(
                 stage.program,
                 "find" | "ls" | "fd" | "rg" | "grep" | "printf" | "echo" | "git"
-            ) && rest.iter().any(|s| s.program == "xargs" && s.reads())
+            ) && rest
+                .iter()
+                .any(|s| s.program == "xargs" && s.kind == Kind::File)
             {
                 read = Read::File;
             }

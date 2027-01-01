@@ -411,9 +411,11 @@ fn claude_command_needs_the_following_meta_text() {
         (json!({"type":"system","subtype":"local_command"}), false),
     ] {
         let mut acc = start(ClaudeCode);
+        let message = "x".repeat(600);
         apply_claude_code_line(
-            &json!({"type":"user","message":{"role":"user",
-            "content":"<command-name>/paper-lantern</command-name>"}}),
+            &json!({"type":"user","message":{"role":"user","content":format!(
+                "<command-message>{message}</command-message><command-name>/paper-lantern</command-name>"
+            )}}),
             &mut acc,
         );
         assert!(names(&acc).is_empty());
@@ -723,6 +725,15 @@ fn a_cell_keeps_what_its_earlier_results_showed() {
         ("cat SKILL.md", vec![BODY, ""], true, false, false),
         ("cat SKILL.md", vec!["A line.", ""], false, false, true),
         ("cat SKILL.md", vec![TOP, ""], false, false, false),
+        // A result without text proves nothing.
+        (CAT, vec![TOP, r#"{"example":1}"#], false, true, false),
+        (
+            CAT,
+            vec![TOP, "Script completed successfully.\n"],
+            false,
+            true,
+            false,
+        ),
         // The text can go on after the block, in the next result.
         (
             "cat SKILL.md",
@@ -975,6 +986,85 @@ fn a_space_that_is_no_space_cannot_spoil_the_saved_page() {
     }
 }
 
+/// "Not used" needs a proof. What only looks like a mark, a failure or a part
+/// of the block is text.
+#[test]
+fn a_skill_is_only_called_unused_with_a_proof() {
+    type Names = &'static [&'static str];
+    let used: (Names, Names) = (&[NAME], &[]);
+    let unsure: (Names, Names) = (&[], &[NAME]);
+    let both: (Names, Names) = (&[], &[NAME, "stone-bridge"]);
+    let none: (Names, Names) = (&[], &[]);
+    let open_top = TOP.strip_suffix("---\n").unwrap();
+    let more: String = (0..64)
+        .map(|i| format!("\n{}", BODY.replace(NAME, &format!("s{i}"))))
+        .collect();
+    let long = "x".repeat(31) + "\n";
+    for (command, output, (names, inferred), incomplete) in [
+        (
+            CAT,
+            format!("{TOP}[Read the steps](steps.md)\n"),
+            used,
+            false,
+        ),
+        (CAT, format!("{TOP}Chunk the input.\n"), used, false),
+        (
+            CAT,
+            "Script error: no input\nCreate it.\n".into(),
+            used,
+            false,
+        ),
+        (CAT, "File does not exist. Create it.".into(), used, false),
+        (CAT, format!("{TOP}[output truncated]\n"), unsure, false),
+        (CAT, format!("Read this first {TOP}"), unsure, false),
+        (CAT, format!("{open_top}\nFold now.\n"), unsure, false),
+        (
+            CAT,
+            format!("{}\nfatal: unrelated", "é".repeat(150)),
+            unsure,
+            false,
+        ),
+        (
+            CAT,
+            format!(
+                "{}tokens truncated\ncat: skills/paper-lantern/SKILL.md: Permission denied",
+                long.repeat(10)
+            ),
+            unsure,
+            false,
+        ),
+        (
+            "cat skills/paper-lantern/SKILL.md skills/stone-bridge/SKILL.md",
+            format!("{TOP}cat: skills/stone-bridge/SKILL.md: Permission denied\n"),
+            both,
+            false,
+        ),
+        // Another file of the name, in other letters.
+        (
+            "cat skills/*/SKILL.md .claude/scheduled-tasks/café/SKILL.md",
+            BODY.into(),
+            none,
+            true,
+        ),
+        (
+            "cat skills/paper-lantern/SKILL.md packages/app/Paper-Lantern/SKILL.md",
+            BODY.into(),
+            used,
+            true,
+        ),
+        // More blocks than are looked at.
+        (CAT, format!("{BODY}{more}"), used, true),
+    ] {
+        for source in APPS {
+            let acc = run(source, command, &output);
+            let case = format!("{source:?} {command} {output:.80}");
+            assert!(acc.activity_skills.iter().eq(names), "{case}");
+            assert!(acc.skill_use.unsure.iter().eq(inferred), "{case}");
+            assert_eq!(acc.skill_detector_incomplete, incomplete, "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_result_that_is_too_long_proves_nothing() {
     for source in APPS {
@@ -983,7 +1073,7 @@ fn a_result_that_is_too_long_proves_nothing() {
             let acc = run(source, command, &long);
             assert!(acc.activity_skills.is_empty());
             assert_eq!(acc.skill_use.unsure.contains(NAME), unsure);
-            assert_eq!(acc.skill_detector_incomplete, !unsure);
+            assert!(acc.skill_detector_incomplete);
         }
     }
 }

@@ -244,15 +244,11 @@ impl SnapshotAccumulator {
         self.note_provider_skill(name);
     }
 
-    fn invocation(&mut self, id: Option<&str>, name: &str) {
+    fn invocation(&mut self, waits_for: Wait, id: &str, name: &str) {
         let name = name.trim().trim_start_matches('/');
         self.wait_for_skill(SkillOpenCall {
-            waits_for: if id.is_some() {
-                Wait::Call
-            } else {
-                Wait::NextUser
-            },
-            id: kept_id(id.unwrap_or_default()),
+            waits_for,
+            id: kept_id(id),
             name: provider_name(name).then(|| name.into()),
             reads: Read::Skill,
             first: false,
@@ -267,7 +263,7 @@ impl SnapshotAccumulator {
         match name {
             "Skill" => {
                 if let Some(skill) = input["skill"].as_str() {
-                    self.invocation(Some(id), skill);
+                    self.invocation(Wait::Call, id, skill);
                 }
             }
             "Read" | "Grep" => {
@@ -316,11 +312,10 @@ impl SnapshotAccumulator {
                 let text = texts(content).next().unwrap_or_default();
                 let pending = self.skill_use.take_waiting(Wait::NextUser, "").pop();
                 if text.starts_with("<command-")
-                    && let Some((_, rest)) =
-                        text[..text.floor_char_boundary(600)].split_once("<command-name>")
+                    && let Some((_, rest)) = text.split_once("<command-name>")
                     && let Some((name, _)) = rest.split_once("</command-name>")
                 {
-                    self.invocation(None, name);
+                    self.invocation(Wait::NextUser, "", name);
                 } else if line["isMeta"] == true
                     && line["sourceToolUseID"].is_null()
                     && !text.is_empty()
@@ -365,28 +360,23 @@ impl SnapshotAccumulator {
             }
             Some("function_call" | "custom_tool_call") if item["name"] != "apply_patch" => {
                 let id = item["call_id"].as_str().unwrap_or_default();
-                let input = item
-                    .get("arguments")
-                    .filter(|a| !a.is_null() && *a != "")
-                    .unwrap_or(&item["input"]);
-                if item["name"] == "wait" {
-                    let parsed = input
+                let input =
+                    ["arguments", "input"].map(|key| item[key].as_str().unwrap_or_default());
+                let input = input[usize::from(input[0].is_empty())];
+                if item["name"] != "wait" {
+                    command::shell(self, id, input, true);
+                } else if input.len() <= MAX_TEXT
+                    && let Ok(input) = serde_json::from_str::<Value>(input)
+                {
+                    let cell = &input["cell_id"];
+                    let cell = cell
                         .as_str()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let cell = match &parsed.as_ref().unwrap_or(input)["cell_id"] {
-                        Value::String(key) => key.clone(),
-                        Value::Number(n) => n.to_string(),
-                        _ => return,
-                    };
+                        .map_or_else(|| cell.to_string(), str::to_owned);
                     for mut call in self.skill_use.take_waiting(Wait::Cell, &cell) {
                         call.waits_for = Wait::Call;
                         call.id = kept_id(id);
                         self.wait_for_skill(call);
                     }
-                } else if let Some(raw) = input.as_str() {
-                    command::shell(self, id, raw, true);
-                } else if input.is_object() {
-                    command::shell(self, id, &input.to_string(), true);
                 }
             }
             Some("function_call_output" | "custom_tool_call_output") => {

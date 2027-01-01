@@ -19,12 +19,14 @@ impl SnapshotAccumulator {
             return;
         }
         let mut pieces = Vec::new();
-        let mut failed = 0;
+        let (mut failed, mut silent) = (0, false);
         // An empty text takes room too.
         let small = texts(content).map(|t| t.len() + 64).sum::<usize>() <= MAX_TEXT;
         for text in texts(content).take_while(|_| small) {
             if codex {
-                failed += codex_texts(text, &mut pieces);
+                let (bad, none) = codex_texts(text, &mut pieces);
+                failed += bad;
+                silent |= none;
             } else {
                 pieces.push(Cow::Borrowed(text));
             }
@@ -33,14 +35,17 @@ impl SnapshotAccumulator {
             [only] => Cow::Borrowed(only.as_ref()),
             _ => Cow::Owned(pieces.join("\n")),
         };
+        let stopped = |first: &str| first.starts_with("Script failed");
+        let error = error
+            || codex
+                && texts(content).next().is_some_and(stopped)
+                && text.starts_with("Script error:");
         let reply = small.then(|| {
-            let mut reply = Reply::new(&text, &calls, error);
+            let mut reply = Reply::new(&text, &pieces, &calls, error);
             reply.nonzero |= failed > 0 && failed == pieces.len();
-            if reply.cut {
-                reply.edges = kept_edges(&pieces);
-            }
             reply
         });
+        self.skill_detector_incomplete |= reply.as_ref().is_none_or(|reply| reply.blocks.more);
         let cell = codex.then(|| running_cell(content)).flatten();
         let mut waiting = Vec::new();
         for call in &calls {
@@ -49,8 +54,11 @@ impl SnapshotAccumulator {
                 Some(reply) if call.name.is_some() => reply.shows(call),
                 Some(reply) => self.unnamed_skills(call, &calls, reply),
             };
-            let shown = call.shown.with(now);
             let read = call.reads > Read::Mention;
+            let shown = match call.shown.with(now) {
+                Shown::Nothing | Shown::NotUsed if silent && read => Shown::Unclear,
+                shown => shown,
+            };
             if let Some(name) = &call.name
                 && (shown == Shown::Body || shown == Shown::Text && read)
             {
@@ -95,7 +103,6 @@ impl SnapshotAccumulator {
                 self.opened(name);
             }
         }
-        self.skill_detector_incomplete |= reply.blocks.more;
         if shown == Shown::Nothing {
             shown = reply.shows(read);
         }
@@ -132,13 +139,9 @@ struct Reply<'a> {
 }
 
 impl<'a> Reply<'a> {
-    fn new(text: &'a str, calls: &[SkillOpenCall], error: bool) -> Self {
+    fn new(text: &'a str, pieces: &[Cow<'_, str>], calls: &[SkillOpenCall], error: bool) -> Self {
         let exit = |line: &str| {
             pattern!(r"^[ \t]*(?:Exit code [0-9]+|Command (?:exited with code [0-9]+|timed out after .*|aborted))[ \t\r]*$")
-                .is_match(line)
-        };
-        let failure = |line: &str| {
-            pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist\.|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
                 .is_match(line)
         };
         let lines = text.split('\n').filter(|line| !line.trim().is_empty());
@@ -152,18 +155,18 @@ impl<'a> Reply<'a> {
                 errors = true;
                 skill_error |= skill;
             } else if !exit(line) {
-                said += line.len();
+                said += line.chars().count();
             }
         }
         Self {
             blocks: blocks(text, calls),
-            denied: error && !ran || text.starts_with("Script error:"),
+            denied: error && !ran,
             nonzero: ran,
             errors,
             skill_error,
             said,
-            cut: pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(text),
-            edges: (false, false),
+            cut: is_cut(text),
+            edges: kept_edges(pieces),
         }
     }
 
@@ -190,7 +193,7 @@ impl<'a> Reply<'a> {
         } else if call.reads == Read::Mention {
             Shown::Text
         } else if self.cut && call.reads != Read::Script {
-            if edge_visible(call, self.edges) {
+            if edge_visible(call, self.edges) && !self.skill_error {
                 Shown::Body
             } else {
                 Shown::Unclear
@@ -205,6 +208,17 @@ impl<'a> Reply<'a> {
             Shown::Text
         }
     }
+}
+
+/// A known message of a program or an app about a file it did not read.
+fn failure(line: &str) -> bool {
+    pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist\.[ \t\r]*$|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
+        .is_match(line)
+}
+
+/// An app or a program left something out here.
+fn is_cut(text: &str) -> bool {
+    pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(text)
 }
 
 /// Codex names the cell in the first line of a result that is not the last.
@@ -235,7 +249,7 @@ struct Blocks<'a> {
 fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
     let mut found: Vec<(&str, bool)> = Vec::new();
     let (mut more, mut other, mut end) = (false, false, 0);
-    let mut last = None;
+    let mut last = None::<usize>;
     for start in pattern!(r"(?m)---[ \t]*$").find_iter(text) {
         if start.start() < end {
             continue;
@@ -251,6 +265,7 @@ fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
             continue;
         }
         let (mut name, mut description, mut closed) = (None, false, false);
+        let mut odd = false;
         let (mut count, mut stop) = (0, start.end() + 1);
         for line in lines {
             count += 1;
@@ -266,13 +281,17 @@ fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
                 name = Some(raw.trim().trim_matches(['\'', '"']).trim()).filter(|n| !n.is_empty());
             }
             description |= line.starts_with("description:");
+            odd |= !pattern!(r"^(?:[A-Za-z_-]+:|[ \t#-]|\r?$)").is_match(line);
         }
         let Some(name) = name.filter(|_| description && (closed || count < 39)) else {
             continue;
         };
-        let line = text[..start.start()].rfind('\n').map_or(0, |at| at + 1);
-        let before = has_text(&text[end.min(line)..line]);
-        *last.map_or(&mut other, |at: usize| &mut found[at].1) |= before;
+        let (any, body) = has_text(&text[end..start.start()]);
+        // Without its end, text can have run into the block.
+        other |= any || odd && !closed;
+        if let Some(at) = last {
+            found[at].1 |= body;
+        }
         end = text.floor_char_boundary(stop);
         last = found.iter().position(|(n, _)| n.eq_ignore_ascii_case(name));
         if last.is_none() && (found.len() < MAX_FRONTS || calls.iter().any(|call| call.is(name))) {
@@ -281,18 +300,29 @@ fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
         }
         more |= last.is_none();
     }
-    *last.map_or(&mut other, |at| &mut found[at].1) |= has_text(&text[end..]);
-    let only = !found.is_empty() && !other && found.iter().all(|(_, body)| !body);
+    let (any, body) = has_text(&text[end..]);
+    if let Some(at) = last {
+        found[at].1 |= body;
+    }
+    let only = !found.is_empty() && !other && !any;
     Blocks { found, more, only }
 }
 
-/// Whether there is more than blank lines, rules and marks between files.
-fn has_text(text: &str) -> bool {
-    text.split('\n').any(|line| {
+/// Whether there is more than blank lines, rules and marks between files, and
+/// whether that is more than failures and notes about a cut.
+fn has_text(text: &str) -> (bool, bool) {
+    let mut lines = text.split('\n').filter(|line| {
         let bare = unnumbered(line).trim();
-        let mark = ["==>", "… ", "[", "Chunk"];
-        !bare.is_empty() && bare != "---" && !mark.iter().any(|mark| line.starts_with(mark))
-    })
+        !bare.is_empty()
+            && bare != "---"
+            && !pattern!(r"^(?:==> .* <==|\[(?:Showing lines |[0-9]+ more lines )[^\]]*\]|Chunk ID: [0-9A-Za-z_]+)[ \t\r]*$")
+                .is_match(line)
+    });
+    let skill = |line| !failure(line) && !is_cut(line);
+    let Some(first) = lines.next() else {
+        return (false, false);
+    };
+    (true, skill(first) || lines.any(skill))
 }
 
 fn edge_visible(call: &SkillOpenCall, (head, tail): (bool, bool)) -> bool {
@@ -301,12 +331,9 @@ fn edge_visible(call: &SkillOpenCall, (head, tail): (bool, bool)) -> bool {
 
 fn kept_edges(pieces: &[Cow<'_, str>]) -> (bool, bool) {
     let mut cut = pieces.iter().filter(|p| p.contains("tokens truncated"));
-    let Some(text) = cut.next() else {
+    let (Some(text), None) = (cut.next(), cut.next()) else {
         return (false, false);
     };
-    if cut.next().is_some() {
-        return (false, false);
-    }
     let mut marks = pattern!(r"(?m)^.*tokens truncated.*$").find_iter(text);
     let Some(first) = marks.next() else {
         return (false, false);
@@ -320,15 +347,15 @@ fn kept_edges(pieces: &[Cow<'_, str>]) -> (bool, bool) {
             .filter(|l| l.trim().chars().nth(30).is_some())
             .nth(9)
             .is_some()
-            && !pattern!(r"SKILL\.md[^\n]*No such file").is_match(s)
     };
     (kept(&head), kept(&text[last.end()..]))
 }
 
 /// Decode one transport envelope. Text inside it stays text, and so does a
 /// printed line of a transcript, which holds result envelopes of its own.
-/// Returns how many of the added texts come from a failed command.
-fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) -> usize {
+/// Returns how many of the added texts come from a failed command, and whether
+/// the envelope holds no text at all.
+fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) -> (usize, bool) {
     fn walk(value: Value, out: &mut Vec<Cow<'_, str>>) -> usize {
         let mut failed = 0;
         match value {
@@ -369,17 +396,19 @@ fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) -> usize {
         failed
     }
     let header = pattern!(
-        r"^[ \t\r\n]*Script (?:completed|running|failed)[^\n]*\n(?:Wall time[^\n]*\n)?(?:Output:[ \t]*(?:\n|$))?"
+        r"^[ \t\r\n]*Script (?:completed|failed|running with cell ID [^\n]*)\n(?:Wall time[^\n]*\n)?(?:Output:[ \t]*(?:\n|$))?"
     );
     let text = header.find(text).map_or(text, |m| &text[m.end()..]);
     let raw = text.trim_start();
     if raw.is_empty() {
-        return 0;
+        return (0, false);
     }
     if raw.starts_with(['{', '['])
         && let Ok(value) = serde_json::from_str(raw)
     {
-        return walk(value, out);
+        let before = out.len();
+        let failed = walk(value, out);
+        return (failed, out.len() == before);
     }
     let record =
         pattern!(r#""(?:payload|message)":[ \t]*\{|"(?:call_id|tool_use_id|toolCallId)":[ \t]*""#);
@@ -412,5 +441,5 @@ fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) -> usize {
     } else {
         out.push(Cow::Borrowed(text));
     }
-    0
+    (0, false)
 }
