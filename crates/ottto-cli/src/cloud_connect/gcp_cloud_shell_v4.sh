@@ -326,8 +326,12 @@ discover() {
 
 check_permissions() {
   local url=$1 permissions=$2 what=$3
-  if ! request POST "$url" "$(jq -cn --argjson permissions "$permissions" '{permissions:$permissions}')"; then
+  # A read: Google can answer 429 for a minute after many checks in one project.
+  if ! retry_request POST "$url" "$(jq -cn --argjson permissions "$permissions" '{permissions:$permissions}')"; then
     http_error
+    if [ "$HTTP_STATUS" = 429 ]; then
+      die 3 "Google is limiting requests on $what. Wait a minute, then run again."
+    fi
     die 3 "Could not check your access on $what."
   fi
   jq -e --argjson want "$permissions" '($want - (.permissions // [])) == []' "$WORK/reply" >/dev/null 2>&1 \
@@ -375,14 +379,13 @@ if [ "$UNDO" = 0 ]; then
     "iam.workloadIdentityPools.create", "iam.workloadIdentityPoolProviders.create",
     "bigquery.datasets.create", "bigquery.jobs.create", "serviceusage.services.enable"
   ]' <<< "$PERMISSIONS")
-  if [ -n "$METRICS" ]; then PERMISSIONS=$(jq -c '. + ["iam.roles.create"]' <<< "$PERMISSIONS"); fi
 fi
 check_permissions "https://cloudresourcemanager.googleapis.com/v1/projects/$PROJECT:testIamPermissions" "$PERMISSIONS" "$PROJECT"
 
 ACL_GET='accessPolicyVersion=3&datasetView=ACL'
 ACL_PATCH='accessPolicyVersion=3&updateMode=UPDATE_ACL'
 if [ "$UNDO" = 0 ]; then
-  if ! request GET "$EXPORT_URL?datasetView=METADATA"; then
+  if ! retry_request GET "$EXPORT_URL?datasetView=METADATA"; then
     http_error
     die 3 "Could not read the location of $PROJECT.$EXPORT_DS."
   fi
@@ -395,7 +398,7 @@ if [ "$UNDO" = 0 ]; then
   set_view_names
   [ "$VIEW_DS" != "$EXPORT_DS" ] || die 6 "The export and the Ottto view need different datasets."
   check_permissions "$TABLE_URL:testIamPermissions" '["bigquery.tables.getData"]' "$TABLE"
-  if ! request GET "$EXPORT_URL?$ACL_GET"; then
+  if ! retry_request GET "$EXPORT_URL?$ACL_GET"; then
     http_error
     die 3 "Could not check your access on $PROJECT.$EXPORT_DS."
   fi
@@ -733,7 +736,7 @@ VIEW_SQL=${VIEW_SQL//__BILLING_ACCOUNT__/$BILLING_ACCOUNT}
 if [ "$UNDO" = 1 ]; then undo; exit 0; fi
 
 dataset_state() {
-  if request GET "$VIEW_DS_URL?datasetView=METADATA"; then
+  if retry_request GET "$VIEW_DS_URL?datasetView=METADATA"; then
     jq -e '.labels.ottto_creator_pin | strings | test("^[a-z2-7]{26}$") and length == 26' "$WORK/reply" >/dev/null 2>&1 \
       || die 6 "Dataset $VIEW_DS exists and was not created by Ottto, so ask its owner to rename or remove it, then run again."
     jq -e --arg loc "$LOC" '(.location | ascii_downcase) == ($loc | ascii_downcase)' "$WORK/reply" >/dev/null 2>&1 \
@@ -747,7 +750,7 @@ dataset_state() {
   fi
 }
 view_state() {
-  if request GET "$VIEW_URL"; then
+  if retry_request GET "$VIEW_URL"; then
     if view_matches; then
       VIEW_STATE=matches
     else
@@ -772,7 +775,7 @@ scan_leftovers() {
   elif not_found "$(cat "$WORK/gcloud.error")"; then
     LEGACY_PROVIDER_COUNT=0
   fi
-  if request POST "$TABLE_URL:getIamPolicy" '{"options":{"requestedPolicyVersion":3}}'; then
+  if retry_request POST "$TABLE_URL:getIamPolicy" '{"options":{"requestedPolicyVersion":3}}'; then
     RAW_TABLE_BINDINGS=$(jq -c --arg subject "/subject/arn:aws:sts::$AWS_ACCOUNT:assumed-role/ottto-gcp-connector/" '
       any(.bindings[]?.members[]?; contains($subject))
     ' "$WORK/reply" 2>/dev/null) || RAW_TABLE_BINDINGS=null
@@ -796,18 +799,27 @@ print_plan() {
   fi
 }
 precheck_metrics_roles() {
-  local p
+  local p need
   for p in $METRICS; do
+    need=''
     if gc_read gc iam roles describe "$METRICS_ROLE" --project="$p" --format=json; then
       jq -e --arg perm "$METRICS_PERMISSION" '.includedPermissions == [$perm]' >/dev/null 2>&1 <<< "$GC_OUTPUT" \
         || die 6 "An Ottto role in $p was changed. Remove or fix it, then run again. Nothing changed."
+      jq -e '.deleted == true' >/dev/null 2>&1 <<< "$GC_OUTPUT" && need='["iam.roles.undelete"]'
+    elif not_found "$(cat "$WORK/gcloud.error")"; then
+      need='["iam.roles.create"]'
+    fi
+    # The role is made or restored in each usage project, so that right is checked
+    # there, before any change. A role that could not be read is left to the grant step.
+    if [ -n "$need" ] && [ "$PLAN" = 0 ]; then
+      check_permissions "https://cloudresourcemanager.googleapis.com/v1/projects/$p:testIamPermissions" "$need" "$p"
     fi
   done
 }
 # BigQuery may list the person who created the dataset as an owner. Only accept
 # the account running this setup, which already owns the billing export.
 check_dataset_acl() {
-  if ! request GET "$VIEW_DS_URL?$ACL_GET"; then
+  if ! retry_request GET "$VIEW_DS_URL?$ACL_GET"; then
     http_error
     die 5 "Could not check who can access $VIEW_DS."
   fi
