@@ -174,6 +174,16 @@ fn body(source: SnapshotSource, lines: &[Value]) -> Value {
     assert_eq!(request.snapshots.len(), 1, "{source:?}");
     // The real one holds the scratch folder's name and time.
     request.snapshots[0].source_file_fingerprint = Some("f".repeat(64));
+    // Claude's usage gets its hours after this step.
+    let item = &mut request.snapshots[0];
+    if item.usage_buckets.is_empty() {
+        item.usage_buckets.push(SnapshotUsageBucket {
+            bucket_start: "2026-10-29T10:00:00Z".into(),
+            model_usage: item.model_usage.clone(),
+            first_activity_at: Some("2026-10-29T10:00:01Z".into()),
+            last_activity_at: Some("2026-10-29T10:00:01Z".into()),
+        });
+    }
     serde_json::to_value(request).unwrap()
 }
 
