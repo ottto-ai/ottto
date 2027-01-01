@@ -3,6 +3,7 @@
 
 use crate::snapshots::*;
 
+pub(in crate::snapshots) mod active_clock;
 mod activity;
 mod claude_responses;
 mod codex_ownership;

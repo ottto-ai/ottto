@@ -11,7 +11,8 @@ const ROOT: &str = "a0000000-0000-4000-8000-00000000000a";
 const SECOND: &str = "b0000000-0000-4000-8000-00000000000b";
 const OTHER_ROOT: &str = "c0000000-0000-4000-8000-00000000000c";
 const COPIED: i64 = -2 * 24 * 60 * 60;
-const CONTEXT_KEYS: [&str; 12] = [
+const CONTEXT_KEYS: [&str; 13] = [
+    "active_seconds",
     "compaction_count",
     "compaction_events",
     "compaction_timestamps",
@@ -167,6 +168,7 @@ fn assert_cleared(item: &SnapshotItem) {
     assert!(item.local_context_points.is_empty());
     assert_eq!(item.first_own_request_at, None);
     assert_eq!(item.context_request_count, None);
+    assert_eq!(item.active_seconds, None);
 }
 
 /// Prompt sizes of the item's Mac-local points, oldest first.

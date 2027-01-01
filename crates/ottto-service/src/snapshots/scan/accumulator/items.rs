@@ -577,6 +577,8 @@ impl SnapshotAccumulator {
                 None
             },
             context_request_count,
+            active_seconds: None,
+            claude_active_seconds: facts.active_seconds,
             claude_counted_request_candidates,
             // Emit each window only beside its own emitted watermark.
             first_turn_context_window_tokens: self.first_turn_context_window_tokens.filter(|_| {

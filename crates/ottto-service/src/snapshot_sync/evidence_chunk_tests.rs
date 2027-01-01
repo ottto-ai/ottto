@@ -152,13 +152,14 @@ thread_local! {
 /// The body fields (as `money_oracle::diff` paths) a request id reported by
 /// two families' side files can change: one pass over the page sees both
 /// owners and withholds ROOT's context posture; a chunk sees one and admits
-/// it. Twenty-three posture fields and the fingerprint.
+/// it. Twenty-four posture fields and the fingerprint.
 const CONTEXT_FIELDS: &[&str] = &[
     "/cache_observations",
     "/cache_pause_counts",
     "/context_size_counts",
     "/compaction_count",
     "/context_request_count",
+    "/active_seconds",
     "/first_own_request_at",
     "/first_turn_context_tokens",
     "/last_turn_context_tokens",
@@ -188,6 +189,7 @@ fn match_context_posture(item: &mut SnapshotItem, from: &SnapshotItem) {
     item.first_turn_context_tokens = from.first_turn_context_tokens;
     item.last_turn_context_tokens = from.last_turn_context_tokens;
     item.context_request_count = from.context_request_count;
+    item.active_seconds = from.active_seconds;
     item.compaction_count = from.compaction_count;
     item.compaction_timestamps = from.compaction_timestamps.clone();
     item.compaction_events = from.compaction_events.clone();
