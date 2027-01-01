@@ -7,7 +7,7 @@ use crate::snapshots::sampled_scan::transition_fixture::{
 use serde_json::{json, Value};
 
 impl Fixture {
-    fn attribution_for(
+    pub(super) fn attribution_for(
         &self,
         mode: Mode,
     ) -> Option<crate::session_attribution::SessionAttributionContext> {
@@ -17,14 +17,14 @@ impl Fixture {
     }
     /// The owner's commit before its next walk: a codec source (Codex)
     /// continues from its state database route; Pi is left alone.
-    fn route(&mut self) {
+    pub(super) fn route(&mut self) {
         self.index = crate::snapshots::e2_pipeline_scan_fixture::route_for_test(
             self.source,
             Some(self.cache.as_ref()),
             std::mem::take(&mut self.index),
         );
     }
-    fn send_all(&mut self, committed: &ScanIndex, scan: &SourceScanResult) {
+    pub(super) fn send_all(&mut self, committed: &ScanIndex, scan: &SourceScanResult) {
         let context = self
             .index
             .active_upload_context_fingerprint
