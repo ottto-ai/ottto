@@ -398,6 +398,9 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
     Read::Mention
 }
 
+/// The longest value of a variable that is written into a path.
+const MAX_VALUE: usize = 2048;
+
 /// Bindings last only for this shell text. A variable holding file names is
 /// a mention until a program actually prints those files.
 fn classify(
@@ -408,7 +411,8 @@ fn classify(
     depth: usize,
 ) {
     let mut files = BTreeMap::<String, String>::new();
-    let mut loops = BTreeMap::<String, String>::new();
+    let mut vars = dirs.clone();
+    let mut folder = None::<String>;
     let mut printed = false;
     if script.contains("<<") {
         for m in
@@ -433,8 +437,36 @@ fn classify(
                 .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
         },
     );
-    for pipeline in shell_pipelines(&expanded) {
-        let stages: Vec<_> = pipeline.stages.iter().map(|w| Stage::new(w)).collect();
+    for mut pipeline in shell_pipelines(&expanded) {
+        for word in pipeline.iter_mut().flatten() {
+            if let Some(dir) = &folder
+                && matches!(word.as_str(), "SKILL.md" | "./SKILL.md")
+            {
+                *word = format!("{dir}/SKILL.md");
+            }
+            if word.contains('$') {
+                let named = pattern!(r"\$\{?(\w+)\}?/SKILL\.md").replace_all(
+                    word,
+                    |m: &regex::Captures<'_>| {
+                        vars.get(&m[1])
+                            .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
+                    },
+                );
+                *word = named.into_owned();
+            }
+        }
+        for word in &pipeline[0] {
+            if let Some((var, value)) = word.split_once('=')
+                && pattern!(r"^[A-Za-z_]\w*$").is_match(var)
+            {
+                if (1..=MAX_VALUE).contains(&value.len()) && !value.contains(['(', '`']) {
+                    vars.insert(var.into(), value.trim_end_matches('/').into());
+                }
+            } else if !matches!(word.as_str(), "export" | "local") {
+                break;
+            }
+        }
+        let stages: Vec<_> = pipeline.iter().map(|w| Stage::new(w)).collect();
         let head = &stages[0];
         if edges && !head.quiet() {
             let passes = stages[1..].iter().all(Stage::passes);
@@ -444,9 +476,12 @@ fn classify(
             printed = true;
             reads.last = if passes { head.edge(true) } else { None };
         }
-        if head.program == "done" {
-            loops.clear();
-            files.clear();
+        if head.program == "cd" {
+            folder = head
+                .args
+                .last()
+                .map(|dir| dir.trim_end_matches('/').to_owned())
+                .filter(|dir| dir.contains("skills/"));
         }
         if head.program == "for"
             && let [name, keyword, words @ ..] = head.args
@@ -456,17 +491,17 @@ fn classify(
             if list.contains("SKILL.md") {
                 reads.paths(&list, Read::Mention);
                 files.insert(name.clone(), list);
-            } else if pattern!(r"^[\w.: -]+$").is_match(&list) {
+            } else if list.len() <= MAX_VALUE && pattern!(r"^[\w.: -]+$").is_match(&list) {
                 let folders = if words.len() == 1 {
                     list
                 } else {
                     format!("{{{}}}", words.join(","))
                 };
-                loops.insert(name.clone(), folders);
+                vars.insert(name.clone(), folders);
             }
             continue;
         }
-        if let Some(word) = pipeline.stages[0].last()
+        if let Some(word) = pipeline[0].last()
             && let Some((var, path)) = word.split_once('=')
             && path.contains("SKILL.md")
             && !path.starts_with("$(")
@@ -493,7 +528,7 @@ fn classify(
             if stage.kind == Kind::Shell && depth < 3 {
                 for arg in stage.args {
                     if arg.contains("SKILL.md") && arg.contains(' ') {
-                        classify(arg, reads, dirs, false, depth + 1);
+                        classify(arg, reads, &vars, false, depth + 1);
                     }
                 }
                 reads.paths(&stage.text, Read::Mention);
@@ -508,35 +543,7 @@ fn classify(
                 reads.unnamed = true;
                 read = Read::Whole;
             }
-            let text = pattern!(r"\$\{?(\w+)\}?/SKILL\.md").replace_all(
-                &stage.text,
-                |m: &regex::Captures<'_>| {
-                    loops
-                        .get(&m[1])
-                        .or_else(|| dirs.get(&m[1]))
-                        .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
-                },
-            );
-            let mut explicit = Vec::new();
-            let unknown = references(&text, |n| {
-                explicit.push(n.clone());
-                reads.add(n, read);
-            });
-            if unknown && read != Read::Mention {
-                // Use the shell reader's own assignments and cd resolution.
-                let mut named = false;
-                for path in &pipeline.paths {
-                    if path.ends_with("/SKILL.md") {
-                        references(path, |name| {
-                            if !explicit.contains(&name) {
-                                named = true;
-                                reads.add(name, read);
-                            }
-                        });
-                    }
-                }
-                reads.unnamed |= !named;
-            }
+            reads.paths(&stage.text, read);
             break;
         }
     }

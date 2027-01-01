@@ -741,14 +741,12 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// The stages before a pipeline is folded, and the paths that pipeline
-/// showed. Callers can distinguish a range from a search or count.
-pub(crate) struct ShellPipeline {
-    pub(crate) stages: Vec<Vec<String>>,
-    pub(crate) paths: Vec<String>,
-}
+/// The words of every stage of a pipeline, before it is folded. A redirect of
+/// the output to a file is a last word `>`.
+pub(crate) type PipelineWords = Vec<Vec<String>>;
 
-pub(crate) fn shell_pipelines(script: &str) -> Vec<ShellPipeline> {
+/// Callers can tell a range from a search or a count.
+pub(crate) fn shell_pipelines(script: &str) -> Vec<PipelineWords> {
     let mut pipelines = Vec::new();
     eval_script(
         script,
@@ -780,7 +778,7 @@ fn eval_script(
     state: &mut EvalState,
     out: &mut Vec<ShellSegment>,
     depth: u8,
-    mut details: Option<&mut Vec<ShellPipeline>>,
+    mut details: Option<&mut Vec<PipelineWords>>,
 ) {
     let tokens = Lexer {
         src: script,
@@ -815,35 +813,21 @@ fn eval_script(
                 let branch = after_or;
                 after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
                 let before = state.git_dir.clone();
-                let at = out.len();
-                let words = details.as_ref().map(|_| {
-                    stages
+                if let Some(pipelines) = &mut details {
+                    let words: PipelineWords = stages
                         .iter()
-                        .filter(|s| !s.empty())
+                        .filter(|stage| !stage.empty())
                         .map(|stage| {
-                            let mut words: Vec<_> = stage
-                                .words
-                                .iter()
-                                .chain(&stage.inputs)
-                                .map(|w| w.text.clone())
-                                .collect();
-                            if stage.stdout_to_file {
-                                words.push(">".into());
-                            }
-                            words
+                            let written = stage.stdout_to_file.then(|| ">".to_owned());
+                            let words = stage.words.iter().chain(&stage.inputs);
+                            words.map(|w| w.text.clone()).chain(written).collect()
                         })
-                        .collect::<Vec<_>>()
-                });
-                eval_pipeline(stages, state, out, depth);
-                if let (Some(pipelines), Some(stages)) = (&mut details, words)
-                    && !stages.is_empty()
-                {
-                    let paths = out[at..]
-                        .iter()
-                        .flat_map(|s| s.paths.iter().cloned())
                         .collect();
-                    pipelines.push(ShellPipeline { stages, paths });
+                    if !words.is_empty() {
+                        pipelines.push(words);
+                    }
                 }
+                eval_pipeline(stages, state, out, depth);
                 let mut open = (branch || state.blocks > 0) && state.git_dir != before;
                 match token {
                     Tok::Open => {

@@ -92,6 +92,8 @@ fn ordinary_reads_can_show_just_the_middle() {
             "cd .agents/skills/paper-lantern && cat SKILL.md",
             "dir=.agents/skills/paper-lantern; cat \"$dir/SKILL.md\"",
             "f=skills/paper-lantern/SKILL.md; cat \"$f\"",
+            "name=paper-lantern; cat skills/$name/SKILL.md",
+            "for s in paper-lantern; do cd skills/$s; cat ./SKILL.md; done",
             "bash -lc 'cat skills/paper-lantern/SKILL.md'",
             "cat ../other/.agents/skills/paper-lantern/SKILL.md",
             "cat r2/paper-lantern/SKILL.md",
