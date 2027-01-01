@@ -477,7 +477,7 @@ pub(in crate::snapshots) fn apply_own_context_scalars(
         .saturating_add(id_less.after);
 }
 
-/// Cache rows and pause counts only: the file's content birth, the provider
+/// The file's content birth for cache rows, pause and size counts: the provider
 /// time of its first response that this rule counts as own. It reads this file
 /// alone: which file of a family a shared request belongs to is the money
 /// fold's decision (`FileFold::is_skipped`), the same on every page. `None`

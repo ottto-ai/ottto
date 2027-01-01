@@ -403,9 +403,14 @@ or a response without an id, make it partial. A response without an id whose cou
 present and 0 (Claude Code's own message after a stopped or failed turn) does not: it has nothing
 to count.
 
-**Context size counts.** The optional session member `context_size_counts` uses the same
-owned Claude Code requests as the pause list. It requires complete coverage of billed
-transcript replies. Each reply contributes once at its largest single prompt, with its
+**Context size counts.** For an admitted Claude Code file with a timed own response,
+the optional session member `context_size_counts` covers every billed transcript reply,
+including those earlier than the cache and pause window (60 seconds before the first
+own response). Copies set aside by the money fold are excluded. The list requires
+complete coverage with unambiguous request IDs and no resolver conflicts. When the
+cache window omits a billed reply, every billed reply must name its model in the
+transcript. Busts compare the same billed replies in transcript order.
+Each reply contributes once at its largest single prompt, with its
 billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
 and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
 omits the member: those tokens are billed under another model and prompt. Codex requires a single file with
