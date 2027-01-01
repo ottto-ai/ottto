@@ -1404,3 +1404,26 @@ fn stopped_turns_preserve_cache_order_and_pause_across_restart() {
         );
     }
 }
+
+#[test]
+fn a_wait_after_restart_receives_the_running_cells_skill_output() {
+    let (mut reduction, certificate) = parse(&lines(1));
+    let acc = reduction.accumulator_for_test();
+    acc.codex_skill_item(
+        &json!({"type":"custom_tool_call","name":"exec","call_id":"start",
+        "input":"await tools.exec_command({cmd:'cat skills/paper-lantern/SKILL.md'})"}),
+    );
+    acc.codex_skill_item(&json!({"type":"custom_tool_call_output","call_id":"start",
+        "output":[{"type":"text","text":"Script running with cell ID 41\nOutput:"}]}));
+    let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
+    assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
+    let mut acc = loaded(&staged);
+    acc.codex_skill_item(
+        &json!({"type":"function_call","name":"wait","call_id":"later",
+        "arguments":json!({"cell_id":41}).to_string()}),
+    );
+    acc.codex_skill_item(&json!({"type":"function_call_output","call_id":"later",
+        "output":json!({"output":"Fold a square."}).to_string()}));
+    assert!(acc.skill_use.is_empty());
+    assert!(acc.activity_skills.contains("paper-lantern"));
+}

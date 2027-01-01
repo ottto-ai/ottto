@@ -741,6 +741,36 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Words by pipeline and stage, including file redirects. Consumers that
+/// distinguish selectors from ranges need the stages before they are folded.
+pub(crate) fn pipeline_words(script: &str) -> Vec<Vec<Vec<String>>> {
+    let tokens = Lexer {
+        src: script,
+        pos: 0,
+        pending_heredocs: Vec::new(),
+    }
+    .tokens();
+    let mut pipelines = Vec::new();
+    let mut stages = Vec::new();
+    let mut words = Vec::new();
+    for token in tokens.into_iter().chain([Tok::Separator]) {
+        match token {
+            Tok::Word(word) | Tok::Redirect(Redir::Input, Some(word)) => words.push(word.text),
+            Tok::Redirect(Redir::StdoutToFile, Some(word)) => words.push(format!(">{}", word.text)),
+            Tok::Redirect(..) => {}
+            _ => {
+                if !words.is_empty() {
+                    stages.push(std::mem::take(&mut words));
+                }
+                if token != Tok::Pipe && !stages.is_empty() {
+                    pipelines.push(std::mem::take(&mut stages));
+                }
+            }
+        }
+    }
+    pipelines
+}
+
 /// One simple command: its words and redirects.
 #[derive(Debug, Default)]
 struct SimpleCommand {

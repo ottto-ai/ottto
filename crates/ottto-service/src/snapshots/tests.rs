@@ -691,7 +691,8 @@ fn claude_skill_evidence_separates_invocations_from_references() {
     let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     for line in [
         tool_use("t1", "Skill", json!({"skill":"Repo-Task-Lifecycle"})),
-        json!({"type":"assistant","sessionId":"claude-skills","attributionSkill":"repo-task-lifecycle","message":{"role":"assistant","content":[]}}),
+        json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Started"}]}}),
+        json!({"type":"assistant","sessionId":"claude-skills","attributionSkill":"stone-bridge","message":{"role":"assistant","content":[]}}),
         tool_use(
             "t2",
             "Read",
@@ -751,8 +752,7 @@ fn claude_skill_evidence_separates_invocations_from_references() {
     );
 
     // An invoked name with the shape of a key is not collected, so the session
-    // cannot prove "no skill". A reference keeps its spelling, by which the
-    // upload step knows it. Made here, so that the repository holds no such text.
+    // cannot prove "no skill". A read never stores that name either. Made here, so that the repository holds no such text.
     let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
     let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     for (id, tool, input) in [
@@ -767,7 +767,7 @@ fn claude_skill_evidence_separates_invocations_from_references() {
     }
     assert!(accumulator.provider_skills.is_empty());
     let summary = accumulator.activity_summary().expect("activity summary");
-    assert_eq!(summary.skills, vec![shaped]);
+    assert!(summary.skills.is_empty());
     assert_eq!(
         summary.capability_collection_version.as_deref(),
         Some("agent_capability_usage:v1")
@@ -780,17 +780,20 @@ fn claude_skill_evidence_separates_invocations_from_references() {
             &tool_use(
                 &format!("r{index}"),
                 "Read",
-                json!({"file_path": format!("/s/skill-{index:02}/SKILL.md")}),
+                json!({"file_path": format!("/skills/skill-{index:02}/SKILL.md")}),
             ),
+            &mut accumulator,
+        );
+        apply_claude_code_line(
+            &json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":format!("r{index}"),"content":"Instructions"}
+            ]}}),
             &mut accumulator,
         );
         accumulator.note_provider_skill(Some(format!("invoked-{index:02}")));
     }
     assert_eq!(accumulator.activity_skills.len(), MAX_ACTIVITY_SKILLS + 1);
-    assert_eq!(
-        accumulator.provider_skills.len(),
-        crate::session_attribution::MAX_SKILL_FACTS + 1
-    );
+    assert_eq!(accumulator.provider_skills.len(), MAX_ACTIVITY_SKILLS + 1);
     let summary = accumulator.activity_summary().expect("activity summary");
     assert_eq!(summary.skills.len(), MAX_ACTIVITY_SKILLS);
 }
@@ -918,7 +921,7 @@ fn codex_activity_summary_counts_actions_without_uploading_content() {
     let lines = vec![
         json!({"timestamp":"2026-08-02T06:00:00Z","type":"session_meta","payload":{"id":"activity-session"}}),
         json!({"timestamp":"2026-08-02T06:00:01Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"secret command\"}"}}),
-        json!({"timestamp":"2026-08-02T06:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({}); await tools.write_stdin({}); /skills/repo-task-lifecycle/SKILL.md; cat /c/skills/.system/imagegen/SKILL.md"}}),
+        json!({"timestamp":"2026-08-02T06:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"read","input":"await tools.exec_command({cmd:'rg title skills/paper-lantern/SKILL.md; cat skills/stone-bridge/SKILL.md'}); await tools.write_stdin({})"}}),
         json!({"timestamp":"2026-08-02T06:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"private patch content"}}),
         json!({"timestamp":"2026-08-02T06:00:04Z","type":"event_msg","payload":{"type":"patch_apply_end","changes":{"src/private.rs":{"unified_diff":"--- a/src/private.rs\n+++ b/src/private.rs\n-old\n+new\n"},"tests/secret.rs":{"unified_diff":"--- /dev/null\n+++ b/tests/secret.rs\n+test\n"}}}}),
         json!({"timestamp":"2026-08-02T06:00:05Z","type":"response_item","payload":{"type":"web_search_end"}}),
@@ -953,7 +956,7 @@ fn codex_activity_summary_counts_actions_without_uploading_content() {
     assert_eq!(summary.web_searches, 1);
     assert_eq!(summary.mcp_calls, 2);
     assert_eq!(summary.subagent_spawns, 1);
-    assert_eq!(summary.skills, vec!["imagegen", "repo-task-lifecycle"]);
+    assert_eq!(summary.skills, vec!["stone-bridge"]);
     assert_eq!(
         summary.capability_collection_version.as_deref(),
         Some("agent_capability_usage:v2")

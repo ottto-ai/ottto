@@ -303,7 +303,7 @@ impl SnapshotAccumulator {
             attribution_facts.extend(launch_facts);
         }
         if let Some(context) = attribution_context {
-            let mut grouping_facts = context.grouping_facts(
+            let mut grouping_facts = context.grouping_facts_with_unsure(
                 crate::session_attribution::SessionAttributionGroupingInput {
                     source: self.source,
                     origin: Some(&self.origin),
@@ -319,6 +319,7 @@ impl SnapshotAccumulator {
                     source_started_at: self.started_at.as_deref(),
                     transcript_path: path,
                 },
+                &self.skill_use.inferred(),
             );
             crate::session_attribution::drop_superseded_scheduler_match(
                 &attribution_facts,

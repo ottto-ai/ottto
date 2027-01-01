@@ -1,0 +1,474 @@
+use super::*;
+use crate::snapshots::{apply_claude_code_line, apply_codex_line, apply_pi_line, SnapshotSource};
+use serde_json::json;
+use SnapshotSource::{ClaudeCode, Codex, Pi};
+
+const APPS: [SnapshotSource; 3] = [ClaudeCode, Codex, Pi];
+const NAME: &str = "paper-lantern";
+const TOP: &str = "---\nname: paper-lantern\ndescription: Fold paper\n---\n";
+const BODY: &str = "---\nname: paper-lantern\ndescription: Fold paper\n---\nStart with a square.";
+const CAT: &str = "cat skills/paper-lantern/SKILL.md";
+
+fn start(source: SnapshotSource) -> SnapshotAccumulator {
+    let mut acc = SnapshotAccumulator::new(source);
+    if source == Codex {
+        apply_codex_line(
+            &json!({"type":"session_meta","payload":{"id":"sample"}}),
+            &mut acc,
+        );
+    }
+    acc
+}
+
+fn call(acc: &mut SnapshotAccumulator, id: &str, command: &str) {
+    match acc.source {
+        ClaudeCode => apply_claude_code_line(
+            &json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","name":"Bash","id":id,"input":{"command":command}}
+            ]}}),
+            acc,
+        ),
+        Pi => apply_pi_line(
+            &json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","name":"bash","id":id,"arguments":{"command":command}}
+            ]}}),
+            acc,
+        ),
+        Codex => apply_codex_line(
+            &json!({"type":"response_item","payload":{
+                "type":"function_call","name":"exec_command","call_id":id,"arguments":json!({"cmd":command}).to_string()
+            }}),
+            acc,
+        ),
+    }
+}
+
+fn result(acc: &mut SnapshotAccumulator, id: &str, text: &str, error: bool) {
+    match acc.source {
+        ClaudeCode => apply_claude_code_line(
+            &json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":text}],"is_error":error}
+            ]}}),
+            acc,
+        ),
+        Pi => apply_pi_line(
+            &json!({"type":"message","message":{"role":"toolResult","toolCallId":id,
+            "content":[{"type":"text","text":text}],"isError":error}}),
+            acc,
+        ),
+        Codex => apply_codex_line(
+            &json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":id,"output":text
+            }}),
+            acc,
+        ),
+    }
+}
+
+fn run(source: SnapshotSource, command: &str, output: &str) -> SnapshotAccumulator {
+    let mut acc = start(source);
+    call(&mut acc, "a", command);
+    result(&mut acc, "a", output, false);
+    acc
+}
+
+fn names(acc: &SnapshotAccumulator) -> Vec<String> {
+    acc.activity_summary().map(|s| s.skills).unwrap_or_default()
+}
+
+#[test]
+fn ordinary_reads_can_show_just_the_middle() {
+    for source in APPS {
+        for cmd in [
+            CAT,
+            "head -8 skills/paper-lantern/SKILL.md",
+            "tail -5 skills/paper-lantern/SKILL.md",
+            "sed -n '10,30p' skills/paper-lantern/SKILL.md",
+            "awk '/^## A/,/^## B/' skills/paper-lantern/SKILL.md",
+            "awk 'NR < 11' skills/paper-lantern/SKILL.md",
+            "nl skills/paper-lantern/SKILL.md | head",
+            "bat skills/paper-lantern/SKILL.md",
+            "git show HEAD:.agents/skills/paper-lantern/SKILL.md",
+            "cd .agents/skills/paper-lantern && cat SKILL.md",
+            "dir=.agents/skills/paper-lantern; cat \"$dir/SKILL.md\"",
+            "f=skills/paper-lantern/SKILL.md; cat \"$f\"",
+            "bash -lc 'cat skills/paper-lantern/SKILL.md'",
+            "cat ../other/.agents/skills/paper-lantern/SKILL.md",
+            "cat r2/paper-lantern/SKILL.md",
+            "cat paper-lantern/SKILL.md",
+            "cat skills/paper-lantern/SKILL.md | cut -c 1-80",
+        ] {
+            let acc = run(source, cmd, "Start with a square.");
+            assert!(acc.activity_skills.contains(NAME), "{source:?} {cmd}");
+            assert!(!acc.skill_detector_incomplete, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn searches_lists_writes_and_other_files_give_no_evidence() {
+    for source in APPS {
+        for cmd in [
+            "rg name skills/paper-lantern/SKILL.md",
+            "ls skills/paper-lantern/SKILL.md",
+            "cat skills/paper-lantern/SKILL.md | grep -i start",
+            "cat skills/paper-lantern/SKILL.md | wc -l",
+            "sed -n '/title/p' skills/paper-lantern/SKILL.md",
+            "awk '/name/' skills/paper-lantern/SKILL.md",
+            "cp skills/paper-lantern/SKILL.md copy",
+            "sed -i 's/a/b/' skills/paper-lantern/SKILL.md",
+            "cat skills/paper-lantern/SKILL.md > copy",
+            "echo text > skills/paper-lantern/SKILL.md",
+            "diff before skills/paper-lantern/SKILL.md",
+            "wc -c skills/paper-lantern/SKILL.md",
+            "git diff skills/paper-lantern/SKILL.md",
+            "grep title skills/*/SKILL.md",
+            "find skills -name SKILL.md",
+            "echo SKILL.md",
+            "rg SKILL.md notes",
+            "cat skills/paper-lantern/notes.md",
+            "bash skills/paper-lantern/scripts/run.sh",
+            "cat ../scheduled-tasks/paper-lantern/SKILL.md",
+            "cat adapters/paper-lantern/SKILL.md",
+            "cat skills/paper-lantern/SKILL.md.backup",
+            "cat skills/paper-lantern/MY_SKILL.md",
+            "python -c \"open('skills/paper-lantern/SKILL.md','w')\"",
+            "cat > notes <<'END'\ncat skills/paper-lantern/SKILL.md\nEND",
+        ] {
+            let acc = run(source, cmd, "A matching line.");
+            assert!(
+                names(&acc).is_empty() && !acc.skill_detector_incomplete,
+                "{source:?} {cmd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mentioned_path_needs_its_own_top_block_and_body() {
+    for source in APPS {
+        for cmd in [
+            "rg title skills/paper-lantern/SKILL.md",
+            "cat skills/paper-lantern/*.md",
+            "cd skills/paper-lantern && cat *.md",
+            "bash show.sh skills/paper-lantern",
+        ] {
+            for (output, used) in [
+                (TOP, false),
+                ("Instructions", false),
+                (BODY, true),
+                (
+                    "---\nname: stone-bridge\ndescription: Assemble\n---\nInstructions",
+                    false,
+                ),
+                (
+                    "1→---\n2→name: 'paper-lantern'\n3→description: Fold\n4→---\n5→Start",
+                    true,
+                ),
+                ("---\nname: paper-lantern\ndescription: Fold", false),
+            ] {
+                let acc = run(source, cmd, output);
+                assert_eq!(
+                    acc.activity_skills.contains(NAME),
+                    used,
+                    "{source:?} {cmd} {output}"
+                );
+                assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_top_block_alone_is_not_a_read() {
+    for source in APPS {
+        for output in [TOP, &format!("{TOP}==> next <==\n[output truncated")] {
+            assert!(names(&run(source, CAT, output)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn variables_loops_and_braces_can_name_multiple_reads() {
+    for source in APPS {
+        for cmd in [
+            "head -8 skills/{paper-lantern,stone-bridge}/SKILL.md",
+            "for s in paper-lantern stone-bridge; do sed -n 1,20p skills/$s/SKILL.md; done",
+            "for f in skills/paper-lantern/SKILL.md skills/stone-bridge/SKILL.md; do cat $f; done",
+            "cat skills/paper-lantern/SKILL.md; tail skills/stone-bridge/SKILL.md",
+        ] {
+            let acc = run(source, cmd, "Text");
+            assert_eq!(names(&acc), [NAME, "stone-bridge"], "{source:?} {cmd}");
+            assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+        }
+    }
+}
+
+#[test]
+fn unnamed_reads_need_a_recognized_block() {
+    for source in APPS {
+        for cmd in [
+            "cat SKILL.md",
+            "cat skills/paper-*/SKILL.md",
+            "head $UNKNOWN/SKILL.md",
+            "find skills/paper-lantern -name SKILL.md -exec cat {} +",
+            "find skills -name SKILL.md | xargs cat",
+        ] {
+            let acc = run(source, cmd, BODY);
+            assert_eq!(names(&acc), [NAME], "{source:?} {cmd}");
+            assert!(!acc.skill_detector_incomplete);
+            assert!(run(source, cmd, "Text").skill_detector_incomplete);
+        }
+    }
+}
+
+#[test]
+fn a_script_needs_the_top_block_to_confirm_a_read() {
+    for source in APPS {
+        for cmd in [
+            "python3 -c \"print(open('skills/paper-lantern/SKILL.md').read())\"",
+            "python <<'END'\nprint(open('skills/paper-lantern/SKILL.md').read())\nEND",
+            "helper skills/paper-lantern/SKILL.md",
+            "rg -C 5 title skills/paper-lantern/SKILL.md",
+        ] {
+            assert!(
+                run(source, cmd, BODY).activity_skills.contains(NAME),
+                "{cmd}"
+            );
+            assert!(
+                run(source, cmd, "Text").skill_use.unsure.contains(NAME),
+                "{cmd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_and_failed_results_follow_the_read_kind() {
+    for source in APPS {
+        for (cmd, text, unsure) in [
+            (CAT, "", true),
+            ("tail skills/paper-lantern/SKILL.md", "", false),
+            (CAT, "Script error: stopped", false),
+            (CAT, "No such file or directory", false),
+            (CAT, "paper-lantern/SKILL.md: No such file", false),
+            (CAT, "does not exist", false),
+            (CAT, "<persisted-output>", true),
+            (CAT, "[output truncated", true),
+        ] {
+            let acc = run(source, cmd, text);
+            assert!(acc.activity_skills.is_empty());
+            assert_eq!(
+                acc.skill_use.unsure.contains(NAME),
+                unsure,
+                "{source:?} {text}"
+            );
+        }
+    }
+    for source in [ClaudeCode, Pi] {
+        let mut acc = start(source);
+        for cmd in [CAT, "tail skills/paper-lantern/SKILL.md", "cat SKILL.md"] {
+            call(&mut acc, "a", cmd);
+            result(&mut acc, "a", "Denied", true);
+            assert!(names(&acc).is_empty() && !acc.skill_detector_incomplete);
+        }
+    }
+}
+
+#[test]
+fn a_cut_can_preserve_the_edges_of_one_command() {
+    let lines = "A long line of instructions about folding the paper.\n".repeat(10);
+    for source in APPS {
+        for (cmd, output, direct) in [
+            (
+                format!("{CAT}; seq 100"),
+                format!("{lines}… tokens truncated …"),
+                true,
+            ),
+            (
+                format!("seq 100; {CAT}"),
+                format!("… tokens truncated …\n{lines}"),
+                true,
+            ),
+            (
+                format!("seq 100; {CAT}; seq 100"),
+                format!("{lines}… tokens truncated …\n{lines}"),
+                false,
+            ),
+            (
+                format!("{CAT}; seq 100"),
+                format!("… tokens truncated …\n{lines}"),
+                false,
+            ),
+            (CAT.into(), format!("{BODY}\n… tokens truncated …"), true),
+        ] {
+            let acc = run(source, &cmd, &output);
+            assert_eq!(
+                acc.activity_skills.contains(NAME),
+                direct,
+                "{source:?} {cmd}"
+            );
+            assert_eq!(acc.skill_use.unsure.contains(NAME), !direct);
+        }
+    }
+}
+
+#[test]
+fn a_printed_transcript_stays_closed() {
+    let transcript =
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":BODY}})
+            .to_string();
+    for source in APPS {
+        let cmd = "grep skills/paper-lantern/SKILL.md notes";
+        for text in [
+            json!({"output":transcript}).to_string(),
+            format!("+{}", BODY.replace('\n', "\n+")),
+        ] {
+            assert!(names(&run(source, cmd, &text)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_result_only_settles_its_own_call_and_evidence_only_grows() {
+    for source in APPS {
+        let mut acc = start(source);
+        call(&mut acc, "a", CAT);
+        call(&mut acc, "b", "rg title skills/stone-bridge/SKILL.md");
+        assert_eq!(names(&acc), [NAME]);
+        assert!(acc.skill_use.unsure.is_empty());
+        result(&mut acc, "unrelated", BODY, false);
+        result(&mut acc, "b", BODY, false);
+        assert!(acc.activity_skills.is_empty());
+        result(&mut acc, "a", "tokens truncated", false);
+        assert!(acc.skill_use.unsure.contains(NAME));
+        for text in [BODY, "tokens truncated", "No such file or directory"] {
+            call(&mut acc, "read", CAT);
+            result(&mut acc, "read", text, false);
+            assert!(acc.activity_skills.contains(NAME) && acc.skill_use.is_empty());
+        }
+    }
+}
+
+#[test]
+fn overflow_becomes_unsure_immediately() {
+    let mut acc = start(ClaudeCode);
+    for i in 0..65 {
+        call(
+            &mut acc,
+            &format!("call-{i}"),
+            &format!("cat skills/paper-lantern-{i}/SKILL.md"),
+        );
+    }
+    assert_eq!(acc.skill_use.open.len(), 32);
+    assert_eq!(acc.skill_use.unsure.len(), 33);
+    assert!(acc.skill_use.unsure.contains("paper-lantern-32"));
+    assert_eq!(names(&acc).len(), 32);
+}
+
+#[test]
+fn only_successful_claude_invocations_start_a_skill() {
+    let mut acc = start(ClaudeCode);
+    for error in [true, false] {
+        apply_claude_code_line(
+            &json!({"type":"assistant","attributionSkill":"stone-bridge",
+            "message":{"role":"assistant","content":[{"type":"tool_use","id":"s","name":"Skill",
+            "input":{"skill":"/Lights:Paper-Lantern"}}]}}),
+            &mut acc,
+        );
+        assert!(names(&acc).is_empty());
+        result(&mut acc, "s", "Done", error);
+    }
+    assert_eq!(names(&acc), ["lights:paper-lantern"]);
+}
+
+#[test]
+fn claude_command_needs_the_following_meta_text() {
+    for (next, used) in [
+        (
+            json!({"type":"user","isMeta":true,"message":{"role":"user","content":"Instructions"}}),
+            true,
+        ),
+        (
+            json!({"type":"user","message":{"role":"user","content":"Hello"}}),
+            false,
+        ),
+        (
+            json!({"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-stdout>"}}),
+            false,
+        ),
+        (json!({"type":"system","subtype":"local_command"}), false),
+    ] {
+        let mut acc = start(ClaudeCode);
+        apply_claude_code_line(
+            &json!({"type":"user","message":{"role":"user",
+            "content":"<command-name>/paper-lantern</command-name>"}}),
+            &mut acc,
+        );
+        assert!(names(&acc).is_empty());
+        apply_claude_code_line(&next, &mut acc);
+        assert_eq!(acc.provider_skills.contains(NAME), used);
+    }
+}
+
+#[test]
+fn native_skill_text_starts_a_skill_and_a_list_does_not() {
+    for source in APPS {
+        let mut acc = start(source);
+        for text in [
+            "/paper-lantern",
+            "Try /paper-lantern",
+            "- paper-lantern: skills/paper-lantern/SKILL.md",
+        ] {
+            match source {
+                ClaudeCode => apply_claude_code_line(
+                    &json!({"type":"user","message":{"role":"user","content":text}}),
+                    &mut acc,
+                ),
+                Pi => apply_pi_line(
+                    &json!({"type":"message","message":{"role":"user","content":text}}),
+                    &mut acc,
+                ),
+                Codex => apply_codex_line(
+                    &json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}),
+                    &mut acc,
+                ),
+            }
+        }
+        assert!(names(&acc).is_empty());
+        for i in 0..12 {
+            let name = format!("paper-lantern-{i:02}");
+            match source {
+                ClaudeCode => apply_claude_code_line(
+                    &json!({"type":"user","isMeta":true,"message":{"role":"user",
+                    "content":[{"type":"text","text":format!("Base directory for this skill: skills/{name}\nInstructions")}]}}),
+                    &mut acc,
+                ),
+                Pi => apply_pi_line(
+                    &json!({"type":"message","message":{"role":"user",
+                    "content":format!("<skill name=\"{name}\" location=\"skills/{name}\">")}}),
+                    &mut acc,
+                ),
+                Codex => apply_codex_line(
+                    &json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":format!("<skill>\n<name>{name}</name>\n<path>skills/{name}</path>")}]}}),
+                    &mut acc,
+                ),
+            }
+        }
+        assert_eq!(acc.provider_skills.len(), 12);
+        assert_eq!(names(&acc).len(), 12);
+    }
+}
+
+#[test]
+fn joined_members_keep_the_strongest_spelling() {
+    let mut a = run(Codex, CAT, "tokens truncated");
+    let mut b = run(Codex, "cat skills/Paper-Lantern/SKILL.md", "Text");
+    call(&mut b, "later", "cat skills/stone-bridge/SKILL.md");
+    a.merge_session_features(&mut b).unwrap();
+    assert!(a.skill_use.unsure.contains("stone-bridge"));
+    assert_eq!(names(&a), ["Paper-Lantern", "stone-bridge"]);
+    a.note_provider_skill(Some("PAPER-LANTERN".into()));
+    assert_eq!(names(&a), [NAME, "stone-bridge"]);
+}

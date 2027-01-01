@@ -96,6 +96,17 @@ file-system hint / periodic listing → select file → read new bytes from save
   Unsampled native reads without a plan (including some protected/forced paths) remain unbounded and out of scope.
 - **Reduction.** One reducer per source turns lines into usage and keeps a running result. Old
   evidence is read only for the session group a change affects.
+- **Skill use.** Each reducer matches calls to their results. A provider start
+  takes precedence over a file read, and a confirmed read takes precedence over
+  an uncertain one. A search or mention needs the file's opening block and
+  instructions in the result. Only pending calls are checked. The head keeps
+  started and opened names and the incomplete marker. Optional session fact 8
+  (version 1) holds up to 33 uncertain names and 32 pending entries including
+  local call or cell ids, read kinds and output edges. It holds no command or
+  result text. Older heads continue without the page. An older reader holds a
+  file with the page as newer state. At upload a pending read counts as inferred
+  without changing the page. The first eight skill facts and up to 32 names use
+  the strongest spelling of each name, subject to the names policy.
 - **Codex counting.** Every new parse uses V2. An accepted old-formula file keeps its
   accepted body until its physical content stamp changes, including during retry
   and cursor resume. A changed file is recounted to cold V2 exactly, even when

@@ -1,0 +1,542 @@
+//! Which skills a call can show, and how much evidence its output needs.
+
+use super::{Read, SkillOpenCall, Wait};
+use crate::composition_kinds::shell::{pipeline_words, shell_output};
+use crate::snapshots::{for_each_skill_md_reference, u64_at, SnapshotAccumulator};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Reads {
+    named: BTreeMap<String, Read>,
+    unnamed: bool,
+    first: Option<String>,
+    last: Option<String>,
+}
+
+impl Reads {
+    fn add(&mut self, name: String, read: Read) {
+        let entry = self.named.entry(name).or_insert(Read::Mention);
+        *entry = (*entry).max(read);
+    }
+
+    fn paths(&mut self, text: &str, read: Read) {
+        let unknown = references(text, |name| self.add(name, read));
+        self.unnamed |= unknown && read != Read::Mention;
+    }
+
+    fn register(mut self, acc: &mut SnapshotAccumulator, id: &str, raw: &str) {
+        if !raw.contains("SKILL.md") {
+            for m in pattern!(r"skills/([A-Za-z0-9_.:-]+)").captures_iter(raw) {
+                if m[1].len() <= 96 {
+                    self.add(m[1].into(), Read::Mention);
+                }
+            }
+        }
+        for (name, reads) in self
+            .named
+            .into_iter()
+            .map(|(n, r)| (Some(n), r))
+            .chain(self.unnamed.then_some((None, Read::Whole)))
+        {
+            acc.wait_for_skill(SkillOpenCall {
+                waits_for: Wait::Call,
+                id: id.into(),
+                first: name.is_some() && self.first == name,
+                last: name.is_some() && self.last == name,
+                name,
+                reads,
+            });
+        }
+    }
+}
+
+pub(super) fn file(
+    acc: &mut SnapshotAccumulator,
+    id: &str,
+    path: &str,
+    input: &Value,
+    search: bool,
+) {
+    if !path.contains("SKILL.md") && !path.contains("skills/") {
+        return;
+    }
+    let mut reads = Reads::default();
+    let read = if search {
+        Read::Mention
+    } else if u64_at(input, &["offset"]).is_some_and(|n| n > 1) {
+        Read::Part
+    } else {
+        Read::Whole
+    };
+    reads.paths(path, read);
+    reads.register(acc, id, path);
+}
+
+pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
+    if path.ends_with("/SKILL.md") {
+        references(path, |name| acc.opened(&name));
+    }
+}
+
+/// A bare name, a skill root or a variable root can denote a skill. A
+/// concrete unrelated folder (for example a task definition) cannot.
+fn references(text: &str, mut put: impl FnMut(String)) -> bool {
+    let mut unknown = false;
+    for m in pattern!(r#"[^\s"'=();|&<>`]*SKILL\.md"#).find_iter(text) {
+        if text[m.end()..].starts_with(|c: char| c.is_alphanumeric() || "_.-".contains(c)) {
+            continue;
+        }
+        let path = m.as_str();
+        let Some(dir) = path.strip_suffix("/SKILL.md") else {
+            unknown |=
+                path == "SKILL.md" || path.ends_with(",SKILL.md") || path.ends_with("{SKILL.md");
+            continue;
+        };
+        if dir.contains("scheduled-tasks/") {
+            continue;
+        }
+        let (root, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+        if root.bytes().any(|b| b.is_ascii_alphabetic())
+            && !root.contains("skills")
+            && !root.contains(['$', '{', '*'])
+            && !pattern!(r"^r\d+$").is_match(root)
+            && !name.contains(['$', '*', '?'])
+        {
+            continue;
+        }
+        if let Some(parts) = pattern!(r"^([\w.:-]*)\{([\w.,:-]+)\}([\w.:-]*)$").captures(name)
+            && (!parts[1].is_empty() || !parts[3].is_empty())
+        {
+            for word in parts[2].split(',') {
+                let expanded = format!("{}{word}{}/SKILL.md", &parts[1], &parts[3]);
+                unknown |= !for_each_skill_md_reference(&expanded, &mut put);
+            }
+        } else {
+            unknown |= !for_each_skill_md_reference(path, &mut put);
+        }
+    }
+    unknown
+}
+
+fn literals(text: &str) -> impl Iterator<Item = String> + '_ {
+    pattern!(r#"(?s)"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"#)
+        .find_iter(text)
+        .filter(|m| m.as_str() != "\"\"")
+        .map(|m| {
+            let quoted = m.as_str();
+            let raw = &quoted[1..quoted.len() - 1];
+            pattern!(r"(?s)\\(.)")
+                .replace_all(raw, |m: &regex::Captures<'_>| match &m[1] {
+                    "n" => "\n".to_owned(),
+                    "t" => "\t".to_owned(),
+                    s => s.to_owned(),
+                })
+                .into_owned()
+        })
+}
+
+fn codex_commands(raw: &str) -> Vec<String> {
+    if let Ok(Value::Object(args)) = serde_json::from_str(raw) {
+        return vec![match args.get("cmd").or_else(|| args.get("command")) {
+            Some(Value::Array(words)) => words
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            Some(Value::String(text)) => text.clone(),
+            _ => raw.into(),
+        }];
+    }
+    let commands: Vec<_> = literals(raw).collect();
+    if commands.is_empty() {
+        vec![raw.into()]
+    } else {
+        commands
+    }
+}
+
+pub(super) fn shell(acc: &mut SnapshotAccumulator, id: &str, raw: &str, codex: bool) {
+    if !raw.contains("SKILL.md") && !raw.contains("skills/") {
+        return;
+    }
+    let mut reads = Reads::default();
+    if raw.contains("SKILL.md") {
+        let commands = if codex {
+            codex_commands(raw)
+        } else {
+            vec![raw.to_owned()]
+        };
+        let mut printing = commands.iter().filter(|s| {
+            s.trim().contains(char::is_whitespace)
+                && pattern!(r"(^|[;&|\n(]\s*)(cat|sed|head|tail|nl|git|rg|grep|ls|cd|find|awk|jq|python3?|title=|printf|echo|for|wc|bat|test|source|set|gh|S=|bash|scripts/|\./|\.agents/)").is_match(s)
+        });
+        let single = printing.next().filter(|_| printing.next().is_none());
+        let mut dirs = BTreeMap::new();
+        if codex {
+            for m in pattern!(r#"([a-zA-Z_]\w*)\s*=\s*["'`]?([^\s"'`;&|()<>]*skills/[\w.-]+)"#)
+                .captures_iter(raw)
+            {
+                dirs.insert(m[1].to_owned(), m[2].to_owned());
+            }
+            for m in
+                pattern!(r#"store\(\s*["'`](\w+)["'`]\s*,\s*["'`]([^\s"'`;&|()<>]*skills/[\w.-]+)"#)
+                    .captures_iter(raw)
+            {
+                dirs.insert(format!("load:{}", &m[1]), m[2].into());
+            }
+        }
+        for command in &commands {
+            if command.contains("SKILL.md") {
+                classify(command, &mut reads, &dirs, single == Some(command), 0);
+            }
+        }
+    }
+    reads.register(acc, id, raw);
+}
+
+#[derive(PartialEq, Eq)]
+enum Kind {
+    Whole,
+    Part,
+    Script,
+    Shell,
+    Write,
+    Search,
+}
+
+struct Stage<'a> {
+    program: &'a str,
+    args: &'a [String],
+    text: String,
+    kind: Kind,
+}
+
+impl<'a> Stage<'a> {
+    fn new(words: &'a [String]) -> Self {
+        let mut words = words;
+        while let Some(w) = words.first() {
+            if matches!(
+                w.as_str(),
+                "sudo"
+                    | "nice"
+                    | "command"
+                    | "time"
+                    | "do"
+                    | "then"
+                    | "else"
+                    | "if"
+                    | "while"
+                    | "until"
+                    | "!"
+                    | "{"
+                    | "env"
+                    | "exec"
+                    | "builtin"
+                    | "elif"
+            ) || pattern!(r"^[A-Za-z_]\w*=").is_match(w)
+            {
+                words = &words[1..];
+            } else {
+                break;
+            }
+        }
+        if words.first().is_some_and(|w| w == "timeout") {
+            words = words.get(2..).unwrap_or_default();
+        }
+        let program = words
+            .first()
+            .and_then(|w| w.rsplit('/').next())
+            .unwrap_or_default();
+        let args = words.get(1..).unwrap_or_default();
+        let text = words.join(" ");
+        let kind = if args
+            .iter()
+            .any(|arg| arg.starts_with('>') && arg != ">/dev/null")
+        {
+            Kind::Write
+        } else {
+            match program {
+                "cat" | "bat" | "batcat" | "less" | "more" | "head" | "nl" => Kind::Whole,
+                "tail" => Kind::Part,
+                "sed" if pattern!(r"\s-[a-zA-Z]*i\b|--in-place").is_match(&text) => Kind::Write,
+                "sed"
+                    if pattern!(r"\s-[a-zA-Z]*n").is_match(&text)
+                        && !pattern!(r"\d[,p]|,\s*[/+$]|\$p").is_match(&text) =>
+                {
+                    Kind::Search
+                }
+                "sed" if text.contains(" -n") && !pattern!(r"(^|[^\d,])1,|1p").is_match(&text) => {
+                    Kind::Part
+                }
+                "sed" => Kind::Whole,
+                "awk" if text.contains("NR") && !text.contains('~') => {
+                    if pattern!(r"NR\s*<").is_match(&text) && !text.contains('>') {
+                        Kind::Whole
+                    } else {
+                        Kind::Part
+                    }
+                }
+                "awk" if pattern!(r"/[^/]+/\s*,\s*/[^/]+/").is_match(&text) => Kind::Part,
+                "git" if text.contains(':') && pattern!(r"\b(show|cat-file)\b").is_match(&text) => {
+                    Kind::Whole
+                }
+                "bash" | "sh" | "zsh" | "ssh" => Kind::Shell,
+                "xargs" if pattern!(r"\b(cat|head|tail|sed|nl)\b").is_match(&text) => Kind::Whole,
+                "find" if pattern!(r"-exec\s+(cat|head|sed|tail|nl)").is_match(&text) => {
+                    Kind::Whole
+                }
+                p if pattern!(r"^(python|node|ruby|perl|deno|uv)").is_match(p) => Kind::Script,
+                _ => Kind::Search,
+            }
+        };
+        Self {
+            program,
+            args,
+            text,
+            kind,
+        }
+    }
+
+    fn reads(&self) -> bool {
+        matches!(self.kind, Kind::Whole | Kind::Part)
+    }
+
+    fn passes(&self) -> bool {
+        matches!(
+            self.program,
+            "head"
+                | "tail"
+                | "cat"
+                | "cut"
+                | "nl"
+                | "tr"
+                | "fold"
+                | "less"
+                | "more"
+                | "expand"
+                | "fmt"
+                | "tee"
+        ) || self.program == "sed" && self.reads()
+    }
+
+    fn unknown(&self) -> bool {
+        self.kind == Kind::Search && pattern!(r"^[A-Za-z_][\w-]*$").is_match(self.program)
+            && !pattern!(r"^(grep|rg|egrep|fgrep|ag|wc|ls|find|fd|stat|test|echo|printf|cp|mv|rm|ln|mkdir|touch|diff|cmp|git|shasum|md5|sha256sum|du|file|basename|dirname|cut|sort|uniq|jq|awk|sed|gh|chmod|readlink|realpath|open|code|tar|zip|rsync|scp|comm|tr|cd|pwd|date|for|done|fi)$").is_match(self.program)
+    }
+
+    fn quiet(&self) -> bool {
+        matches!(
+            self.program,
+            "" | "cd"
+                | "printf"
+                | "echo"
+                | "date"
+                | "pwd"
+                | "set"
+                | "true"
+                | ":"
+                | "export"
+                | "source"
+                | "unset"
+                | "title"
+        ) || pattern!(r"^git( -C \S+)? rev-parse").is_match(&self.text)
+    }
+
+    fn edge(&self, last: bool) -> Option<String> {
+        if !self.reads() || self.text.contains("$(") || self.text.contains('`') {
+            return None;
+        }
+        let mut files = self
+            .args
+            .iter()
+            .filter(|w| w.contains('/') && !w.starts_with('-') && !w.contains('>'));
+        let path = if last {
+            files.next_back()?
+        } else {
+            files.next()?
+        };
+        let mut names = Vec::new();
+        let unknown = references(path, |name| names.push(name));
+        if path.ends_with("SKILL.md") && !unknown && names.len() == 1 {
+            names.pop()
+        } else {
+            None
+        }
+    }
+}
+
+fn script_read(text: &str) -> bool {
+    pattern!(r"open\(|read_text|readFile").is_match(text)
+        && !pattern!(r#"write_text|writeFile|["']w["']"#).is_match(text)
+}
+
+fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
+    let context = std::iter::once(stage)
+        .chain(rest)
+        .any(|s| pattern!(r"\s-[ABC]\s*([3-9]|\d\d)").is_match(&s.text));
+    if stage.reads() {
+        if rest.iter().all(Stage::passes) {
+            if stage.kind == Kind::Part || rest.iter().any(|s| matches!(s.program, "tail" | "sed"))
+            {
+                return Read::Part;
+            }
+            return Read::Whole;
+        }
+        let filter = rest.iter().any(|s| {
+            matches!(
+                s.program,
+                "grep" | "rg" | "egrep" | "wc" | "sort" | "uniq" | "shasum" | "md5" | "diff"
+            ) || s.program == "sed" && s.kind == Kind::Search
+        });
+        if (context || !filter) && !rest.iter().any(|s| s.kind == Kind::Write) {
+            return Read::Script;
+        }
+    } else if stage.kind == Kind::Script && script_read(&stage.text)
+        || stage.kind == Kind::Search && (stage.program == "SKILL.md" || context)
+        || stage.unknown() && first && stage.text.split_whitespace().count() < 7
+    {
+        return Read::Script;
+    }
+    Read::Mention
+}
+
+/// Bindings last only for this shell text. A variable holding file names is
+/// a mention until a program actually prints those files.
+fn classify(
+    script: &str,
+    reads: &mut Reads,
+    dirs: &BTreeMap<String, String>,
+    edges: bool,
+    depth: usize,
+) {
+    let mut files = BTreeMap::<String, String>::new();
+    let mut loops = BTreeMap::<String, String>::new();
+    let mut printed = false;
+    if script.contains("<<") {
+        for m in
+            pattern!(r#"(?m)^([^\n]*?)<<-?\s*\\?['"]?(\w+)['"]?[^\n]*\n"#).captures_iter(script)
+        {
+            let rest = &script[m.get(0).unwrap().end()..];
+            let body = rest
+                .split_once(&format!("\n{}", &m[2]))
+                .map_or(rest, |(b, _)| b);
+            let read = pattern!(r"python|node|bash|sh\b|ruby|perl").is_match(&m[1])
+                && (script_read(body) || pattern!(r"\bcat\b").is_match(body))
+                && !body.contains("write_text")
+                && !body.contains("writeFile");
+            reads.paths(body, if read { Read::Script } else { Read::Mention });
+        }
+    }
+
+    let expanded = pattern!(r#"\$\{\s*load\(\s*["'`](\w+)["'`]\s*\)\s*\}/SKILL\.md"#).replace_all(
+        script,
+        |m: &regex::Captures<'_>| {
+            dirs.get(&format!("load:{}", &m[1]))
+                .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
+        },
+    );
+    let mut resolved = None;
+    for pipeline in pipeline_words(&expanded) {
+        let stages: Vec<_> = pipeline.iter().map(|w| Stage::new(w)).collect();
+        let head = &stages[0];
+        if edges && !head.quiet() {
+            let passes = stages[1..].iter().all(Stage::passes);
+            if !printed && passes {
+                reads.first = head.edge(false);
+            }
+            printed = true;
+            reads.last = if passes { head.edge(true) } else { None };
+        }
+        if head.program == "done" {
+            loops.clear();
+            files.clear();
+        }
+        if head.program == "for"
+            && let [name, keyword, words @ ..] = head.args
+            && keyword == "in"
+        {
+            let list = words.join(" ");
+            if list.contains("SKILL.md") {
+                reads.paths(&list, Read::Mention);
+                files.insert(name.clone(), list);
+            } else if pattern!(r"^[\w.: -]+$").is_match(&list) {
+                let folders = if words.len() == 1 {
+                    list
+                } else {
+                    format!("{{{}}}", words.join(","))
+                };
+                loops.insert(name.clone(), folders);
+            }
+            continue;
+        }
+        if let Some(word) = pipeline[0].last()
+            && let Some((var, path)) = word.split_once('=')
+            && path.contains("SKILL.md")
+            && !path.starts_with("$(")
+            && (head.program.is_empty() || matches!(head.program, "export" | "local"))
+        {
+            reads.paths(path, Read::Mention);
+            files.insert(var.into(), path.into());
+            continue;
+        }
+        for (i, stage) in stages.iter().enumerate() {
+            let rest = &stages[i + 1..];
+            for var in pattern!(r"\$\{?(\w+)").captures_iter(&stage.text) {
+                if let Some(paths) = files.get(&var[1]) {
+                    if stage.reads() && rest.iter().all(Stage::passes) {
+                        reads.paths(paths, Read::Part);
+                    } else if matches!(stage.kind, Kind::Shell | Kind::Script) || stage.unknown() {
+                        reads.paths(paths, Read::Script);
+                    }
+                }
+            }
+            if !stage.text.contains("SKILL.md") {
+                continue;
+            }
+            if stage.kind == Kind::Shell && depth < 3 {
+                for arg in stage.args {
+                    if arg.contains("SKILL.md") && arg.contains(' ') {
+                        classify(arg, reads, dirs, false, depth + 1);
+                    }
+                }
+                reads.paths(&stage.text, Read::Mention);
+                break;
+            }
+            let mut read = verdict(stage, rest, i == 0);
+            if matches!(
+                stage.program,
+                "find" | "ls" | "fd" | "rg" | "grep" | "printf" | "echo" | "git"
+            ) && rest.iter().any(|s| s.program == "xargs" && s.reads())
+            {
+                reads.unnamed = true;
+                read = Read::Whole;
+            }
+            let text = pattern!(r"\$\{?(\w+)\}?/SKILL\.md").replace_all(
+                &stage.text,
+                |m: &regex::Captures<'_>| {
+                    loops
+                        .get(&m[1])
+                        .or_else(|| dirs.get(&m[1]))
+                        .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
+                },
+            );
+            let unknown = references(&text, |n| reads.add(n, read));
+            if unknown && read != Read::Mention {
+                // Use the shell reader's own assignments and cd resolution.
+                let output = resolved.get_or_insert_with(|| shell_output(&expanded, None));
+                let mut named = false;
+                for path in output.segments.iter().flat_map(|s| &s.paths) {
+                    if path.ends_with("/SKILL.md") {
+                        references(path, |name| {
+                            named = true;
+                            reads.add(name, read);
+                        });
+                    }
+                }
+                reads.unnamed |= !named;
+            }
+            break;
+        }
+    }
+}
