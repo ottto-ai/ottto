@@ -1047,6 +1047,7 @@ fn handle_command_with_work(
         }
         cmd @ (LocalControlCommand::TranscriptFoldersList { .. }
         | LocalControlCommand::TranscriptFolderAdd { .. }
+        | LocalControlCommand::TranscriptFolderSetStopped { .. }
         | LocalControlCommand::TranscriptFolderRemove { .. }) => {
             require_authorized_local_client(daemon, &authorization)?;
             if authorization != RequestAuthorization::TrustedCompanionApp {

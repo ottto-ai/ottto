@@ -301,11 +301,20 @@ file-system hint / periodic listing → select file → read new bytes from save
   different telemetry accounts; the keeper's placement
   follows the existing reconciliation policy.
 
-- **Confirmed transcript folders.** The trusted companion lists, adds and
-  removes Claude Code and Codex folders through protocol 16. The daemon owns
+- **Transcript folders.** Each due ordinary Claude Code or Codex sync looks for
+  marked homes under the user's home and known profile containers before
+  capturing the scan scope. New folders pass the same checks as a companion
+  addition and share one atomic save. A Codex home sharing a session filename
+  with a covered home or another marked candidate is left out of automatic
+  registration. The comparison ignores a final `.zst` across active and
+  archived trees without opening sessions.
+  The trusted companion lists, adds, removes and stops or resumes sending
+  from registered folders through protocol 16. The daemon owns
   `transcript-folders.json` in its support directory. The schema 1 registry
   holds the source, random id, path, device and inode of each registration.
-  Writers take the sync turn and discard the retained Codex continuation.
+  A stopped row also holds the stop flag. Recognition skips existing rows
+  regardless of availability or sending state. Writers take the sync turn,
+  discard the retained Codex continuation and request a listing after a change.
   The saved directory identity prevents duplicate admission after a rename.
   A replacement at the saved path can qualify under the same id after validation.
   An absent registry means empty. An unreadable registry defers both sources

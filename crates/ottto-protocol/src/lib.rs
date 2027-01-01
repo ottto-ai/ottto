@@ -2959,6 +2959,7 @@ pub fn expected_local_control_protocol_version(command: &LocalControlCommand) ->
     match command {
         LocalControlCommand::TranscriptFoldersList { .. }
         | LocalControlCommand::TranscriptFolderAdd { .. }
+        | LocalControlCommand::TranscriptFolderSetStopped { .. }
         | LocalControlCommand::TranscriptFolderRemove { .. } => {
             TRANSCRIPT_FOLDER_CONTROL_PROTOCOL_VERSION
         }
@@ -4304,6 +4305,12 @@ pub enum LocalControlCommand {
         schema_version: u16,
         source: SessionLaunchProviderV1,
         path: SecretString,
+    },
+    TranscriptFolderSetStopped {
+        schema_version: u16,
+        source: SessionLaunchProviderV1,
+        id: SecretString,
+        stopped: bool,
     },
     TranscriptFolderRemove {
         schema_version: u16,

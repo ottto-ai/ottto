@@ -3,6 +3,10 @@ use super::*;
 use crate::test_scratch::ScratchDir;
 use std::os::unix::fs::symlink;
 
+thread_local! {
+    pub(crate) static SAVES: Cell<usize> = const { Cell::new(0) };
+}
+
 pub(crate) fn change_roster(support: &Path, source: SnapshotSource) {
     let mut registry = Registry::load(support).unwrap();
     registry.rows.push(Row {
@@ -124,6 +128,10 @@ fn companion_commands_have_separate_version_and_redacted_arguments() {
     for (command, extra) in [
         ("transcript_folders_list", json!({"after_id":"sensitive"})),
         ("transcript_folder_add", json!({"path":"sensitive"})),
+        (
+            "transcript_folder_set_stopped",
+            json!({"id":"sensitive","stopped":true}),
+        ),
         ("transcript_folder_remove", json!({"id":"sensitive"})),
     ] {
         let mut value = json!({"request_id":"r","command":command,"protocol_version":16,"client_kind":"companion_app","source":"codex","schema_version":1});
@@ -268,4 +276,103 @@ fn stopped_folder_stays_in_the_scan_and_leaves_other_readers() {
     assert_eq!(fs::read(dir.join(FILE)).unwrap(), sending_bytes);
     let started = Scope::capture(&dir, &dir, app).unwrap().sending();
     assert_eq!(started.folders().count(), 1);
+}
+
+#[test]
+fn recognition_saves_only_new_marked_homes_together() {
+    for (source, prefix, tree, marker, container, broken) in [
+        (
+            SnapshotSource::ClaudeCode,
+            ".claude",
+            "projects",
+            "settings.json",
+            ".ccswap/accounts",
+            ".ccam/accounts",
+        ),
+        (
+            SnapshotSource::Codex,
+            ".codex",
+            "archived_sessions",
+            "config.toml",
+            ".cxs/accounts",
+            "Library/Application Support/codex-profile-switcher/profiles",
+        ),
+    ] {
+        let home = ScratchDir::canonical("recognition");
+        let mark = |name: &str| {
+            let path = home.join(name);
+            fs::create_dir_all(path.join(tree)).unwrap();
+            fs::write(path.join(marker), []).unwrap();
+            path
+        };
+        let support = mark(&format!("{prefix}-support"));
+        mark(prefix);
+        mark(".claude-swap-backup");
+        let known = mark(&format!("{prefix}-known"));
+        let mut db = Registry::load(&support).unwrap();
+        db.add(&home, source, &known).unwrap();
+        db.rows[0].stopped = true;
+        let original = db.rows[0].clone();
+        db.save(&support).unwrap();
+        let first = mark(&format!("{prefix}-work"));
+        let second = mark(&format!("{container}/personal"));
+        let unmarked = mark(&format!("{prefix}-empty"));
+        fs::remove_file(unmarked.join(marker)).unwrap();
+        symlink(&first, home.join(format!("{prefix}-link"))).unwrap();
+        let linked = mark(&format!("{prefix}-linked-marker"));
+        fs::remove_file(linked.join(marker)).unwrap();
+        symlink(first.join(marker), linked.join(marker)).unwrap();
+        let broken = home.join(broken);
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&broken).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = SAVES.get();
+        assert!(db.recognize(&support, &home, source, &[]));
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut saved = Registry::load(&support).unwrap();
+        assert!(saved.rows[0] == original);
+        let added: Vec<_> = saved.rows[1..]
+            .iter()
+            .map(|r| (&r.path, r.stopped))
+            .collect();
+        let mut expected = [(&first, false), (&second, false)];
+        expected.sort();
+        assert_eq!(added, expected);
+        assert!(!saved.recognize(&support, &home, source, &[]));
+        assert_eq!(SAVES.get() - before, 1);
+        mark(&format!("{prefix}-later"));
+        let old = saved.rows.clone();
+        assert!(!saved.recognize(&support.join(FILE), &home, source, &[]));
+        assert!(saved.rows == old);
+    }
+}
+
+#[test]
+fn codex_recognition_skips_a_copy_even_at_another_depth() {
+    let home = ScratchDir::canonical("recognition-copy");
+    let support = home.join("support");
+    let source = SnapshotSource::Codex;
+    for (dir, name) in [
+        (".codex", "sessions/2026/01/a.jsonl"),
+        (".codex-copy", "archived_sessions/a.jsonl.zst"),
+        (".codex-linked-copy", "sessions/c.jsonl"),
+        (".codex-old", "sessions/2026/02/b.jsonl.zst"),
+        (".codex-work", "sessions/b.jsonl"),
+        ("current", "sessions/recent.jsonl.zst"),
+        (".codex-current-copy", "sessions/recent.jsonl"),
+        (".codex-new", "sessions/unique.jsonl"),
+    ] {
+        let file = home.join(dir).join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, []).unwrap();
+        fs::write(home.join(dir).join("config.toml"), []).unwrap();
+    }
+    let relocated = home.join("archive");
+    fs::create_dir(&relocated).unwrap();
+    fs::write(relocated.join("c.jsonl"), []).unwrap();
+    symlink(relocated, home.join(".codex/archived_sessions")).unwrap();
+    let mut db = Registry::load(&support).unwrap();
+    assert!(db.recognize(&support, &home, source, &[home.join("current")]));
+    assert_eq!(db.rows.len(), 1);
+    assert_eq!(db.rows[0].path, home.join(".codex-new"));
 }

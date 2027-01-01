@@ -946,7 +946,20 @@ pub(super) fn prepare_sync_source_inner(
     super::note_all_sent(source, Some(false));
     crate::local_resource_diagnostics::prepare_due(due);
 
-    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    let scope =
+        crate::snapshot_roots::confirmed::Scope::capture_with(support_dir, home, source, |db| {
+            if paced_due {
+                return;
+            }
+            if db.recognize(
+                support_dir,
+                home,
+                source,
+                &scan_agent_status_collection.codex_scan_homes,
+            ) {
+                super::transcript_folders_changed(source);
+            }
+        })?;
     let mut roots = crate::snapshot_roots::scan_roots(
         source,
         home,

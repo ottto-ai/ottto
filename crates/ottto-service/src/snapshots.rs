@@ -1390,7 +1390,7 @@ fn unhealthy_scan_retry_delay_seconds(attempt: u8) -> u64 {
 
 // One boundary for fresh, persisted and held work, including compressed rollouts.
 // Every encoding uses ordinary continuation budgets and funded input memory.
-fn transcript_path_admitted(source: SnapshotSource, path: &Path) -> bool {
+pub(crate) fn transcript_path_admitted(source: SnapshotSource, path: &Path) -> bool {
     path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         || (source == SnapshotSource::Codex && codex_archive_path(path))
 }

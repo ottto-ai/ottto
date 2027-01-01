@@ -197,6 +197,18 @@ fn claude_folder_admission() {
             let cold = |c: &Corpus| claude_page(c, &E2ScanFixture::default(), ScanIndex::default());
             let first = cold(&c);
             assert_eq!(total(&first), 2);
+            let source = SnapshotSource::ClaudeCode;
+            let mut db = crate::snapshot_roots::confirmed::Registry::load(&c.support).unwrap();
+            db.recognize(&c.support, &c.base, source, &[]);
+            let index = project(&mut c, source, ScanIndex::default());
+            let unchanged = claude_page(&c, &E2ScanFixture::default(), index);
+            assert_eq!(
+                (
+                    claude_body(&unchanged).raw,
+                    c.support.join("transcript-folders.json").exists()
+                ),
+                (claude_body(&first).raw, false)
+            );
             c.additional_roots.push(tree);
             let control = cold(&c);
             let item = body(&control, COPY).unwrap();

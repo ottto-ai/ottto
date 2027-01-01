@@ -12,6 +12,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
+mod recognition;
+
 pub(crate) type Checked<T> = std::result::Result<T, &'static str>;
 const UNKNOWN: &str = "registry_unavailable";
 const INVALID: &str = "invalid_folder";
@@ -103,12 +105,29 @@ impl Registry {
     }
 
     pub(crate) fn save(&self, support: &Path) -> Checked<()> {
+        #[cfg(test)]
+        tests::SAVES.set(tests::SAVES.get() + 1);
         let bytes = serde_json::to_vec(self).map_err(|_| "save_failed")?;
         ottto_core::write_owner_only_file_atomic(&support.join(FILE), &bytes)
             .map_err(|_| "save_failed")
     }
 
     pub(crate) fn add(&mut self, home: &Path, source: SnapshotSource, path: &Path) -> Checked<Row> {
+        self.add_with(
+            source,
+            path,
+            &legacy(home, source)?,
+            &mut Comparisons::new(),
+        )
+    }
+
+    fn add_with(
+        &mut self,
+        source: SnapshotSource,
+        path: &Path,
+        covered: &[PathBuf],
+        comparisons: &mut Comparisons,
+    ) -> Checked<Row> {
         let path: PathBuf = path.components().collect();
         let (device, inode) = directory(&path)?;
         let mut bytes = [0u8; 16];
@@ -124,12 +143,7 @@ impl Registry {
             inode,
             stopped: false,
         };
-        validate(
-            &row,
-            &legacy(home, source)?,
-            &self.rows,
-            &mut Default::default(),
-        )?;
+        validate(&row, covered, &self.rows, comparisons)?;
         self.rows.push(row.clone());
         Ok(row)
     }
@@ -304,10 +318,22 @@ pub(crate) struct Scope {
 
 impl Scope {
     pub(crate) fn capture(support: &Path, home: &Path, source: SnapshotSource) -> Result<Self> {
-        let registry = supported(source)
+        Self::capture_with(support, home, source, |_| {})
+    }
+
+    pub(crate) fn capture_with(
+        support: &Path,
+        home: &Path,
+        source: SnapshotSource,
+        before: impl FnOnce(&mut Registry),
+    ) -> Result<Self> {
+        let mut registry = supported(source)
             .then(|| Registry::load(support))
             .transpose()
             .map_err(anyhow::Error::msg)?;
+        if let Some(db) = &mut registry {
+            before(db);
+        }
         let entries = registry
             .as_ref()
             .map(|db| Self::entries(db, home, source))
