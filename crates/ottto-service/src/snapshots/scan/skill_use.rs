@@ -200,27 +200,31 @@ impl SnapshotAccumulator {
             if call.reads != Read::Mention && call.waits_for != Wait::NextUser {
                 self.unsure(&name);
             }
-        } else {
+        } else if call.reads != Read::Mention {
             self.skill_detector_incomplete = true;
         }
     }
 
+    /// A skill was started. One without a name that can be kept was used too.
+    fn started(&mut self, name: Option<String>) {
+        self.skill_detector_incomplete |= name.is_none();
+        self.note_provider_skill(name);
+    }
+
     fn invocation(&mut self, id: Option<&str>, name: &str) {
         let name = name.trim().trim_start_matches('/');
-        if provider_name(name) {
-            self.wait_for_skill(SkillOpenCall {
-                waits_for: if id.is_some() {
-                    Wait::Call
-                } else {
-                    Wait::NextUser
-                },
-                id: id.unwrap_or_default().into(),
-                name: Some(name.into()),
-                reads: Read::Skill,
-                first: false,
-                last: false,
-            });
-        }
+        self.wait_for_skill(SkillOpenCall {
+            waits_for: if id.is_some() {
+                Wait::Call
+            } else {
+                Wait::NextUser
+            },
+            id: id.unwrap_or_default().into(),
+            name: provider_name(name).then(|| name.into()),
+            reads: Read::Skill,
+            first: false,
+            last: false,
+        });
     }
 
     pub(in crate::snapshots) fn claude_skill_call(&mut self, block: &Value, name: &str) {
@@ -288,8 +292,10 @@ impl SnapshotAccumulator {
                     && !text.is_empty()
                     && !text.starts_with("<local-command")
                 {
-                    let name = pending.and_then(|c| c.name).or_else(|| {
-                        texts(content).find_map(|t| {
+                    if let Some(call) = pending {
+                        self.started(call.name);
+                    } else {
+                        let name = texts(content).find_map(|t| {
                             let path = t
                                 .strip_prefix("Base directory for this skill:")?
                                 .lines()
@@ -301,9 +307,9 @@ impl SnapshotAccumulator {
                                     .next()?
                                     .to_owned(),
                             )
-                        })
-                    });
-                    self.note_provider_skill(name);
+                        });
+                        self.note_provider_skill(name);
+                    }
                 }
             }
             _ => {}

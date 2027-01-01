@@ -188,7 +188,8 @@ impl SnapshotAccumulator {
             &self.activity_skills,
             &unsure,
         ) {
-            if named_by_id(name) || !crate::snapshots::scan::skill_use::provider_name(name) {
+            // The server takes only these names. Another one refuses the upload.
+            if named_by_id(name) || bounded_activity_label(name).is_none() {
                 incomplete = true;
             } else if skills.len() < MAX_ACTIVITY_SKILLS {
                 skills.push(name.clone());

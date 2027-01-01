@@ -15,7 +15,7 @@ impl SnapshotAccumulator {
         }
         if calls[0].reads == Read::Skill {
             if !error {
-                self.note_provider_skill(calls.remove(0).name);
+                self.started(calls.remove(0).name);
             }
             return;
         }
@@ -64,7 +64,8 @@ impl SnapshotAccumulator {
                         }
                     }
                 }
-                self.skill_detector_incomplete |= !found && !short_error;
+                self.skill_detector_incomplete |=
+                    !found && !short_error && call.reads != Read::Mention;
                 continue;
             };
             if let Some(&body) = fronts.get(name.as_str()) {

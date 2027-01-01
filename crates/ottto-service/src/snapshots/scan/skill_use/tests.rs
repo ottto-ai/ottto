@@ -616,3 +616,52 @@ fn a_skill_a_person_names_in_codex_is_started() {
     assert!(acc.provider_skills.contains("craft:paper-lantern"));
     assert_eq!(names(&acc), ["craft:paper-lantern"]);
 }
+
+/// Names the upload cannot carry: the session then cannot say "not used".
+#[test]
+fn a_started_skill_with_other_letters_or_a_space_is_never_called_unused() {
+    for (name, kept, sent) in [
+        ("paper-lantern", true, true),
+        ("לוח-זמן", true, false),
+        ("café-notes", true, false),
+        ("my notes", false, false),
+    ] {
+        for source in APPS {
+            let mut acc = start(source);
+            match source {
+                ClaudeCode => {
+                    apply_claude_code_line(
+                        &json!({"type":"assistant","message":{"role":"assistant","content":[
+                            {"type":"tool_use","name":"Skill","id":"a","input":{"skill":name}}
+                        ]}}),
+                        &mut acc,
+                    );
+                    result(&mut acc, "a", "Launching skill", false);
+                }
+                Codex => apply_codex_line(
+                    &json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                        {"type":"input_text","text":format!("<skill>\n<name>{name}</name>\n<path>/x/SKILL.md</path>\nGo.")}
+                    ]}}),
+                    &mut acc,
+                ),
+                Pi => apply_pi_line(
+                    &json!({"type":"message","message":{"role":"user","content":[
+                        {"type":"text","text":format!("<skill name=\"{name}\" location=\"/x/SKILL.md\">\nGo.")}
+                    ]}}),
+                    &mut acc,
+                ),
+            }
+            assert_eq!(
+                acc.provider_skills.contains(name),
+                kept,
+                "{source:?} {name}"
+            );
+            assert_eq!(names(&acc).len(), usize::from(sent), "{source:?} {name}");
+            if source != Pi {
+                let summary = acc.activity_summary().unwrap();
+                let version = summary.capability_collection_version.unwrap();
+                assert_eq!(version.ends_with(":v2"), sent, "{source:?} {name}");
+            }
+        }
+    }
+}

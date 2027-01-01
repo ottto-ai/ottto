@@ -704,6 +704,7 @@ impl SnapshotAccumulator {
         };
         let normalized = value.trim().to_ascii_lowercase();
         if !super::skill_use::provider_name(&normalized) {
+            self.skill_detector_incomplete |= !normalized.is_empty();
             return;
         }
         // Check before lowercasing, which can hide the shape of a key.

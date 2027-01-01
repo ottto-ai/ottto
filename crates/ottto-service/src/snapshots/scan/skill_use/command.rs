@@ -2,14 +2,16 @@
 
 use super::{Read, SkillOpenCall, Wait};
 use crate::composition_kinds::shell::shell_pipelines;
-use crate::snapshots::{for_each_skill_md_reference, u64_at, SnapshotAccumulator};
+use crate::snapshots::{
+    bounded_activity_label, for_each_skill_md_reference, u64_at, SnapshotAccumulator,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Reads {
     named: BTreeMap<String, Read>,
-    unnamed: bool,
+    unnamed: Option<Read>,
     first: Option<String>,
     last: Option<String>,
 }
@@ -22,14 +24,18 @@ impl Reads {
 
     fn paths(&mut self, text: &str, read: Read) {
         let unknown = references(text, |name| self.add(name, read));
-        self.unnamed |= unknown && read != Read::Mention;
+        if unknown && read != Read::Mention {
+            self.unnamed = Some(Read::Whole);
+        }
     }
 
     fn register(mut self, acc: &mut SnapshotAccumulator, id: &str, raw: &str) {
         if !raw.contains("SKILL.md") {
-            for m in pattern!(r"skills/([A-Za-z0-9_.:-]+)").captures_iter(raw) {
-                if m[1].len() <= 96 {
+            for m in pattern!(r#"skills/([^/\\ \t\r\n"'`;|&()<>]+)"#).captures_iter(raw) {
+                if bounded_activity_label(&m[1]).is_some() {
                     self.add(m[1].into(), Read::Mention);
+                } else {
+                    self.unnamed = self.unnamed.max(Some(Read::Mention));
                 }
             }
         }
@@ -37,7 +43,7 @@ impl Reads {
             .named
             .into_iter()
             .map(|(n, r)| (Some(n), r))
-            .chain(self.unnamed.then_some((None, Read::Whole)))
+            .chain(self.unnamed.map(|read| (None, read)))
         {
             acc.wait_for_skill(SkillOpenCall {
                 waits_for: Wait::Call,
@@ -69,20 +75,31 @@ pub(super) fn file(
     } else {
         Read::Whole
     };
-    reads.paths(path, read);
+    reads.paths(&without_spaces(path), read);
     reads.register(acc, id, path);
 }
 
 pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
     if path.ends_with("/SKILL.md") {
-        references(path, |name| acc.opened(&name));
+        let unknown = references(&without_spaces(path), |name| acc.opened(&name));
+        acc.skill_detector_incomplete |= unknown;
     }
+}
+
+/// A space ends a path in a command. In one path it must not turn the last
+/// word of a folder's name into a skill, so that name is then unknown.
+fn without_spaces(path: &str) -> String {
+    path.replace(char::is_whitespace, "?")
 }
 
 /// A bare name, a skill root or a variable root can denote a skill. A
 /// concrete unrelated folder (for example a task definition) cannot.
 fn references(text: &str, mut put: impl FnMut(String)) -> bool {
     let mut unknown = false;
+    let quoted = pattern!(r#"(^|[ \t\r\n=(,\[{])(["'`][~./$][^"'`\n;|&]*/SKILL\.md)"#);
+    let text = &quoted.replace_all(text, |m: &regex::Captures<'_>| {
+        m[1].to_owned() + &without_spaces(&m[2])
+    });
     for m in pattern!(r#"[^ \t\r\n"'=();|&<>`]*?SKILL\.md"#).find_iter(text) {
         if text[m.end()..].starts_with(|c: char| c.is_alphanumeric() || "_.-".contains(c)) {
             continue;
@@ -466,6 +483,10 @@ fn classify(
         },
     );
     for mut pipeline in shell_pipelines(&expanded) {
+        let nested = pipeline.iter().flatten().any(|word| {
+            let program = word.rsplit('/').next().unwrap_or_default();
+            matches!(program, "bash" | "sh" | "zsh" | "ssh")
+        });
         for word in pipeline.iter_mut().flatten() {
             if let Some(dir) = &folder
                 && matches!(word.as_str(), "SKILL.md" | "./SKILL.md")
@@ -481,6 +502,13 @@ fn classify(
                     },
                 );
                 *word = named.into_owned();
+            }
+            if !nested
+                && word.ends_with("/SKILL.md")
+                && let Some((start, _)) = word.split_once(char::is_whitespace)
+                && start.contains('/')
+            {
+                *word = without_spaces(word);
             }
         }
         for word in &pipeline[0] {
@@ -568,7 +596,7 @@ fn classify(
                 "find" | "ls" | "fd" | "rg" | "grep" | "printf" | "echo" | "git"
             ) && rest.iter().any(|s| s.program == "xargs" && s.reads())
             {
-                reads.unnamed = true;
+                reads.unnamed = Some(Read::Whole);
                 read = Read::Whole;
             }
             reads.paths(&stage.text, read);
