@@ -15,7 +15,7 @@
 use super::aggregate::{date_of, Day};
 use super::checkpoint::{read_json, write_json};
 use super::harvest::SourceStats;
-use super::{COLLECTOR_VERSION, STATE_SCHEMA};
+use super::STATE_SCHEMA;
 use crate::snapshot_client::UploadRefused;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -248,7 +248,7 @@ pub(super) fn body(
         "cpu_seconds": entry.cpu_seconds.min(MAX_CPU_SECONDS),
         "duration_ms": entry.duration_ms.min(MAX_DURATION_MS),
         "accounted_bytes": entry.accounted_bytes.min(MAX_BIGINT),
-        "collector_version": COLLECTOR_VERSION,
+        "collector_version": ottto_core::compiled_release_version(),
         "scopes_quarantined": entry.scopes_quarantined.min(MAX_INT),
         "files_quarantined": entry.files_quarantined.min(MAX_INT),
         "agent_resets": entry.agent_resets.min(MAX_INT),

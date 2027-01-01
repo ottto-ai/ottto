@@ -102,9 +102,23 @@ fn sent(name: &str, labels: bool, fill: fn(&mut Window)) -> Relay {
     example.relay
 }
 
+/// Only the release in the envelope varies with the build. Keep every
+/// other byte of the shared receiver fixtures, including field order.
+fn expected_body(name: &str) -> Vec<u8> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/context_counter/bodies");
+    let version = ottto_core::compiled_release_version();
+    std::fs::read_to_string(dir.join(format!("{name}.json")))
+        .unwrap()
+        .replacen(
+            r#""collector_version":"context-composition-0.2.0""#,
+            &format!(r#""collector_version":"{version}""#),
+            1,
+        )
+        .into_bytes()
+}
+
 #[test]
 fn session_day_post_bytes_match_shared_bodies() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/context_counter/bodies");
     for (name, labels, fill) in [
         ("whole", true, whole as fn(&mut Window)),
         ("split", true, split),
@@ -112,7 +126,7 @@ fn session_day_post_bytes_match_shared_bodies() {
         ("two_units", true, two_units),
     ] {
         let relay = sent(name, labels, fill);
-        let expected = std::fs::read(dir.join(format!("{name}.json"))).unwrap();
+        let expected = expected_body(name);
         // Keep diagnostics bounded for the 5,001-row fixture.
         let actual = &relay.last_body;
         assert_eq!(actual.len(), expected.len(), "{name} byte length");
@@ -241,10 +255,7 @@ fn saved_types_leave_original_post_bytes_unchanged_without_permission() {
         )],
         ..Default::default()
     };
-    let expected = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/context_counter/bodies/whole.json"
-    ));
+    let expected = expected_body("whole");
     let mut old = json!(sums);
     old.as_object_mut().unwrap().remove("type_rules");
     let mut mixed: DaySums = serde_json::from_value(old).unwrap();
@@ -338,13 +349,10 @@ fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input()
         .collect();
     let example = send_days("token-types", days, true, true);
     assert_eq!(example.relay.bodies[0]["counting_version"], 2);
-    let expected = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/context_counter/bodies/token_types.json"
-    ));
+    let expected = expected_body("token_types");
     let actual = &example.relay.last_body;
     assert_eq!(actual.len(), expected.len());
-    if let Some(index) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+    if let Some(index) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
         panic!("column body differs at byte {index}");
     }
 

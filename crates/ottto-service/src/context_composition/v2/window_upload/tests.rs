@@ -2133,6 +2133,10 @@ fn an_accepted_day_confirms_the_connection() {
             .replies
             .push_back(json!({"accepted":true, "results":[word]}));
         assert!(example.pass());
+        assert_eq!(
+            example.relay.bodies[0]["collector_version"],
+            ottto_core::compiled_release_version()
+        );
         assert!(!example.pass());
         assert!(!example.pass());
         assert_eq!(example.relay.bodies.len(), 1);

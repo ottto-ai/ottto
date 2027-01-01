@@ -131,22 +131,20 @@ const SEGMENT_WEIGHT: u32 = 720_720;
 /// the programs of one kind share a row.
 pub(super) fn shell_shares(output: &ShellOutput) -> Vec<CallShare> {
     let mut parts: Vec<&ShellSegment> = output.segments.iter().collect();
-    if !output.uneven {
-        let one = |part: &ShellSegment| part.shown.lines == Some(1);
-        let longer = parts.iter().any(|part| !one(part));
-        // One line beside others is no part of its own, unless a file is named.
-        let named = parts.iter().position(|part| part.shown.name.is_some());
-        let only = (!longer).then_some(named.unwrap_or(0));
-        let keeps = |(at, part): &(usize, &ShellSegment)| {
-            !one(part) || !part.paths.is_empty() || only == Some(*at)
-        };
-        parts = parts
-            .into_iter()
-            .enumerate()
-            .filter(keeps)
-            .map(|(_, part)| part)
-            .collect();
-    }
+    let one = |part: &ShellSegment| !part.grouped && part.shown.lines == Some(1);
+    let longer = parts.iter().any(|part| !one(part));
+    // One line beside others is no part of its own, unless a file is named.
+    let named = parts.iter().position(|part| part.shown.name.is_some());
+    let only = (!longer).then_some(named.unwrap_or(0));
+    let keeps = |(at, part): &(usize, &ShellSegment)| {
+        !one(part) || !part.paths.is_empty() || only == Some(*at)
+    };
+    parts = parts
+        .into_iter()
+        .enumerate()
+        .filter(keeps)
+        .map(|(_, part)| part)
+        .collect();
     // The first of the largest, a known program before an unknown one.
     let main = (0..parts.len()).min_by_key(|&i| {
         let Shown { name, lines } = parts[i].shown;
