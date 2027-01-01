@@ -584,12 +584,19 @@ fn recorded_commands_give_their_recorded_evidence() {
                 got.extend(unsure.map(|name| format!("?{}", name.to_lowercase())));
                 got.extend(acc.skill_detector_incomplete.then(|| "?".to_owned()));
                 if got.join(" ") != *want {
-                    wrong.push(format!("{source:?} {kind}: {got:?} not {want} for {command}"));
+                    wrong.push(format!(
+                        "{source:?} {kind}: {got:?} not {want} for {command}"
+                    ));
                 }
             }
         }
     }
-    assert!(wrong.is_empty(), "{} differ\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} differ\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// The line the app writes when a person names a skill of a plugin.
