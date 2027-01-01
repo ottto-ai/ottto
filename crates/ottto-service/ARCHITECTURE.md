@@ -380,6 +380,13 @@ add nothing. Each gap contributes at most five minutes, with the sum rounded
 down to seconds. A copied or unresolved reply or missing event time withholds
 the duration. No clock is saved for Claude Code.
 
+Codex starts at the first owned user message and advances on native usage
+records and tool results. The duration requires a complete owned native
+request stream from the start of the file. Independent branch joins omit it.
+Revision 3 saves the first and latest event times and the capped total with
+the read position. Revisions 1 and 2 continue with the duration unknown,
+without another read. Older readers hold a revision-3 file until updated.
+
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
 time the item is built, from the requests the cache detector already reads (a response with no

@@ -54,8 +54,9 @@ pub(in crate::snapshots) fn decode(
     }
     let id = HeadIdentity::take(&mut Dec::new(&bytes)).unwrap();
     let view = PreFinalization::new(&acc, &decoded.report, decoded.scalars);
-    // Revision 1 bytes stay exact; the re-encode only appends revision 2's
-    // extension, here with every counted position unknown.
+    // Revision 1 bytes stay exact. The extensions carry unknown positions
+    // and a single zero byte for the absent active clock.
+    assert_eq!(acc.codex_active, None);
     assert_eq!(acc.counted_requests, None);
     assert!(acc
         .codex_compaction_sizes
@@ -64,7 +65,7 @@ pub(in crate::snapshots) fn decode(
         .all(Option::is_none));
     assert_eq!(
         codex::Codex::encode_head(&view, &decoded.certificate, &id).unwrap(),
-        [bytes.clone(), codex::counted_trailer_bytes(&acc)].concat(),
+        [bytes.clone(), codex::counted_trailer_bytes(&acc), vec![0]].concat(),
         "historical head bytes and shape must remain exact"
     );
     if !matches!(kind, Frozen::RevisionOne) {

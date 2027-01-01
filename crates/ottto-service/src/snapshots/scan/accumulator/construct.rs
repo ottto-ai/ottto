@@ -154,6 +154,7 @@ impl SnapshotAccumulator {
             compaction_timestamps: crate::owned_heap::OwnedVec::new(),
             codex_compaction_sizes: CodexCompactionSizes::default(),
             // A new Codex parser reads from byte zero: its count starts known.
+            codex_active: (source == SnapshotSource::Codex).then(Default::default),
             counted_requests: (source == SnapshotSource::Codex).then(CountedRequests::default),
             local_context_points: LocalContextPoints::default(),
             claude_compaction_observations: crate::owned_heap::OwnedVec::new(),

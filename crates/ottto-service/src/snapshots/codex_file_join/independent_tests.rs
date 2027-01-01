@@ -878,6 +878,7 @@ fn independent_fold_composes_context_posture_across_branches() {
             source_session_id: "019a0000-0000-7000-8000-000000000001".into(),
             source_started_at: Some(at(started)),
             source_last_activity_at: Some(at(active)),
+            active_seconds: Some((active - started) * 60),
             first_turn_context_tokens: Some(1_000 + started),
             peak_context_fill_tokens: Some(peak.0),
             peak_context_fill_window_tokens: Some(peak.1),
@@ -906,6 +907,7 @@ fn independent_fold_composes_context_posture_across_branches() {
     let mut last = vec![branch_b];
     fold_independent(&mut last, vec![branch_a, original]).unwrap();
     let folded = &last[0];
+    assert_eq!(folded.active_seconds, None);
     assert_eq!(folded.first_turn_context_tokens, Some(1_000));
     assert_eq!(
         (

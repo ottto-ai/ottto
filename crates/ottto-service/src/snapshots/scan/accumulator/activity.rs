@@ -6,9 +6,9 @@ use crate::composition_kinds::names::{ends_as_codex_item, named_by_id};
 use crate::snapshots::{
     activity_bucket_from_timestamp, bounded_activity_counts, bounded_activity_label,
     bounded_tool_usage_name, codex_dictionary_slots, for_each_skill_md_reference,
-    nested_unified_exec_tools, timestamp_is_after, timestamp_is_before, SessionArtifact,
-    SnapshotActivitySummary, SnapshotCapabilityBucket, SnapshotCapabilityCount, SnapshotSource,
-    MAX_ACTIVITY_SKILLS, MAX_SESSION_ARTIFACTS,
+    nested_unified_exec_tools, rfc3339_unix_nanos, SessionArtifact, SnapshotActivitySummary,
+    SnapshotCapabilityBucket, SnapshotCapabilityCount, SnapshotSource, MAX_ACTIVITY_SKILLS,
+    MAX_SESSION_ARTIFACTS,
 };
 use std::collections::BTreeMap;
 
@@ -258,23 +258,31 @@ impl SnapshotAccumulator {
         })
     }
 
-    pub(in crate::snapshots) fn note_time(&mut self, timestamp: Option<String>) {
-        let Some(timestamp) = timestamp else {
-            return;
+    /// Parse the line time once for both endpoints and the owned event clock.
+    /// A valid stamp beats an invalid one at either end. Two invalid stamps
+    /// still compare as text.
+    pub(in crate::snapshots) fn note_time(&mut self, timestamp: Option<String>) -> Option<i128> {
+        let timestamp = timestamp?;
+        let at = rfc3339_unix_nanos(&timestamp);
+        let extends = |current: &str, order| match (at, rfc3339_unix_nanos(current)) {
+            (Some(a), Some(b)) => a.cmp(&b) == order,
+            (None, None) => timestamp.as_str().cmp(current) == order,
+            _ => at.is_some(),
         };
         if self
             .started_at
-            .as_ref()
-            .map_or(true, |current| timestamp_is_before(&timestamp, current))
+            .as_deref()
+            .is_none_or(|s| extends(s, std::cmp::Ordering::Less))
         {
             self.started_at = Some(timestamp.clone());
         }
         if self
             .last_activity_at
-            .as_ref()
-            .map_or(true, |current| timestamp_is_after(&timestamp, current))
+            .as_deref()
+            .is_none_or(|s| extends(s, std::cmp::Ordering::Greater))
         {
             self.last_activity_at = Some(timestamp);
         }
+        at
     }
 }

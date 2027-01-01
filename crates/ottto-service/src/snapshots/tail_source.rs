@@ -7,6 +7,7 @@
 //! Encoding refuses no record for policy: labels are data, filtered only at
 //! upload. Stored state that is missing or inconsistent is a reconstruction
 //! cause the caller counts, never a default-empty success.
+use super::scan::accumulator::active_clock::ActiveClock;
 use super::sources::with_codec;
 use super::state_v2::{Collection, CollectionMeta, Shape as PageShape};
 use super::*;
@@ -1342,6 +1343,7 @@ head_fields! {
         I compaction_timestamps: crate::owned_heap::OwnedVec<String>,
         D codex_compaction_sizes: CodexCompactionSizes,
         I counted_requests: Option<CountedRequests>,
+        I codex_active: Option<ActiveClock>,
         D local_context_points: LocalContextPoints,
         I claude_compaction_observations: crate::owned_heap::OwnedVec<ClaudeCompactionObservation>,
         L claude_compaction_link_tip: Option<(u64, String)>,

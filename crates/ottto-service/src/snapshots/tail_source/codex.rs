@@ -8,7 +8,7 @@
 //! exist, the parse-time totals (head state on Codex, not finish output), the
 //! retired parent-proof slots, and the sidecar's projected ordinal this
 //! head was made under; from revision 2 then the counted requests and each
-//! kept marker's request index. Pages: the four dictionaries in
+//! kept marker's request index; from revision 3 the active clock. Pages: the four dictionaries in
 //! stable slots (tombstones for the three that remove), the physical
 //! retired signatures, the cache requests, the compaction timestamps, the usage and
 //! capability hours through the shared hour codec, the changed-file hashes,
@@ -17,7 +17,7 @@
 //! foreign and finish-only fields stay empty at the seam.
 use super::{
     decode_envelope, encode_envelope, fixed_pages, hour, hour_pages, read_hour_page, read_page,
-    read_shared_page, read_slot_vec, shared_elements, shared_pages, slot, slot_start,
+    read_shared_page, read_slot_vec, shared_elements, shared_pages, slot, slot_start, ActiveClock,
     CollectionSpec, DecodedHead, HeadIdentity, LiveLoadError, ReconstructCause, TailSource,
     CHANGED_FILES, SESSION_FACTS,
 };
@@ -271,7 +271,8 @@ impl TailSource for Codex {
             |_| Ok(()),
             |e| {
                 trailer.put(e)?;
-                counted.put(e)
+                counted.put(e)?;
+                acc.codex_active.put(e)
             },
         )
     }
@@ -359,7 +360,7 @@ impl TailSource for Codex {
         head: &[u8],
         into: &mut SnapshotAccumulator,
     ) -> Result<DecodedHead, ReconstructCause> {
-        let (mut acc, (), (trailer, counted), decoded) = decode_envelope::<Self, _, _>(
+        let (mut acc, (), (trailer, counted, active), decoded) = decode_envelope::<Self, _, _>(
             revision,
             head,
             |_| Ok(()),
@@ -369,13 +370,20 @@ impl TailSource for Codex {
                 let counted = (revision >= 2)
                     .then(|| CountedTrailer::take(d))
                     .transpose()?;
-                Ok((trailer, counted))
+                // Never initialize a new clock in the middle of a file.
+                let active = if revision >= 3 {
+                    Option::<ActiveClock>::take(d)?.filter(ActiveClock::valid)
+                } else {
+                    None
+                };
+                Ok((trailer, counted, active))
             },
         )?;
         if acc.source != Self::SOURCE {
             return Err(ReconstructCause::Corrupt);
         }
         trailer.restore(&mut acc);
+        acc.codex_active = active;
         if let Some(counted) = counted {
             counted.restore(&mut acc)?;
         }
@@ -719,6 +727,7 @@ pub(in crate::snapshots) fn counted_trailer_bytes(acc: &SnapshotAccumulator) -> 
 pub(super) fn shape_layout(s: &mut crate::durable_tail_codec::Shape) {
     Trailer::shape(s);
     CountedTrailer::shape(s);
+    Option::<ActiveClock>::shape(s);
     for spec in Codex::collections() {
         s.push(&format!(
             "{:?} {:?} g={}",

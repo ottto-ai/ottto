@@ -2,19 +2,40 @@
 
 const SECOND: u64 = 1_000_000_000;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::snapshots) struct ActiveClock {
+    first_ns: i64,
     last_ns: Option<i64>,
     total_ns: u64,
 }
 
+crate::heap_layout_bound::no_heap!(true; ActiveClock { first_ns, last_ns, total_ns });
+crate::durable_tail_codec::durable_struct!(ActiveClock {
+    N first_ns: i64,
+    N last_ns: Option<i64>,
+    N total_ns: u64,
+});
+
 impl ActiveClock {
+    pub(in crate::snapshots) fn started(&self) -> bool {
+        self.last_ns.is_some()
+    }
+
+    pub(in crate::snapshots) fn valid(&self) -> bool {
+        match self.last_ns {
+            None => *self == Self::default(),
+            Some(last) => last >= self.first_ns && self.total_ns <= last.abs_diff(self.first_ns),
+        }
+    }
+
     pub(in crate::snapshots) fn note(&mut self, at: i64) {
         if let Some(last) = self.last_ns {
             if at <= last {
                 return;
             }
             self.total_ns += at.abs_diff(last).min(300 * SECOND);
+        } else {
+            self.first_ns = at;
         }
         self.last_ns = Some(at);
     }

@@ -271,6 +271,7 @@ fn claude_layout() -> String {
     // These ignored Codex-only markers store no Claude bytes. Keep the
     // Claude descriptor (and its pin) identical to main's shared shape.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
         .replace(
             "I codex_dictionary_slots: crate::snapshots::codex_dictionary_slots::CodexDictionarySlots;",
             "",
@@ -304,6 +305,7 @@ fn codex_layout() -> String {
     // the opening-settings fact and a sealed Codex start kept in the prelude
     // fact: none stores bytes in any head.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
@@ -385,6 +387,7 @@ fn pi_layout() -> String {
     }
     // Live markers and fact-only fields store no bytes in any head.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")

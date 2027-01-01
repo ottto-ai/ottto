@@ -973,7 +973,7 @@ fn indices(acc: &SnapshotAccumulator) -> Vec<Option<u64>> {
 }
 
 /// [behaviour] The counted requests, the alignment bit and every marker's
-/// index round-trip through the revision-2 head, and a marker noted after
+/// index round-trip through the current head, and a marker noted after
 /// the restart takes the restored bit. An index list that does not match
 /// the entries is corrupt.
 #[test]
@@ -986,7 +986,7 @@ fn codex_counted_alignment_round_trips_a_restart() {
             .expect("a byte-zero walk counts")
             .aligned = aligned;
         let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
-        assert_eq!(staged.revision, 2);
+        assert_eq!(staged.revision, 3);
         let (acc, _, _) = reduction.finish_view();
         assert_eq!(
             acc.counted_requests.map(|counted| counted.count()),
@@ -1141,11 +1141,17 @@ fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
     let (_, report, scalars) = reduction.finish_view();
     let view = PreFinalization::new(&restored, report, scalars);
     let staged = stage_full::<Codex>(&view, &certificate, &identity());
-    let (_, (), (_, counted), _) = super::super::decode_envelope::<Codex, _, _>(
+    let (_, (), (_, counted, _), _) = super::super::decode_envelope::<Codex, _, _>(
         staged.revision,
         &staged.head,
         |_| Ok(()),
-        |d| Ok((Trailer::take(d)?, CountedTrailer::take(d)?)),
+        |d| {
+            Ok((
+                Trailer::take(d)?,
+                CountedTrailer::take(d)?,
+                Option::<ActiveClock>::take(d)?,
+            ))
+        },
     )
     .expect("the staged head decodes");
     assert_eq!(counted.request_indices.len(), MAX_COMPACTION_TIMESTAMPS);
@@ -1227,6 +1233,7 @@ fn a_staged_head_trailer_writes_no_parent_proof_refusal() {
             (staged.revision >= 2)
                 .then(|| CountedTrailer::take(d))
                 .transpose()?;
+            Option::<ActiveClock>::take(d)?;
             Ok(trailer)
         },
     )
@@ -1237,8 +1244,8 @@ fn a_staged_head_trailer_writes_no_parent_proof_refusal() {
 
 /// [behaviour] A released revision-1 head (real 0.1.261 writer bytes) holds
 /// no counted curve: it decodes to unknown, a Tail continuation does not
-/// invent one, and it round-trips through revision 2 still unknown. Only a
-/// byte-zero Full counts. A revision-1 reader holds the revision-2 head.
+/// invent one, and it round-trips still unknown. Only a
+/// byte-zero Full counts. A revision-1 reader holds the new head.
 #[test]
 fn codex_revision_one_tail_has_no_counted_curve() {
     let (mut acc, frozen_lines, decoded) =
@@ -1257,6 +1264,7 @@ fn codex_revision_one_tail_has_no_counted_curve() {
     assert!(staged.revision > 1, "a revision-1 reader holds this head");
     let restored = loaded(&staged);
     assert_eq!(restored.counted_requests, None);
+    assert_eq!(restored.codex_active, None);
     assert_eq!(indices(&restored), [None; 4]);
     let (full, _) = parse(&grown);
     let (full, _, _) = full.finish_view();
@@ -1265,6 +1273,136 @@ fn codex_revision_one_tail_has_no_counted_curve() {
         Some(16)
     );
     assert_eq!(indices(full), [Some(4), Some(8), Some(12), Some(16)]);
+}
+
+fn active_rows() -> Vec<String> {
+    let usage = |minute, n| {
+        json!({"timestamp":at(minute),"type":"token_usage_record","payload":{
+        "thread_id":SESSION,"turn_id":"t","response_id":format!("r{n}"),
+        "usage":tokens(1),"thread_token_usage":tokens(n)}})
+        .to_string()
+    };
+    let result = |minute, kind: &str| {
+        json!({"timestamp":at(minute),"type":"response_item",
+        "payload":{"type":kind,"call_id":kind,"output":"ok"}})
+        .to_string()
+    };
+    vec![
+        header(),
+        event(0, json!({"type":"task_started","turn_id":"t"})),
+        json!({"timestamp":at(0),"type":"turn_context","payload":{"turn_id":"t","model":"gpt-5"}})
+            .to_string(),
+        event(1, json!({"type":"user_message","message":"go"})),
+        usage(2, 1),
+        event(6, json!({"type":"user_message","message":"continue"})),
+        result(10, "function_call_output"),
+        result(18, "custom_tool_call_output"),
+        result(26, "local_shell_call_output"),
+        usage(34, 2),
+    ]
+}
+
+fn active_item(acc: SnapshotAccumulator) -> crate::snapshots::SnapshotItem {
+    acc.into_items(owned_rollout(), &at(400), "fp".into(), None)
+        .remove(0)
+}
+
+/// [behaviour] The first wait and four capped gaps survive every restart.
+/// A later prompt inside one of those gaps does not split it.
+#[test]
+fn codex_active_time_at_every_restart() {
+    let rows = active_rows();
+    let full = active_item(parse(&rows).0.finish_view().0.clone());
+    assert_eq!(full.active_seconds, Some(21 * 60));
+    for split in 1..=rows.len() {
+        let (prefix, certificate) = parse(&rows[..split]);
+        let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+        assert_eq!(staged.revision, 3);
+        let mut tail = loaded(&staged);
+        assert_eq!(tail.codex_active, prefix.finish_view().0.codex_active);
+        for row in &rows[split..] {
+            apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+        }
+        assert_eq!(
+            active_item(tail).active_seconds,
+            full.active_seconds,
+            "split {split}"
+        );
+    }
+}
+
+/// [behaviour] A saved position before the first prompt can resume with
+/// counted requests and no clock, including across the next save.
+#[test]
+fn codex_revision_two_continues_with_unknown_active_time() {
+    let rows = active_rows();
+    let (prefix, certificate) = parse(&rows[..3]);
+    let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    let acc = prefix.finish_view().0;
+    let clock = Enc::count_write(usize::MAX, |e| acc.codex_active.put(e)).unwrap();
+    assert!(staged.head.ends_with(&clock));
+    staged.head.truncate(staged.head.len() - clock.len());
+    staged.revision = 2;
+    let mut tail = loaded(&staged);
+    assert_eq!(tail.codex_active, None);
+    assert_eq!(tail.counted_requests, acc.counted_requests);
+    for row in &rows[3..] {
+        apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+    }
+    assert_eq!(tail.codex_active, None);
+    let (_, report, scalars) = prefix.finish_view();
+    let view = PreFinalization::new(&tail, report, scalars);
+    let next = stage_full::<Codex>(&view, &certificate, &identity());
+    let item = active_item(loaded(&next));
+    assert_eq!(item.active_seconds, None);
+    assert_eq!(item.context_request_count, Some(2));
+}
+
+/// [behaviour] Only the owned suffix contributes a first prompt and results.
+#[test]
+fn codex_fork_active_time_starts_with_its_own_prompt() {
+    let mut rows = active_rows();
+    rows.splice(..1, [
+        json!({"timestamp":at(0),"type":"session_meta","payload":{"id":SESSION,
+            "forked_from_id":"root","thread_source":"subagent","history_mode":"paginated",
+            "subagent_history_start_ordinal":3}}).to_string(),
+        event(0, json!({"type":"user_message","message":"parent"})),
+        json!({"timestamp":at(30),"type":"response_item","payload":{"type":"function_call_output"}}).to_string(),
+    ]);
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        let mut value: serde_json::Value = serde_json::from_str(row).unwrap();
+        value["ordinal"] = json!(ordinal);
+        *row = value.to_string();
+    }
+    let (full, _) = parse(&rows);
+    assert_eq!(
+        active_item(full.finish_view().0.clone()).active_seconds,
+        Some(21 * 60)
+    );
+}
+
+/// [behaviour] Missing start, incomplete time and mixed request evidence
+/// each withhold the duration.
+#[test]
+fn codex_active_time_needs_the_complete_stream() {
+    let mut missing = active_rows();
+    missing.remove(3);
+    let mut untimed = active_rows();
+    untimed[6] =
+        json!({"type":"response_item","payload":{"type":"function_call_output"}}).to_string();
+    let mut mixed = active_rows();
+    mixed.push(mixed.last().unwrap().clone());
+    let mut late = active_rows();
+    late.insert(
+        0,
+        event(0, json!({"type":"user_message","message":"earlier"})),
+    );
+    for rows in [missing, untimed, mixed, late] {
+        assert_eq!(
+            active_item(parse(&rows).0.finish_view().0.clone()).active_seconds,
+            None
+        );
+    }
 }
 
 /// [money] Restore a native turn in progress. The saved slots and authority

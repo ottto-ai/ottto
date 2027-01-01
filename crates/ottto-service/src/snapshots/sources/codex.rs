@@ -125,9 +125,9 @@ mod native_lines {
     }
 
     impl NativeLines for Codex {
-        /// 2 appends the counted requests to the trailer. A revision-1 head reads
-        /// with them unknown, and they stay unknown as that file continues.
-        const REVISION: u32 = 2;
+        /// Revision 2 adds counted requests, 3 the clock. Each missing
+        /// extension stays unknown as the file continues.
+        const REVISION: u32 = 3;
 
         type Open<'a> = Option<&'a CodexTitleMetadata>;
 
@@ -149,6 +149,7 @@ mod native_lines {
         fn bad_row(acc: &mut SnapshotAccumulator) {
             let first_turn = acc.first_turn_context_tokens;
             acc.session_start.note_codex_bad_row(first_turn);
+            acc.codex_active = None;
         }
 
         /// Every line is this file's evidence: an inherited prefix is decided
@@ -173,7 +174,7 @@ mod native_lines {
                 acc.apply_codex_title_metadata(input.path, metadata);
             }
             acc.apply_first_prompt_fallback();
-            input.add_final_drops(acc);
+            let drops = input.add_final_drops(acc);
             let report = input.report;
             // A parentless created thread is proven only by its complete physical
             // stream. Record an unread line before the ownership decision so the file
@@ -199,6 +200,13 @@ mod native_lines {
             let ownership_incomplete =
                 usize::from(!acc.codex_usage_accounting_complete() && !prefix_only_closed);
             let capture = input.capture_common(acc);
+            if !report.complete()
+                || report.over_line_cap_count != 0
+                || input.sealed_fragment
+                || drops != 0
+            {
+                acc.codex_active = None;
+            }
             // An unread physical record could contain an earlier/copied/conflicting
             // header. Preserve legacy partial usage behavior, but do not certify the
             // optional original creator witness from an incomplete physical stream.

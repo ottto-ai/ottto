@@ -576,7 +576,18 @@ impl SnapshotAccumulator {
                 None
             },
             context_request_count,
-            active_seconds: None,
+            // A complete native request book rules out mixed or missing
+            // replies. The first physical header must identify this file.
+            active_seconds: self
+                .codex_active
+                .filter(|_| {
+                    native_count.is_some()
+                        && self.codex_creator_header_id.as_deref()
+                            == Some(source_session_id.as_str())
+                        && !self.codex_creator_evidence_conflicted
+                        && self.codex_ordinal_sequence_valid
+                })
+                .and_then(|clock| clock.seconds()),
             claude_active_seconds: facts.active_seconds,
             claude_counted_request_candidates,
             // Emit each window only beside its own emitted watermark.
