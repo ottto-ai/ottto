@@ -556,3 +556,54 @@ fn attached_files_and_patch_text_are_distinct() {
     result(&mut acc, "edit", BODY, false);
     assert!(names(&acc).is_empty());
 }
+
+/// Every command form, each with the same results, and the evidence it gives:
+/// a name was used, `?name` may have been, `?` alone is a read without a name.
+#[test]
+fn recorded_commands_give_their_recorded_evidence() {
+    let file: Value = serde_json::from_str(include_str!("commands.json")).unwrap();
+    let mut wrong = Vec::new();
+    for case in file["cases"].as_array().unwrap() {
+        let command = case["command"].as_str().unwrap();
+        for (kind, text) in file["results"].as_object().unwrap() {
+            for source in APPS {
+                // Codex does not mark a failed command.
+                let failed = kind == "missing" && source != Codex;
+                let want = case
+                    .get("missing_unmarked")
+                    .filter(|_| kind == "missing" && !failed)
+                    .unwrap_or(&case[kind]);
+                let mut acc = start(source);
+                call(&mut acc, "a", command);
+                result(&mut acc, "a", text.as_str().unwrap(), failed);
+                let used = acc.provider_skills.iter().chain(&acc.activity_skills);
+                let mut got: Vec<String> = used.map(|name| name.to_lowercase()).collect();
+                got.sort();
+                got.dedup();
+                let unsure = acc.skill_use.unsure.iter();
+                got.extend(unsure.map(|name| format!("?{}", name.to_lowercase())));
+                got.extend(acc.skill_detector_incomplete.then(|| "?".to_owned()));
+                if got.join(" ") != *want {
+                    wrong.push(format!("{source:?} {kind}: {got:?} not {want} for {command}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The line the app writes when a person names a skill of a plugin.
+#[test]
+fn a_skill_a_person_names_in_codex_is_started() {
+    let mut acc = start(Codex);
+    apply_codex_line(
+        &json!({"timestamp":"2026-10-20T10:00:00Z","type":"response_item","payload":{
+            "type":"message","id":"msg_1","role":"user","content":[{"type":"input_text",
+                "text":"<skill>\n<name>craft:paper-lantern</name>\n<path>/home/me/plugins/craft/skills/paper-lantern/SKILL.md</path>\n---\nname: paper-lantern\n---\nStart.\n</skill>"}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1",
+                "content_item_kinds":["skills.selected_skill_instructions"]}}}),
+        &mut acc,
+    );
+    assert!(acc.provider_skills.contains("craft:paper-lantern"));
+    assert_eq!(names(&acc), ["craft:paper-lantern"]);
+}
