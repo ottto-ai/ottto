@@ -495,11 +495,11 @@ fn one_pipeline_cannot_supply_anothers_missing_folder() {
 }
 
 #[test]
-fn a_codex_cell_can_contain_several_commands_but_has_no_single_edge() {
+fn a_cut_codex_cell_has_an_edge_only_with_one_command() {
     let mut acc = start(Codex);
-    for (input, expected) in [
-        ("const dir='skills/paper-lantern'; await tools.exec_command({cmd:`cat ${dir}/SKILL.md`})", vec![NAME]),
-        ("await tools.exec_command({cmd:'cat skills/paper-lantern/SKILL.md'}); await tools.exec_command({cmd:'head skills/stone-bridge/SKILL.md'})", vec![NAME, "stone-bridge"]),
+    for (input, expected, opened) in [
+        ("const dir='skills/paper-lantern'; await tools.exec_command({cmd:`cat ${dir}/SKILL.md`})", vec![NAME], true),
+        ("await tools.exec_command({cmd:'cat skills/paper-lantern/SKILL.md'}); await tools.exec_command({cmd:'head skills/stone-bridge/SKILL.md'})", vec![NAME, "stone-bridge"], false),
     ] {
         acc.codex_skill_item(&json!({"type":"custom_tool_call","name":"exec","call_id":"call","input":input}));
         let output = format!("{}tokens truncated", "A long enough line of instructions for a fold.\n".repeat(10));
@@ -508,7 +508,7 @@ fn a_codex_cell_can_contain_several_commands_but_has_no_single_edge() {
             {"type":"text","text":json!([{"stdout":output}]).to_string()}
         ]}));
         assert_eq!(names(&acc), expected);
-        assert!(acc.activity_skills.is_empty());
+        assert_eq!(acc.activity_skills.contains(NAME), opened);
         acc = start(Codex);
     }
 }

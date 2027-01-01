@@ -59,7 +59,10 @@ impl SnapshotAccumulator {
                 for (&name, &body) in &fronts {
                     if !calls.iter().any(|c| c.name.as_deref() == Some(name)) {
                         found = true;
-                        if body {
+                        if body && call.reads == Read::Mention {
+                            // Other files of a folder without a plain name.
+                            self.skill_detector_incomplete = true;
+                        } else if body {
                             self.opened(name);
                         }
                     }

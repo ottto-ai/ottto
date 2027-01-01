@@ -393,10 +393,8 @@ fn a_skill_call_survives_a_restart_and_its_result_retires_the_page() {
     load::<Claude>(&old, &mut acc).unwrap();
     assert!(acc.skill_use.is_empty());
     let head = load::<Claude>(&waiting, &mut acc).unwrap();
-    assert_eq!(
-        acc.activity_summary().unwrap().skills,
-        [SKILL, "paper-lantern"]
-    );
+    assert!(acc.provider_skills.contains(SKILL));
+    assert_eq!(acc.activity_summary().unwrap().skills, ["paper-lantern"]);
     assert!(acc.activity_skills.is_empty());
     acc.claude_skill_line(&json!({"type":"user","message":{"role":"user","content":[
         {"type":"tool_result","tool_use_id":"a","content":"Fold a square."}
