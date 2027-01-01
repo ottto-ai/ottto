@@ -84,7 +84,8 @@ fn names_from_braces_stop_at_the_limit_and_an_earlier_unnamed_reference_stays() 
         acc.activity_summary().unwrap().skills.len(),
         MAX_ACTIVITY_SKILLS
     );
-    assert!(!acc.skill_detector_incomplete);
+    // The names over the limit are dropped, and the list says so.
+    assert!(acc.skill_detector_incomplete);
 
     // One bad name at the end of a long list: nothing of it is kept.
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);

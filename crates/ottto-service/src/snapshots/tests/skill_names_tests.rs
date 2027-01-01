@@ -269,14 +269,25 @@ fn names_alone_neither_read_nor_send_an_unchanged_session() {
 
         f.assert_quiet_also_after_a_restart(on);
         // A new listing finds the file again, now and after a restart.
-        for _ in 0..2 {
+        for restarted in [false, true] {
+            if restarted {
+                f.restart(on);
+            }
             f.index.traversal = None;
+            e2_pipeline_scan_fixture::retain_indexed_walk_with_pending_for_test(
+                &mut f.index,
+                source,
+                std::slice::from_ref(&f.root),
+                COLLECTED_AT,
+                BACKFILL_WINDOW_DAYS,
+                std::slice::from_ref(&f.path),
+            );
+            let listed = e2_pipeline_scan_fixture::pending_keys_for_test(&f.index);
+            assert_eq!(listed, [f.key()].into(), "{source:?}");
             let walked = f.flip_walk(on.policy, attribution.as_ref());
-            assert!(f.index.traversal.is_some(), "{source:?}");
             assert_eq!((walked.modes.0, walked.modes.1), (0, 0), "{source:?}");
             assert_eq!(walked.bytes, 0, "{source:?}");
             assert!(walked.scan.snapshots.is_empty(), "{source:?}");
-            f.restart(on);
         }
         assert_eq!(f.uploader.posts.len(), posts, "{source:?}");
 
