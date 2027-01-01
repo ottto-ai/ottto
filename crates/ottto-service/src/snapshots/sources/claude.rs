@@ -223,7 +223,7 @@ mod native_lines {
             mut input: FinishInputs<'_, Self::Finish<'_>>,
         ) -> (FinishFacts, FinishCapture) {
             let money_context = input.source.money_context.take();
-            claude_request_money::e2::timed("claude.finalize", || {
+            let active_seconds = claude_request_money::e2::timed("claude.finalize", || {
                 acc.finalize_claude_responses_e2(money_context)
             });
             if let Some(metadata) = input.source.title {
@@ -253,6 +253,11 @@ mod native_lines {
                 .or_else(|| acc.conductor_claude(input.path));
             (
                 FinishFacts {
+                    active_seconds: active_seconds.filter(|_| {
+                        acc.cache_requests_complete
+                            && recognized_usage_drop_count == 0
+                            && input.report.over_line_cap_count == 0
+                    }),
                     host_dispatch,
                     ..Default::default()
                 },

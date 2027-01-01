@@ -217,6 +217,7 @@ fn a_session_that_ended_while_held_is_read_full_and_offered_again() {
                 "context_posture_withheld",
                 "peak_context_fill_tokens",
                 "context_request_count",
+                "active_seconds",
             ];
             for field in money_oracle::FIELDS.iter().chain(&context) {
                 assert_eq!(read[*field], cold[*field], "{field}");

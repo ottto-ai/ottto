@@ -206,6 +206,7 @@ mod native_lines {
                 acc.codex_creator_evidence_conflicted = true;
             }
             let facts = FinishFacts {
+                active_seconds: None,
                 host_dispatch: input.source.and_then(|metadata| {
                     acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref())
                 }),
