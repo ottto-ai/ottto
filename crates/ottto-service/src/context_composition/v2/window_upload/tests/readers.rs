@@ -2073,19 +2073,21 @@ fn codex_remote_connector_uses_the_id_even_without_an_app_label() {
 #[test]
 fn codex_web_search_requires_the_exact_app_or_connector_id_on_codex_apps() {
     let id = "connector_openai_search_service";
-    for (server, field, value, part) in [
-        ("codex_apps", "connectorId", id, "web"),
-        ("codex_apps", "appId", id, "web"),
+    for (server, field, value, call_id, part) in [
+        ("codex_apps", "connectorId", id, "exec-1", "web"),
+        // A direct call keeps its status until the result arrives.
+        ("codex_apps", "appId", id, "cell", "web"),
         (
             "codex_apps",
             "connectorId",
             "connector_openai_search_service_extra",
+            "exec-1",
             "connector",
         ),
-        ("codex_apps", "connectorId", "another", "connector"),
-        ("another", "connectorId", id, "connector"),
+        ("codex_apps", "connectorId", "other", "exec-1", "connector"),
+        ("another", "connectorId", id, "exec-1", "connector"),
     ] {
-        let call = json!({"type":"McpToolCall","id":"exec-1","server":server,
+        let call = json!({"type":"McpToolCall","id":call_id,"server":server,
             "tool":"search_service.web_run","appName":"Search Service","status":"failed"});
         let sums = codex_days([
             cell(1, "cell"),
