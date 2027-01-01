@@ -193,6 +193,8 @@ impl SnapshotAccumulator {
                 incomplete = true;
             } else if skills.len() < MAX_ACTIVITY_SKILLS {
                 skills.push(name.clone());
+            } else {
+                incomplete = true;
             }
         }
         // The strongest names are kept, in the order the server hashes them.

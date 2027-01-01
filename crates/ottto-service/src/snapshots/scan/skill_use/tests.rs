@@ -369,6 +369,12 @@ fn overflow_becomes_unsure_immediately() {
     assert_eq!(acc.skill_use.unsure.len(), 33);
     assert!(acc.skill_use.unsure.contains("paper-lantern-32"));
     assert_eq!(names(&acc).len(), 32);
+    // A list that does not hold every skill cannot tell "not used".
+    let version = acc
+        .activity_summary()
+        .unwrap()
+        .capability_collection_version;
+    assert!(version.unwrap().ends_with(":v1"));
 }
 
 #[test]
