@@ -33,7 +33,7 @@ jobs:
             mkdir -p "$T/transition_tests"
             cp "$RUNNER_TEMP/bench/skill_cost_bench.rs" "$T/transition_tests/"
             printf '\nmod skill_cost_bench;\n' >> "$T/transition_tests.rs"
-            exe="$(cargo test -p ottto-service --locked --release --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1)"
+            exe="$(cargo test -p ottto-service --locked --release --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.executable != null) | .executable' | tail -1)"
             cp "$exe" "$RUNNER_TEMP/$side"
             git checkout -q -f . && git clean -fdq crates
           done
