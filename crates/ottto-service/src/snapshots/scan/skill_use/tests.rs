@@ -184,7 +184,7 @@ fn a_mentioned_path_needs_its_own_top_block_and_body() {
 #[test]
 fn the_top_block_alone_is_not_a_read() {
     for source in APPS {
-        for output in [TOP, &format!("{TOP}==> next <==\n[output truncated")] {
+        for output in [TOP, &format!("{TOP}==> next <==\n")] {
             assert!(names(&run(source, CAT, output)).is_empty());
         }
     }
@@ -251,7 +251,6 @@ fn empty_and_failed_results_follow_the_read_kind() {
         for (cmd, text, unsure) in [
             (CAT, "", true),
             ("tail skills/paper-lantern/SKILL.md", "", true),
-            (CAT, "Script error: stopped", false),
             (CAT, "cd: notes: No such file or directory", false),
             (CAT, "paper-lantern/SKILL.md: No such file", false),
             (CAT, "fatal: path 'x' does not exist in 'HEAD'", false),
@@ -268,6 +267,10 @@ fn empty_and_failed_results_follow_the_read_kind() {
             );
         }
     }
+    // Codex marks a script that failed in the first line.
+    let failed = "Script failed\nWall time 1.0 seconds\nOutput:\nScript error:\nstopped";
+    let acc = run(Codex, CAT, failed);
+    assert!(acc.activity_skills.is_empty() && acc.skill_use.is_empty());
     for source in [ClaudeCode, Pi] {
         let mut acc = start(source);
         for cmd in [CAT, "tail skills/paper-lantern/SKILL.md", "cat SKILL.md"] {
