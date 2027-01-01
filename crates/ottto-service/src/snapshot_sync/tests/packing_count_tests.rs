@@ -431,6 +431,14 @@ fn counted_ledger(progress: &SnapshotUploadProgress) -> Value {
 /// each POST sent, and the ledger after.
 fn counted_pass(
     items: &[SnapshotItem],
+    progress: SnapshotUploadProgress,
+) -> (Vec<Vec<SnapshotItem>>, SnapshotUploadProgress) {
+    counted_pass_for(SnapshotSource::Codex, items, progress)
+}
+
+fn counted_pass_for(
+    source: SnapshotSource,
+    items: &[SnapshotItem],
     mut progress: SnapshotUploadProgress,
 ) -> (Vec<Vec<SnapshotItem>>, SnapshotUploadProgress) {
     let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
@@ -448,7 +456,8 @@ fn counted_pass(
         |_| None,
         &mut InplaceRetryBudget::default(),
         |batch| {
-            let request = counted_request(batch.to_vec());
+            let mut request = counted_request(batch.to_vec());
+            request.source = source.api_slug().into();
             crate::snapshot_sync::upload::preflight_snapshot_request(&request, cap, |sent, _| {
                 // The bytes the POST carries: every body within the cap.
                 assert!(counted_wire_sizes(sent).iter().all(|bytes| *bytes <= cap));
@@ -1386,6 +1395,10 @@ fn check_finish_dispatch_limit(open: &SnapshotItem) {
 fn active_seconds_leave_identity_and_the_send_decision_unchanged() {
     use crate::snapshots::{snapshot_fingerprint, snapshot_semantic_component_hashes};
     for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+        let progress = || SnapshotUploadProgress::new(
+            format!("{:064x}", 99),
+            snapshot_quarantine_witness(source),
+        );
         let mut plain = crate::snapshots::cache_adapter_tests::cache_fixture_item();
         plain.active_seconds = None;
         plain.snapshot_fingerprint = snapshot_fingerprint(source, &plain);
@@ -1395,10 +1408,10 @@ fn active_seconds_leave_identity_and_the_send_decision_unchanged() {
         assert_eq!(snapshot_semantic_component_hashes(source, &timed),
             snapshot_semantic_component_hashes(source, &plain));
         assert_eq!(snapshot_upload_body_witness(&timed), snapshot_upload_body_witness(&plain));
-        let (posts, ack) = counted_pass(&[plain], test_upload_progress());
+        let (posts, ack) = counted_pass_for(source, &[plain], progress());
         assert_eq!(posts.len(), 1);
-        assert!(counted_pass(std::slice::from_ref(&timed), ack).0.is_empty());
-        let (posts, _) = counted_pass(&[timed], test_upload_progress());
+        assert!(counted_pass_for(source, std::slice::from_ref(&timed), ack).0.is_empty());
+        let (posts, _) = counted_pass_for(source, &[timed], progress());
         assert_eq!(serde_json::to_value(&posts[0][0]).unwrap()["active_seconds"], 0);
     }
 }

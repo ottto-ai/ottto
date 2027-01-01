@@ -982,6 +982,7 @@ fn active_seconds_follow_admitted_replies_and_tool_results() {
     assert_cleared(&item);
 
     let mut tools: Value = serde_json::from_str(&reply).unwrap();
+    tools["message"]["role"] = json!("assistant");
     tools["message"]["content"] = json!([
         {"type":"tool_use","id":"a","name":"Read","input":{}},
         {"type":"tool_use","id":"b","name":"Read","input":{}}
@@ -1024,11 +1025,20 @@ fn active_seconds_require_the_whole_timed_response_book() {
         assert_eq!(items[0].active_seconds, None, "{case}");
         assert!(serde_json::to_value(&items[0]).unwrap().get("active_seconds").is_none());
     }
+    let (path, parsed) = root_session(&dir, ROOT, std::slice::from_ref(&reply));
+    let mut items = [parsed];
+    fold(&mut items, &no_reports(), &mut indexed(&[&path]));
+    assert_eq!(items[0].active_seconds, None, "missing first input");
+
     let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     for line in [start, reply] {
         apply_claude_code_line(&serde_json::from_str(&line).unwrap(), &mut acc);
     }
     assert_eq!(acc.clone().finalize_claude_responses_e2(None), Some(10));
+    let mut inherited = acc.clone();
+    apply_claude_code_line(&json!({"type":"assistant","forkedFrom":{
+        "sessionId":OTHER_ROOT,"messageUuid":"m-0"}}), &mut inherited);
+    assert_eq!(inherited.finalize_claude_responses_e2(None), None);
     let mut suffix = acc.clone();
     suffix.claude_responses.get_mut(acc.claude_responses.slot_keys()[0]).unwrap().sequence = 1;
     assert_eq!(suffix.finalize_claude_responses_e2(None), None);
