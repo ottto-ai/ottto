@@ -5,6 +5,8 @@ import copy
 import hashlib
 import io
 import json
+import os
+import signal
 import unittest
 from pathlib import Path
 import tempfile
@@ -1122,6 +1124,135 @@ class RequiredStepTraceTests(unittest.TestCase):
                           "schedule_equal_birth_twins_before_cutoff-3972",
                           "schedule_claude-result-32", "schedule_codex-result-16",
                           "schedule_equal_birth_twins-result-0"} & required)
+
+
+class RunnerClockTests(unittest.TestCase):
+    HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+    AT, REAL = 1_000, 9_000
+
+    def run_clock(self, body=lambda: None, env=HOSTED, platform="linux", sets=True, fail=None,
+                  on_restore=lambda: None):
+        """Run `body` inside the clock on a fake machine; record its commands."""
+        self.wall, self.mono, self.calls, self.log = self.REAL, 50, [], ""
+
+        def command(args, **_kwargs):
+            self.calls.append(args[1:])
+            if args[1] == "date" and args[-1] != f"@{self.AT}":
+                on_restore()
+            if args[1:] == fail:
+                raise RuntimeError("command failed")
+            if args[1] == "date" and sets:
+                self.wall = int(args[-1][1:])
+
+        with mock.patch.object(money_equivalence, "command", command), \
+                mock.patch.object(money_equivalence.sys, "platform", platform), \
+                mock.patch.object(money_equivalence.time, "time", lambda: self.wall), \
+                mock.patch.object(money_equivalence.time, "monotonic", lambda: self.mono), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                with money_equivalence.runner_clock("base", self.AT):
+                    body()
+            finally:
+                self.log = out.getvalue()
+
+    def work(self):
+        self.assertEqual(self.wall, self.AT)
+        self.wall += 600
+        self.mono += 600
+
+    def assert_restored(self):
+        real = self.REAL + self.mono - 50
+        self.assertEqual(self.calls[-2:], [["date", "-u", "-s", f"@{real}"],
+                                           ["systemctl", "start", "chrony"]])
+        self.assertEqual(self.wall, real)
+
+    def test_sets_the_date_prints_it_and_restores_the_elapsed_real_time(self):
+        self.run_clock(self.work)
+        self.assertEqual(self.calls[:2], [["systemctl", "stop", "chrony"],
+                                          ["date", "-u", "-s", "@1000"]])
+        self.assertEqual(self.log, "MONEY_EQUIVALENCE_CLOCK base 1970-01-01T00:16:40Z\n")
+        self.assert_restored()
+
+    def test_refuses_anywhere_but_a_hosted_linux_runner(self):
+        for env, platform in (({}, "linux"), ({"GITHUB_ACTIONS": "true"}, "linux"),
+                              (dict(self.HOSTED, RUNNER_ENVIRONMENT="self-hosted"), "linux"),
+                              (self.HOSTED, "darwin")):
+            with self.subTest(env=env, platform=platform):
+                with self.assertRaisesRegex(RuntimeError, "GitHub-hosted"):
+                    self.run_clock(self.fail, env=env, platform=platform)
+                self.assertEqual(self.calls, [])
+
+    def test_a_clock_that_was_not_set_fails_before_the_run(self):
+        with self.assertRaisesRegex(RuntimeError, "before the run"):
+            self.run_clock(self.fail, sets=False)
+        for fail in (["systemctl", "stop", "chrony"], ["date", "-u", "-s", "@1000"]):
+            with self.subTest(fail=fail):
+                with self.assertRaisesRegex(RuntimeError, "command failed"):
+                    self.run_clock(self.fail, fail=fail)
+                self.assert_restored()
+
+    def test_a_clock_moved_during_the_run_fails(self):
+        def moved():
+            self.wall = self.REAL
+
+        with self.assertRaisesRegex(RuntimeError, "after the run"):
+            self.run_clock(moved)
+        self.assert_restored()
+
+    def test_a_restore_that_fails_still_starts_time_sync_and_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "command failed"):
+            self.run_clock(fail=["date", "-u", "-s", f"@{self.REAL}"])
+        self.assertEqual(self.calls[-1], ["systemctl", "start", "chrony"])
+
+        def moved_back():
+            self.mono += 100
+
+        with self.assertRaisesRegex(RuntimeError, "after the restore"):
+            self.run_clock(on_restore=moved_back)
+
+    def test_a_second_cancel_does_not_interrupt_the_restore(self):
+        self.run_clock(self.work, on_restore=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self.assert_restored()
+
+    def test_each_arm_runs_inside_the_clock_at_the_given_date(self):
+        events = []
+
+        @contextlib.contextmanager
+        def clock(arm, seconds):
+            events.append((arm, seconds))
+            yield
+            events.append("restored")
+
+        with mock.patch.object(money_equivalence, "runner_clock", clock), \
+                mock.patch.object(money_equivalence.subprocess, "run",
+                                  lambda args, **_kwargs: events.append(args[0])):
+            for arm in ("base", "head"):
+                money_equivalence.run_arm(arm, f"{arm}-tests", Path("."), {}, self.AT)
+        self.assertEqual(events, [("base", self.AT), "base-tests", "restored",
+                                  ("head", self.AT), "head-tests", "restored"])
+
+    def test_an_error_or_a_cancel_restores_the_clock_and_the_handlers(self):
+        numbers = (signal.SIGINT, signal.SIGTERM)
+        before = [signal.getsignal(number) for number in numbers]
+
+        def error():
+            self.work()
+            raise ValueError("arm failed")
+
+        def cancel(number):
+            self.work()
+            os.kill(os.getpid(), number)
+            self.fail("the signal did not stop the run")
+
+        for body, raised in ((error, ValueError),
+                             (lambda: cancel(signal.SIGINT), SystemExit),
+                             (lambda: cancel(signal.SIGTERM), SystemExit)):
+            with self.subTest(raised=raised):
+                with self.assertRaises(raised):
+                    self.run_clock(body)
+                self.assert_restored()
+        self.assertEqual(before, [signal.getsignal(number) for number in numbers])
 
 
 class DistinctCommitTests(unittest.TestCase):

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Dispatch-only emitted-body equality gate. Never reads provider/user state."""
+import contextlib
 import hashlib
 import json
 import os
 from decimal import Decimal
 from pathlib import Path
 import re
+import signal
 import subprocess
+import sys
 import time
 from collections import Counter
 
@@ -17,6 +20,73 @@ def command(args, **kwargs):
 
 def output(args):
     return subprocess.check_output(args, text=True).strip()
+
+
+CLOCK_TOLERANCE_SECONDS = 5
+
+
+def require_hosted_runner():
+    """The comparison sets the system clock: never do that on a person's machine."""
+    if not (sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"):
+        raise RuntimeError("the money comparison runs only on a GitHub-hosted Linux runner")
+
+
+@contextlib.contextmanager
+def runner_clock(arm, seconds):
+    """Run one arm at `seconds` (UTC), then put the real time back.
+
+    Both arms start at the base commit's date, so an older base whose fixtures
+    have since aged stays comparable. Limit: behaviour that starts only after
+    that date is not exercised by this comparison.
+    """
+    require_hosted_runner()
+
+    def cancelled(number, _frame):
+        raise SystemExit(128 + number)
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    handlers = {number: signal.signal(number, cancelled) for number in signals}
+    real, started = time.time(), time.monotonic()
+
+    def require_clock(expected, since, when):
+        drift = time.time() - expected - (time.monotonic() - since)
+        if abs(drift) > CLOCK_TOLERANCE_SECONDS:
+            raise RuntimeError(f"{arm}: the runner clock is {drift:.0f} s off {when}")
+
+    try:
+        # Time sync would undo the date. A failure here stops the comparison.
+        command(["sudo", "systemctl", "stop", "chrony"])
+        command(["sudo", "date", "-u", "-s", f"@{seconds}"], stdout=subprocess.DEVNULL)
+        set_at = time.monotonic()
+        require_clock(seconds, set_at, "before the run")
+        print(f"MONEY_EQUIVALENCE_CLOCK {arm} "
+              + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds)), flush=True)
+        yield
+        require_clock(seconds, set_at, "after the run")
+    finally:
+        # A second cancel must not interrupt the restore.
+        for number in signals:
+            signal.signal(number, signal.SIG_IGN)
+        try:
+            try:
+                now = int(real + time.monotonic() - started)
+                command(["sudo", "date", "-u", "-s", f"@{now}"], stdout=subprocess.DEVNULL)
+            finally:
+                # Time sync also corrects a date the line above could not set.
+                command(["sudo", "systemctl", "start", "chrony"])
+            require_clock(real, started, "after the restore")
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+
+
+def run_arm(arm, binary, tree, env, seconds):
+    """Run one arm's money tests at `seconds`; return its exit status and log."""
+    with runner_clock(arm, seconds):
+        return subprocess.run([binary, "money_equivalence_tests::", "--nocapture",
+                               "--test-threads=1"], cwd=tree, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 # Disk-only lifecycle fixtures print a VERIFIED line each and omit the receipt file.
@@ -809,6 +879,7 @@ def require_distinct_commits(base_sha, head_sha):
 
 
 def main():
+    require_hosted_runner()
     started = time.monotonic()
     repo = Path.cwd()
     root = Path(os.environ["RUNNER_TEMP"]) / "money-equivalence"
@@ -841,6 +912,7 @@ def main():
         # base changes are not this branch's.
         base_sha = output(["git", "merge-base", base_sha, "HEAD"])
     print(base_line(ref, base_sha, explicit), flush=True)
+    base_date = int(output(["git", "show", "-s", "--format=%ct", base_sha]))
     head_sha = output(["git", "rev-parse", "HEAD"])
     require_distinct_commits(base_sha, head_sha)
     require_disjoint_head_only()
@@ -856,6 +928,7 @@ def main():
                 "money_signed_by": money and money["signed_by"],
                 "money_signed_head": money and money["head"],
                 "money_signed_sha256": money_sha,
+                "clock_unix_seconds": base_date,
                 "arms": ["retained_ram_tail_or_unchanged", "cold_full", "disk_restore"],
                 "disk_restore": "EXECUTED: " + ", ".join(DISK_FIXTURES)}
     if declared_sha:
@@ -895,9 +968,7 @@ def main():
             # Native tests must emit a VERIFIED receipt each; an unsupported
             # layout's explicit UNEXECUTED line (layout_supported() false, e.g.
             # an unpinned toolchain) or a zero-match test result cannot pass.
-            result = subprocess.run([bins[0], "money_equivalence_tests::", "--nocapture",
-                              "--test-threads=1"], cwd=tree, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            result = run_arm(arm, bins[0], tree, env, base_date)
             print(result.stdout, flush=True)
             (receipts / f"{arm}.log").write_text(result.stdout)
             result.check_returncode()
