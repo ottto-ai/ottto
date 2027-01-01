@@ -2071,6 +2071,72 @@ fn codex_remote_connector_uses_the_id_even_without_an_app_label() {
 }
 
 #[test]
+fn codex_web_search_requires_the_exact_app_or_connector_id_on_codex_apps() {
+    let id = "connector_openai_search_service";
+    for (server, field, value, part) in [
+        ("codex_apps", "connectorId", id, "web"),
+        ("codex_apps", "appId", id, "web"),
+        (
+            "codex_apps",
+            "connectorId",
+            "connector_openai_search_service_extra",
+            "connector",
+        ),
+        ("codex_apps", "connectorId", "another", "connector"),
+        ("another", "connectorId", id, "connector"),
+    ] {
+        let call = json!({"type":"McpToolCall","id":"exec-1","server":server,
+            "tool":"search_service.web_run","appName":"Search Service","status":"failed"});
+        let sums = codex_days([
+            cell(1, "cell"),
+            usage(2, 1, 100, 10, 0),
+            inner(3, with(call, field, json!(value))),
+            cell_output(4, "cell", &["done"]),
+            usage(5, 2, 120, 0, 0),
+        ]);
+        let cells = row(&sums, part).2;
+        assert_eq!((cells[0], cells[1], cells[4]), (1, 10, 1));
+        assert_eq!(cell_sum(&sums, 0), 1);
+    }
+}
+
+#[test]
+fn codex_web_search_keeps_its_whole_output_and_image_across_a_checkpoint() {
+    let day = |id: &str| {
+        let image =
+            json!({"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")});
+        let lines = [
+            cell(1, "c"),
+            usage(2, 1, 100, 0, 0),
+            inner(3, command("git status", "clean")),
+            inner(
+                3,
+                json!({"type":"McpToolCall","id":"exec-2","server":"codex_apps",
+                "connectorId":id,"appName":"Example","tool":"lookup","status":"completed",
+                "result":{"content":[{"type":"text","text":"found"},image]}}),
+            ),
+            item(
+                4,
+                json!({"type":"custom_tool_call_output","call_id":"c","output":[
+                {"type":"input_text","text":"clean found"},image]}),
+            ),
+            usage(5, 2, 2000, 0, 0),
+            usage(6, 3, 2000, 0, 0),
+        ];
+        codex_pages(&lines, 4)
+    };
+    let web = day("connector_openai_search_service");
+    let other = day("another");
+    let cells = row(&web, "web").2;
+    assert_eq!((cells[0], cells[10]), (1, 1));
+    assert_eq!(cells[9], cells[1]);
+    assert_eq!(cells, row(&other, "connector").2);
+    assert_eq!(row(&web, "git"), row(&other, "git"));
+    assert_eq!(cell_sum(&web, 1), 2000);
+    assert_eq!(cell_sum(&web, 1), cell_sum(&other, 1));
+}
+
+#[test]
 fn session_day_family_split_conserves_all_additive_cells() {
     let lines = [
         cua_call("a"),
