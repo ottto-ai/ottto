@@ -374,6 +374,8 @@ fn cold_tail_and_ack_replay_give_the_same_cache_rows() {
         );
         let (_, _, full) = native_read(&path, None, 102, &collected_at);
         let (tailed, full) = (fold_one(tailed), fold_one(full));
+        assert_eq!(full.active_seconds, Some(11));
+        assert_eq!(tailed.active_seconds, full.active_seconds, "split {split}");
         assert_eq!(
             tailed.cache_observations, full.cache_observations,
             "split {split}"
@@ -957,4 +959,80 @@ fn claude_cache_reason_is_the_only_difference_in_the_body() {
         assert!(with.contains(&added));
         assert_eq!(with.replace(&added, ""), without, "{kind} {explanation}");
     }
+}
+
+/// [behaviour] The first wait counts. Parallel results supply their last time,
+/// and a later prompt does not split an idle gap.
+#[test]
+fn active_seconds_follow_admitted_replies_and_tool_results() {
+    let dir = temp_dir("claude-session-duration");
+    let now = OffsetDateTime::now_utc();
+    let at = |offset| stamp(now, offset);
+    let start = prompt(ROOT, &at(-20));
+    let reply = assistant(ROOT, "req_a", &at(-10), 10);
+    let (path, mut item) = root_session(&dir, ROOT, &[start.clone(), reply.clone()]);
+    assert_eq!(item.active_seconds, None);
+    let mut index = indexed(&[&path]);
+    fold(std::slice::from_mut(&mut item), &no_reports(), &mut index);
+    assert_eq!(item.active_seconds, Some(10));
+    let key = local_index_key(&path);
+    index.files.get_mut(&key).unwrap().source_file_fingerprint = "file-birth-fp".into();
+    assert!(index.mark_sealed_prefix(&key, "file-birth-fp"));
+    fold(std::slice::from_mut(&mut item), &no_reports(), &mut index);
+    assert_cleared(&item);
+
+    let mut tools: Value = serde_json::from_str(&reply).unwrap();
+    tools["message"]["content"] = json!([
+        {"type":"tool_use","id":"a","name":"Read","input":{}},
+        {"type":"tool_use","id":"b","name":"Read","input":{}}
+    ]);
+    let result = |id: &str, t| json!({"type":"user","sessionId":ROOT,"timestamp":at(t),
+        "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}}).to_string() + "\n";
+    let lines = [
+        start,
+        tools.to_string() + "\n",
+        result("a", 190),
+        result("b", 390),
+        assistant(ROOT, "req_b", &at(490), 12),
+        prompt(ROOT, &at(790)),
+        assistant(ROOT, "req_c", &at(990), 15),
+    ];
+    let (path, parsed) = root_session(&dir, ROOT, &lines);
+    let mut items = [parsed];
+    fold(&mut items, &no_reports(), &mut indexed(&[&path]));
+    assert_eq!(items[0].active_seconds, Some(10 + 300 + 100 + 300));
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// [behaviour] A partial duration must not substitute for a full session.
+#[test]
+fn active_seconds_require_the_whole_timed_response_book() {
+    let dir = temp_dir("claude-session-duration-coverage");
+    let now = OffsetDateTime::now_utc();
+    let start = prompt(ROOT, &stamp(now, -30));
+    let reply = assistant(ROOT, "req_a", &stamp(now, -20), 10);
+    for (case, extra) in [
+        ("copy", assistant(ROOT, "req_b", &stamp(now, COPIED), 12)),
+        ("untimed", assistant(ROOT, "req_b", "unknown", 12)),
+        ("conflict", assistant(ROOT, "req_b", &stamp(now, -15), 10)
+            + &assistant(ROOT, "req_b", &stamp(now, -10), 9)),
+        ("incomplete", "{\n".into()),
+    ] {
+        let (path, parsed) = root_session(&dir, ROOT, &[start.clone(), reply.clone(), extra]);
+        let mut items = [parsed];
+        fold(&mut items, &no_reports(), &mut indexed(&[&path]));
+        assert_eq!(items[0].active_seconds, None, "{case}");
+        assert!(serde_json::to_value(&items[0]).unwrap().get("active_seconds").is_none());
+    }
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    for line in [start, reply] {
+        apply_claude_code_line(&serde_json::from_str(&line).unwrap(), &mut acc);
+    }
+    assert_eq!(acc.clone().finalize_claude_responses_e2(None), Some(10));
+    let mut suffix = acc.clone();
+    suffix.claude_responses.get_mut(acc.claude_responses.slot_keys()[0]).unwrap().sequence = 1;
+    assert_eq!(suffix.finalize_claude_responses_e2(None), None);
+    acc.claude_responses.selectors = Default::default();
+    assert_eq!(acc.finalize_claude_responses_e2(None), None);
+    let _ = fs::remove_dir_all(dir);
 }

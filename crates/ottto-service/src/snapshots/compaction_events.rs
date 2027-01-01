@@ -124,13 +124,14 @@ macro_rules! counted_start_sizes {
     };
 }
 
-/// Every counted request position of an item: its count, each event's
+/// Display fields shed together: active time, the request count, each event's
 /// index and the opening's sizes, each borrowed with `$borrow` (`&` or
 /// `&mut`, with the matching `iter`/`as_deref` accessors). The one list both
 /// the presence check and the clear walk.
 macro_rules! counted_request_leaves {
     ($item:expr; $iter:ident, $as_deref:ident; $($borrow:tt)+) => {
         std::iter::once($($borrow)+ $item.context_request_count)
+            .chain(std::iter::once($($borrow)+ $item.active_seconds))
             .chain(
                 $item
                     .compaction_events

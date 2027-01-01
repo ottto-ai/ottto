@@ -1030,6 +1030,7 @@ impl<T> FinishInputs<'_, T> {
 /// A source's finish facts: verdict and render inputs only.
 #[derive(Default)]
 pub(in crate::snapshots) struct FinishFacts {
+    pub(in crate::snapshots) active_seconds: Option<u64>,
     pub(in crate::snapshots) host_dispatch:
         Option<crate::snapshots::scan::host_dispatch::HostDispatch>,
     /// 1 when the file's usage ownership is not settled (held, retryable).

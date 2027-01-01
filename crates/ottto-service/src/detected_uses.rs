@@ -535,6 +535,8 @@ mod tests {
             first_turn_context_tokens: None,
             last_turn_context_tokens: None,
             context_request_count: None,
+            active_seconds: None,
+            claude_active_seconds: None,
             claude_counted_request_candidates: None,
             first_turn_context_window_tokens: None,
             peak_context_fill_window_tokens: None,

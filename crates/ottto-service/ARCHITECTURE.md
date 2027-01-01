@@ -372,6 +372,14 @@ Rollback floor for a saved Codex state with more than 64 sizes: 0.1.319. Don't d
 0.1.319: an earlier version does not send such a session, and its scan fails at the session's next
 compaction, which can stop the sync of other sessions too.
 
+**Active time.** An admitted Claude Code session can carry `active_seconds` on its
+next ordinary upload, outside the fingerprint and body witness. The complete
+response book supplies the input before the first counted reply, each counted
+reply's end and the last input before a reply following tool use. Earlier events
+add nothing. Each gap contributes at most five minutes, with the sum rounded
+down to seconds. A copied or unresolved reply or missing event time withholds
+the duration. No clock is saved for Claude Code.
+
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
 time the item is built, from the requests the cache detector already reads (a response with no

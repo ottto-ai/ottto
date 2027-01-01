@@ -942,6 +942,7 @@ mod native_lines {
                 && acc.dropped_usage_record_count == 0
                 && !input.positive_usage_evidence;
             let facts = FinishFacts {
+                active_seconds: None,
                 ownership_incomplete,
                 inherited_empty: false,
                 host_dispatch: None,

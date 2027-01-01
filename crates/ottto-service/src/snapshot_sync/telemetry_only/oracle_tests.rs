@@ -888,6 +888,7 @@ fn telemetry_only_row_sends_no_counted_request_position() {
         let page = build(&c, &mut progress());
         let mut item = only(&page).clone();
         item.context_request_count = Some(12);
+        item.active_seconds = Some(9);
         item.compaction_events = vec![crate::snapshots::SnapshotCompactionEvent {
             at: "2026-10-07T10:00:00Z".into(),
             before: Some(1_000),
@@ -907,6 +908,7 @@ fn telemetry_only_row_sends_no_counted_request_position() {
         assert!(wire.contains("\"evidence_basis\":\"otel_only\""));
         for key in [
             "context_request_count",
+            "active_seconds",
             "request_index",
             "counted_request_10_context_tokens",
             "counted_request_20_context_tokens",
