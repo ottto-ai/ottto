@@ -226,13 +226,9 @@ fn apply_claude_reported_usage_with_index_and_rows(
             #[cfg(not(test))]
             let _ = verdict;
         }
-        // Cache rows and the pause and size counts ship only for an owned
-        // file (an Admitted file birth) and read one list: its own requests,
-        // those not more than the copy slack before its content birth. No
-        // content birth (no timed own response) ships nothing. A repeated id
-        // with a different request leaves no list, before the money fold's
-        // decision is read. A copy that fold has set aside is left out of
-        // both, also when the billing file is outside this batch.
+        // All three lists require an admitted file with a timed own response.
+        // Cache rows and pauses check uniqueness inside the copy slack window
+        // only. An older billed request can affect sizes but never these lists.
         let owned = (item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted))
             .then(|| sources::claude::context_file_birth::cache_content_birth(item))
             .flatten()
@@ -290,15 +286,12 @@ fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
         })
 }
 
-/// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
-/// requests its cache rows read (none has zero usage), less a copy the money
-/// fold set aside, keyed by each one's money hour, model and context bucket. A request whose money key the cells cannot take is left
-/// out and makes the list partial. None without a money fold.
+/// Pauses use the cache window. Sizes and busts cover every billed request,
+/// including earlier responses the money fold did not set aside as copies.
 fn claude_request_counts(
     item: &SnapshotItem,
     owned: Option<&[OwnedRequest]>,
 ) -> Option<(CachePauseCounts, Option<ContextSizeCounts>)> {
-    use crate::snapshots::usage::cache_observations::comparable;
     let fold = item.claude_money.as_deref()?;
     let Some(owned) = owned else {
         return Some((
@@ -306,6 +299,44 @@ fn claude_request_counts(
             None,
         ));
     };
+    let (complete, rows, busts) = claude_request_rows(item, fold, owned);
+    let pauses = CachePauseCounts::new(complete, item.claude_subagent_builtin, &rows);
+    let counted = || {
+        item.claude_usage_occurrences.values().filter(|occurrence| {
+            !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
+        })
+    };
+    // An advisor part is billed under its own model and prompt.
+    if !complete || !counted().all(|occurrence| occurrence.advisor.is_empty()) {
+        return Some((pauses, None));
+    }
+    let expected = counted().count();
+    let sizes = if rows.len() == expected {
+        ContextSizeCounts::new(&rows, busts)
+    } else if owned.len() < item.cache_requests.len() && counted().all(|o| o.model.is_some()) {
+        // Only expand when the cache window left out billed requests. Check
+        // the full list independently and compare busts in transcript order.
+        drop(rows);
+        unique_owned(&item.cache_requests).and_then(|all| {
+            let (complete, rows, busts) = claude_request_rows(item, fold, &all);
+            (complete && rows.len() == expected)
+                .then(|| ContextSizeCounts::new(&rows, busts))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    Some((pauses, sizes))
+}
+
+/// Key each counted request by its money hour, model and context bucket.
+/// An unusable key makes pauses partial and withholds sizes altogether.
+fn claude_request_rows(
+    item: &SnapshotItem,
+    fold: &claude_request_money::e2::FileFold,
+    requests: &[OwnedRequest],
+) -> (bool, Vec<PauseRow>, Option<u64>) {
+    use crate::snapshots::usage::cache_observations::comparable;
     let mut complete = !fold.has_identity_gap() && fold.entity.resolver_conflicts == 0;
     let mut rows = Vec::new();
     let mut previous: Option<&OwnedRequest> = None;
@@ -314,7 +345,7 @@ fn claude_request_counts(
         .claude_context_curve_request_index_complete
         .then_some(0u64);
     let markers = &item.claude_context_curve_boundaries;
-    for request in owned {
+    for request in requests {
         // An empty occurrence is another response that repeats this id.
         let Some(occurrence) = item
             .claude_usage_occurrences
@@ -392,23 +423,7 @@ fn claude_request_counts(
         });
         previous = Some(request);
     }
-    // A pre-birth response outside the cache window can still be billed
-    // when no earlier holder proved a copy. An advisor part is billed under its
-    // own model and prompt, which no cell holds. Never send a partial size list.
-    let counted = || {
-        item.claude_usage_occurrences.values().filter(|occurrence| {
-            !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
-        })
-    };
-    let sizes = (complete
-        && rows.len() == counted().count()
-        && counted().all(|occurrence| occurrence.advisor.is_empty()))
-    .then(|| ContextSizeCounts::new(&rows, busts))
-    .flatten();
-    Some((
-        CachePauseCounts::new(complete, item.claude_subagent_builtin, &rows),
-        sizes,
-    ))
+    (complete, rows, busts)
 }
 
 pub(in crate::snapshots) fn claude_snapshot_family_root(item: &SnapshotItem) -> String {
