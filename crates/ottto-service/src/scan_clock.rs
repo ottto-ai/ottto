@@ -20,6 +20,14 @@ pub(crate) fn utc_seconds() -> u64 {
         .unwrap_or_default()
 }
 
+/// The UTC second of the enclosing test clock, if one is set.
+#[cfg(test)]
+pub(crate) fn test_utc_seconds() -> Option<u64> {
+    TEST_CLOCK
+        .with(std::cell::Cell::get)
+        .map(|(seconds, _)| seconds)
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLOCK: std::cell::Cell<Option<(u64, Instant)>> = const { std::cell::Cell::new(None) };
