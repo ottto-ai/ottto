@@ -36,8 +36,7 @@ pub(in crate::snapshots) fn lines(responses: usize) -> Vec<String> {
                         "cache_read_input_tokens":0,"output_tokens":5}}})
             .to_string(),
         );
-        // Keep the numbered assistant rows in place for suffix and restart tests.
-        if i + 1 == responses {
+        if i == 0 {
             lines.push(
                 json!({"type":"user","sessionId":SESSION,"timestamp":at(i),
                 "message":{"role":"user","content":[{"type":"tool_result",
