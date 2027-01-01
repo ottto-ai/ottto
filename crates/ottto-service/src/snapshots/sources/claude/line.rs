@@ -595,9 +595,11 @@ pub(in crate::snapshots) fn apply_claude_code_line(
     let timestamp = string_at(value, &["timestamp"])
         .or_else(|| string_at(value, &["created_at"]))
         .or_else(|| string_at(value, &["message", "created_at"]));
-    accumulator
-        .claude_file_birth
-        .observe_line(timestamp.as_deref(), accumulator.claude_response_sequence);
+    accumulator.claude_file_birth.observe_line(
+        value,
+        timestamp.as_deref(),
+        accumulator.claude_response_sequence,
+    );
     note_claude_capability_calls(value, timestamp.as_deref(), accumulator);
     // Current Claude transcripts write both of these shapes for one compaction.
     // Keep the raw observations here; `claude_compaction_summary` pairs a

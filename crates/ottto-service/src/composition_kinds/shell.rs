@@ -188,6 +188,8 @@ pub(crate) struct ShellSegment {
     /// reads carry paths.
     pub(crate) paths: Vec<String>,
     pub(crate) shown: Shown,
+    /// Inside a branch or group, keep even a one-line program in the split.
+    pub(super) grouped: bool,
 }
 
 /// What a shell command prints, one segment for each pipeline that does.
@@ -355,6 +357,8 @@ struct EvalState {
     home: Option<String>,
     /// Branches and loops not closed yet.
     blocks: usize,
+    /// Braces and subshells surrounding the current pipeline.
+    groups: usize,
     vars: Vec<(String, String)>,
 }
 
@@ -367,6 +371,7 @@ impl EvalState {
             base,
             home: None,
             blocks: 0,
+            groups: 0,
             vars: Vec::new(),
         }
     }
@@ -830,8 +835,12 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
             Tok::Open => {
                 state.naming.uneven = true;
                 groups.push(state.git_dir.clone());
+                state.groups += 1;
             }
-            Tok::Close => open |= groups.pop().is_some_and(|dir| dir != state.git_dir),
+            Tok::Close => {
+                open |= groups.pop().is_some_and(|dir| dir != state.git_dir);
+                state.groups = state.groups.saturating_sub(1);
+            }
             _ => {}
         }
         if open {
@@ -943,6 +952,7 @@ fn eval_pipeline(
         class,
         paths,
         shown,
+        grouped: state.blocks > 0 || state.groups > 0,
     });
 }
 
@@ -1139,7 +1149,11 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
                 naming.uneven = true;
             }
             "fi" | "done" | "esac" => state.blocks = state.blocks.saturating_sub(1),
-            "{" => naming.uneven = true,
+            "{" => {
+                naming.uneven = true;
+                state.groups += 1;
+            }
+            "}" => state.groups = state.groups.saturating_sub(1),
             _ => {}
         }
         match word.text.as_str() {

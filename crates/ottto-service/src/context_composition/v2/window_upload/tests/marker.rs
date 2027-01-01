@@ -414,6 +414,15 @@ fn previous_reader_loads_marker_and_metadata_only_receipt() {
         assert!(expected.as_object_mut().unwrap().remove(field).is_some());
     }
     assert_eq!(json!(previous), expected);
+
+    // A receipt from the previous collector has no release field. Even
+    // checking the whole scope again leaves the accepted day settled.
+    write_json(&file, &old).unwrap();
+    e.handed = Handed::default();
+    e.index.owed_windows.insert(SCOPE.into());
+    e.index.owed_shards.clear();
+    assert_eq!(e.run(false).windows["full_scan"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
 }
 
 #[test]

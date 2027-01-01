@@ -134,6 +134,21 @@ fn each_program_has_a_row_unless_the_amounts_are_not_known() {
             &["shell_read cat", "shell_read tail"],
         ),
         ("pwd; ls", &["search ls"]),
+        ("pwd; for f in a b; do cat $f; done", &["shell_read cat"]),
+        (
+            "for f in a b; do pwd; cat $f; done",
+            &["other_commands pwd", "shell_read cat"],
+        ),
+        ("pwd; if true; then cat f; fi", &["shell_read cat"]),
+        ("pwd; cat $(ls)", &["shell_read cat"]),
+        (
+            "{ pwd; cat f; }; date",
+            &["shell_read cat", "other_commands pwd"],
+        ),
+        (
+            "(pwd; cat f); date",
+            &["shell_read cat", "other_commands pwd"],
+        ),
         ("wc -l f; ls", &["search ls"]),
         // One line of a named file keeps its row.
         ("head -1 f; ls", &["search ls", "shell_read head"]),

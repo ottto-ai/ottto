@@ -444,7 +444,9 @@ fn a_reminder_shared_by_two_records_keeps_the_start_divided() {
 #[test]
 fn sections_in_any_order() {
     let agents = "Available agent types:\n- helper: Helps\n- Explore: Looks\n";
-    let skills = "The following skills are available:\n- pack:one: Does\n- bad name\n";
+    let skills = "The following skills are available:\n- pack:one: Does\n- bad name\n\
+        - ship-local (ship): Publishes\n- Text (in brackets) with a colon: more\n\
+        - Note (example) follows: here\n- Other (two words): more\n";
     let listed = "The following deferred tools are now available:\nmcp__blue__a\nmcp__blue__b\nRead\nmcp__red__c\n";
     let notes = "# MCP Server Instructions\n## blue\nUse blue.\n";
     let agent = |group, name| named(group, Kind::Agent, name);
@@ -452,6 +454,7 @@ fn sections_in_any_order() {
         agent(YourSetup, "helper"),
         agent(FixedFront, "Explore"),
         named(YourSetup, Kind::Skill, "pack:one"),
+        named(YourSetup, Kind::Skill, "ship-local"),
         named(YourSetup, Kind::ServerListed, "blue"),
         named(FixedFront, Kind::ToolListed, "Read"),
         named(YourSetup, Kind::ServerListed, "red"),
@@ -460,11 +463,11 @@ fn sections_in_any_order() {
     let cases = [
         (
             format!("Base.\n{agents}{skills}{listed}{notes}"),
-            [0, 1, 2, 3, 4, 5, 6],
+            [0, 1, 2, 3, 4, 5, 6, 7],
         ),
         (
             format!("Base.\n{notes}{listed}{skills}{agents}"),
-            [6, 3, 4, 5, 2, 0, 1],
+            [7, 4, 5, 6, 2, 3, 0, 1],
         ),
     ];
     let prompt = "Please look at this. ".repeat(40);
@@ -479,7 +482,7 @@ fn sections_in_any_order() {
                         "addedLines":["- helper: Helps","- Explore: Looks"],
                         "addedTypes":["helper","Explore"],"builtInTypes":["Explore"]}}),
                     json!({"type":"attachment","attachment":{"type":"skill_listing",
-                        "names":["pack:one"]}}),
+                        "names":["pack:one","ship-local"]}}),
                     json!({"type":"attachment","attachment":{"type":"deferred_tools_delta",
                         "addedNames":["mcp__blue__a","mcp__blue__b","Read","mcp__red__c"]}}),
                     json!({"type":"attachment","attachment":{"type":"mcp_instructions_delta",
@@ -492,6 +495,10 @@ fn sections_in_any_order() {
                 let lines: u64 = system.split_inclusive('\n').map(count).sum();
                 let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
                 let places = file.reply("r1", whole, labels).unwrap();
+                assert_eq!(
+                    sizes(&places).iter().map(|(_, size)| size).sum::<u64>(),
+                    whole
+                );
                 let Places(Parts(parts_found)) = &places;
                 let found: Vec<_> = parts_found
                     .iter()

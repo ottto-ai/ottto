@@ -354,11 +354,14 @@ impl ClaudeFileBirth {
     /// per file.
     pub(in crate::snapshots) fn observe_line(
         &mut self,
+        line: &Value,
         timestamp: Option<&str>,
         responses_before: u64,
     ) {
         if responses_before < crate::snapshots::session_start::WINDOW_REQUESTS as u64
             && self.copied(timestamp) == Some(true)
+            // A start hook can run while the first prompt is still being typed.
+            && !(line["type"] == "attachment" && line["attachment"]["hookEvent"] == "SessionStart")
         {
             self.tagged_in_opening = true;
         }

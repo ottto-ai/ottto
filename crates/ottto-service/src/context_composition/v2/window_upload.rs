@@ -2741,7 +2741,7 @@ pub(super) fn send(
         "contract": "context_composition_session_days:v2",
         "agent_source": source.label(),
         "machine_id": target.machine_id,
-        "collector_version": super::COLLECTOR_VERSION,
+        "collector_version": ottto_core::compiled_release_version(),
         "counting_version": if gate.by_column() { TYPE_RULES } else { 1 },
         "captured_at": run.now.format(&Rfc3339).ok()?,
         "units": []

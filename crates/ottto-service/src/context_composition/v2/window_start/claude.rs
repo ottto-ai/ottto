@@ -1130,7 +1130,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     };
                     Key::Start(group, Kind::Agent, owner_name(name, labels(name)))
                 }),
-                _ => bullet(row).map(|raw| skill_key(raw, labels(raw))),
+                _ => bullet(row)
+                    .or_else(|| skill_with_alias(row))
+                    .map(|raw| skill_key(raw, labels(raw))),
             };
             ends.push((key.unwrap_or(OTHER), end));
         }
@@ -1390,6 +1392,13 @@ fn bullet(row: &str) -> Option<&str> {
     let after = &rest[word.len()..];
     let name = word.strip_suffix(':')?;
     (!name.is_empty() && (after.is_empty() || after.starts_with(' '))).then_some(name)
+}
+
+/// In `- name (alias): description` the first name is the one the model calls.
+fn skill_with_alias(row: &str) -> Option<&str> {
+    let (name, rest) = row.strip_prefix("- ")?.split_once(" (")?;
+    let (alias, description) = rest.split_once("): ")?;
+    (identifier(name) && identifier(alias) && !description.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
