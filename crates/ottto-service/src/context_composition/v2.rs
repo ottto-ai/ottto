@@ -55,7 +55,6 @@ const STATE_SCHEMA: u32 = 1;
 /// Parser identity recorded on each checkpoint at its first read. Changing it
 /// never re-reads old bytes. Retained for older checkpoint readers on rollback.
 const PARSER_VERSION: &str = "context-composition-reader-v2.1";
-const COLLECTOR_VERSION: &str = "context-composition-0.2.0";
 
 // Run gate.
 /// The loop waits this long between ordinary wakes.

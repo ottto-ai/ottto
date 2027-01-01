@@ -64,7 +64,8 @@ fn save_receipt(e: &Example, day: i64, receipt: Receipt) {
 fn owed_only_skips_settled_shard_and_totals() {
     let (mut e, id) = two_shards(10);
     let mut prior = receipt(id);
-    prior.answered = true;
+    // A day accepted on another release stays settled even on a full pass.
+    assert!(prior.answer(&[Answer::Accepted], 1, "earlier-release"));
     save_receipt(&e, 10, prior.clone());
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();

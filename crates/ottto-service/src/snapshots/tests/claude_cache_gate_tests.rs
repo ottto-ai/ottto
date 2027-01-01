@@ -80,6 +80,50 @@ fn write(path: &Path, lines: &[String]) {
     fs::write(path, lines.concat()).expect("write fixture");
 }
 
+#[test]
+fn a_session_start_hook_can_precede_file_creation() {
+    let dir = temp_dir("claude-start-hook");
+    let now = OffsetDateTime::now_utc();
+    let hook = json!({"type":"attachment","sessionId":ROOT,"timestamp":stamp(now, -180),
+        "attachment":{"type":"hook_additional_context","hookEvent":"SessionStart",
+            "hookName":"SessionStart:startup","content":["Ready."]}});
+    let read = |prefix: &[String]| {
+        let mut lines = prefix.to_vec();
+        lines.extend([
+            cached(ROOT, "req_a1", &stamp(now, -30), 90_000),
+            cached(ROOT, "req_a2", &stamp(now, -29), 0),
+            cached(ROOT, "req_a3", &stamp(now, -28), 90_000),
+        ]);
+        let (path, mut item) = root_session(&dir, ROOT, &lines);
+        fold(
+            std::slice::from_mut(&mut item),
+            &no_reports(),
+            &mut indexed(&[&path]),
+        );
+        item
+    };
+    let plain = read(&[]);
+    let hook = format!("{hook}\n");
+    let fresh = read(std::slice::from_ref(&hook));
+    assert_eq!(split_total(&fresh), Some(100_000));
+    let copied = read(&[hook, prompt(ROOT, &stamp(now, COPIED))]);
+    assert_eq!(split_total(&copied), None);
+    assert_eq!(affected(&plain), ["req_a2"]);
+    assert!(plain.context_size_counts.is_some());
+    let usage = |item: &SnapshotItem| {
+        snapshot_semantic_component_hashes(SnapshotSource::ClaudeCode, item)["usage_accounting"]
+            .clone()
+    };
+    for item in [fresh, copied] {
+        assert_eq!(usage(&item), usage(&plain));
+        assert_eq!(item.first_own_request_at, plain.first_own_request_at);
+        assert_eq!(rows(&item), rows(&plain));
+        assert_eq!(item.cache_pause_counts, plain.cache_pause_counts);
+        assert_eq!(item.context_size_counts, plain.context_size_counts);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// [money] Positive control and body oracle: an Admitted root with a copied
 /// prefix ships rows for its own requests only, and the rows leave the
 /// semantic hashes, the fingerprint and the witness version unchanged.
