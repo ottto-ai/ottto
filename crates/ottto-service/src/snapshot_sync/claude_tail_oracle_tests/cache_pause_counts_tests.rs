@@ -386,9 +386,8 @@ fn resumed_copy_is_counted_only_where_money_counts_it() {
     });
 }
 
-/// [behaviour] A resume read with no original anywhere: money cannot prove
-/// the copies and counts them. The cells count the copy inside the slack as
-/// money does; the older copy is outside the cache rows' own requests.
+/// [money] Without the original, all four responses are billed and have
+/// size cells. Only the three inside the cache window count for pauses.
 #[test]
 fn unproven_copy_counts_in_cells_as_in_money() {
     with_e2(|| {
@@ -396,7 +395,7 @@ fn unproven_copy_counts_in_cells_as_in_money() {
         c.write_at(&file(COPY), &resumed(COPY, &[A, B_LATE, C, D]), COPY_BIRTH);
         let page = page(&c, ScanIndex::default(), 100, false);
         assert_eq!(body(&page, COPY).unwrap().request_count, 4);
-        assert!(body(&page, COPY).unwrap().context_size_counts.is_none());
+        assert_eq!(sizes(&page, COPY)["cells"][0]["requests"], 4);
         assert_eq!(
             counts(&page, COPY),
             member(
@@ -419,6 +418,71 @@ fn unproven_copy_counts_in_cells_as_in_money() {
                 ]
             )
         );
+    });
+}
+
+/// [money] A billed request before the cache window starts a size and
+/// bust comparison across hours and models, also after a saved read.
+#[test]
+fn earlier_billed_requests_count_for_sizes_and_busts_only() {
+    with_e2(|| {
+        let mut c = corpus("sizes-across-birth");
+        let early = usage_line(COPY, "a", "2026-08-02T06:50:00Z", HAIKU_5_5, [1, 0, 120_000, 0, 3]);
+        let path = c.write_at(&file(COPY), &(early + &resumed(COPY, &[C])), COPY_BIRTH);
+        let (session, index) = StateV2ColdSession::publish(
+            Source::Claude,
+            &ScanIndex::default(),
+            &c.base.join("state"),
+        );
+        let prior = commit(&session, page(&c, index, 100, true));
+        append(&path, &resumed(COPY, &[D]));
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        let tail = hinted(&c, prior, 100, true, &[path]);
+        assert!(tail.modes.0 == 0 && tail.modes.1 > 0);
+        let expected = sizes(&cold, COPY);
+        assert_eq!(expected["cells"].as_array().unwrap().len(), 2);
+        assert_eq!(expected["bust_requests"], 1);
+        assert_eq!(sizes(&tail, COPY), expected);
+        assert_eq!(counts(&cold, COPY), own_cells());
+        assert_eq!(counts(&tail, COPY), own_cells());
+        assert_eq!(cache_list(&cold, COPY), cache_list(&tail, COPY));
+    });
+}
+
+/// [money] An earlier response can withhold sizes without changing the
+/// cache window, even when its id also occurs inside that window.
+#[test]
+fn uncountable_earlier_requests_keep_the_cache_window() {
+    with_e2(|| {
+        let own = usage_line(COPY, "c", C.1, HAIKU_5_5, [1, 90_000, 10_000, 0, 3])
+            + &usage_line(COPY, "d", D.1, HAIKU_5_5, [1, 0, 100_000, 0, 3]);
+        let mut c = corpus("sizes-own");
+        c.write_at(&file(COPY), &own, COPY_BIRTH);
+        let plain = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(cache_list(&plain, COPY).1, ["d"]);
+        let early = resumed(COPY, &[A]);
+        let mut advised: serde_json::Value = serde_json::from_str(&early).unwrap();
+        advised["message"]["usage"]["iterations"] = json!([
+            {"type":"message","input_tokens":10,"output_tokens":10},
+            {"type":"advisor_message","model":"claude-opus-4-8","input_tokens":30,"output_tokens":4}
+        ]);
+        let modelless = early.replace(",\"model\":\"claude-haiku-4-5\"", "");
+        assert!(!modelless.contains("\"model\""));
+        let repeated = line(COPY, "c", AT, 100).replace("msg-c", "msg-other");
+        for (name, prefix, coverage) in [
+            ("modelless", modelless, "complete"),
+            ("advisor", format!("{advised}\n"), "complete"),
+            ("repeated", repeated, "partial"),
+        ] {
+            let mut c = corpus(&format!("sizes-{name}"));
+            c.write_at(&file(COPY), &(prefix + &own), COPY_BIRTH);
+            let full = page(&c, ScanIndex::default(), 100, false);
+            assert!(body(&full, COPY).unwrap().context_size_counts.is_none(), "{name}");
+            let mut pauses = counts(&plain, COPY);
+            pauses["coverage"] = json!(coverage);
+            assert_eq!(counts(&full, COPY), pauses, "{name}");
+            assert_eq!(cache_list(&full, COPY), cache_list(&plain, COPY), "{name}");
+        }
     });
 }
 
