@@ -1600,6 +1600,9 @@ when masked. Each open window keeps a local 64-bit hash of each raw tool
 name alongside its displayed name, latest definition size and load flag.
 Only displayed names and their summed sizes and loads enter daily counts.
 A request credits each new definition once. Compaction clears the hashes.
+A Codex completion on `codex_apps` with app or connector ID
+`connector_openai_search_service` counts as web search. Its result keeps
+the same output matching and image attribution as other calls in a cell.
 Completions attach to the last open call and share its result's tokens. The
 item ID does not change that. An item with an ID of its own (`exec-`) ran inside
 a code cell. Its call counts when its line is read, on its own row, with or

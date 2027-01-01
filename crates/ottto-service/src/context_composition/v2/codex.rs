@@ -1464,6 +1464,8 @@ fn is_cell(class: &CallClass) -> bool {
     matches!(class.tool.as_str(), "exec" | "wait")
 }
 
+const SEARCH_SERVICE: &str = "connector_openai_search_service";
+
 /// One finished item's class and the row its call counts in.
 fn item_key(
     item: &SavedItem,
@@ -1478,7 +1480,7 @@ fn item_key(
         SavedItem::Mcp {
             surface: Some(f), ..
         } => key.1 = Some(f.id().into()),
-        SavedItem::Mcp { remote: true, .. } => {
+        SavedItem::Mcp { remote: true, .. } if matches!(part, InnerItem::Mcp { .. }) => {
             let name = "codex_apps/connector_openai_browser";
             key.1 = Some(kinds::names::visible(name, labels));
         }
@@ -1548,10 +1550,14 @@ fn saved_item(
             let result = item.result.value();
             let meta = result.as_ref().and_then(|r| r.get("_meta"));
             let surface = kinds::codex_surface(&server, &tool, meta.filter(|_| tagged));
-            let remote = server == "codex_apps"
-                && [item.app_id, item.connector_id]
-                    .iter()
-                    .any(|id| id.str().as_deref() == Some("connector_openai_browser"));
+            let has_id = |expected: &str| {
+                server == "codex_apps"
+                    && [item.app_id, item.connector_id]
+                        .iter()
+                        .any(|id| id.str().as_deref() == Some(expected))
+            };
+            let search = has_id(SEARCH_SERVICE);
+            let remote = search || has_id("connector_openai_browser");
             let (output, images) = result
                 .map(|result| {
                     super::super::measure::extract_blocks_text_and_images(
@@ -1560,20 +1566,39 @@ fn saved_item(
                     )
                 })
                 .unwrap_or_default();
+            let output_chars = output.chars().count() as u64;
+            let fingerprint = (counting && !output.is_empty()).then(|| Fingerprint::new(&output));
+            // Keep the MCP checkpoint when the result still needs evidence.
+            // Only a verified remote can carry the search ID as its server.
+            if search
+                && fingerprint.is_none()
+                && images.count == 0
+                && (call == ItemCall::Counted || status == CallStatus::Unknown)
+            {
+                return Some(SavedItem::WebSearch {
+                    labels,
+                    call,
+                    output_chars,
+                });
+            }
             SavedItem::Mcp {
                 labels,
                 call,
-                fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
+                fingerprint,
                 status,
                 app: (counting && labels && !remote)
                     .then(|| item.app_name.str().map(Cow::into_owned))
                     .flatten(),
-                server: server.into_owned(),
+                server: if search {
+                    SEARCH_SERVICE.into()
+                } else {
+                    server.into_owned()
+                },
                 tool: tool.into_owned(),
                 remote,
                 surface,
                 image: images.count > 0,
-                output_chars: output.chars().count() as u64,
+                output_chars,
             }
         }
         "Extension" => {
@@ -1615,6 +1640,14 @@ fn inner_item(item: &SavedItem) -> InnerItem<'_> {
             cwd: cwd.as_deref(),
             command,
             output_lines: *output_lines,
+            output_chars: *output_chars,
+        },
+        SavedItem::Mcp {
+            remote: true,
+            server,
+            output_chars,
+            ..
+        } if server == SEARCH_SERVICE => InnerItem::WebSearch {
             output_chars: *output_chars,
         },
         SavedItem::Mcp {
