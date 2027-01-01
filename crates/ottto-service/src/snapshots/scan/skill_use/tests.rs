@@ -472,3 +472,87 @@ fn joined_members_keep_the_strongest_spelling() {
     a.note_provider_skill(Some("PAPER-LANTERN".into()));
     assert_eq!(names(&a), [NAME, "stone-bridge"]);
 }
+
+#[test]
+fn one_pipeline_cannot_supply_anothers_missing_folder() {
+    for source in APPS {
+        let acc = run(
+            source,
+            "cat skills/stone-bridge/SKILL.md; cat $UNKNOWN/SKILL.md",
+            BODY,
+        );
+        assert_eq!(names(&acc), [NAME, "stone-bridge"]);
+        assert!(!acc.skill_detector_incomplete);
+        let acc = run(
+            source,
+            "cat skills/stone-bridge/SKILL.md; cat $UNKNOWN/SKILL.md",
+            "Text",
+        );
+        assert!(acc.skill_detector_incomplete);
+    }
+}
+
+#[test]
+fn a_codex_cell_can_contain_several_commands_but_has_no_single_edge() {
+    let mut acc = start(Codex);
+    for (input, expected) in [
+        ("const dir='skills/paper-lantern'; await tools.exec_command({cmd:`cat ${dir}/SKILL.md`})", vec![NAME]),
+        ("await tools.exec_command({cmd:'cat skills/paper-lantern/SKILL.md'}); await tools.exec_command({cmd:'head skills/stone-bridge/SKILL.md'})", vec![NAME, "stone-bridge"]),
+    ] {
+        acc.codex_skill_item(&json!({"type":"custom_tool_call","name":"exec","call_id":"call","input":input}));
+        let output = format!("{}tokens truncated", "A long enough line of instructions for a fold.\n".repeat(10));
+        acc.codex_skill_item(&json!({"type":"custom_tool_call_output","call_id":"call","output":[
+            {"type":"text","text":"Script completed\nOutput:"},
+            {"type":"text","text":json!([{"stdout":output}]).to_string()}
+        ]}));
+        assert_eq!(names(&acc), expected);
+        assert!(acc.activity_skills.is_empty());
+        acc = start(Codex);
+    }
+}
+
+#[test]
+fn native_file_reads_distinguish_offsets_and_searches() {
+    for (tool, offset, text, opened, unsure) in [
+        ("Read", 1, "", false, true),
+        ("Read", 5, "", false, false),
+        ("Read", 5, "Start", true, false),
+        ("Grep", 1, "Start", false, false),
+        ("Grep", 1, BODY, true, false),
+    ] {
+        let mut acc = start(ClaudeCode);
+        let path = "skills/paper-lantern/SKILL.md";
+        let input = if tool == "Read" {
+            json!({"file_path":path,"offset":offset})
+        } else {
+            json!({"path":path,"pattern":"."})
+        };
+        apply_claude_code_line(
+            &json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","name":tool,"id":"a","input":input}
+            ]}}),
+            &mut acc,
+        );
+        result(&mut acc, "a", text, false);
+        assert_eq!(acc.activity_skills.contains(NAME), opened);
+        assert_eq!(acc.skill_use.unsure.contains(NAME), unsure);
+    }
+}
+
+#[test]
+fn attached_files_and_patch_text_are_distinct() {
+    let mut acc = start(ClaudeCode);
+    apply_claude_code_line(
+        &json!({"type":"attachment","attachment":{"type":"file",
+        "filename":"/skills/paper-lantern/SKILL.md"}}),
+        &mut acc,
+    );
+    assert_eq!(names(&acc), [NAME]);
+    let mut acc = start(Codex);
+    acc.codex_skill_item(
+        &json!({"type":"custom_tool_call","name":"apply_patch","call_id":"edit",
+        "input":"*** Update File: skills/paper-lantern/SKILL.md"}),
+    );
+    result(&mut acc, "edit", BODY, false);
+    assert!(names(&acc).is_empty());
+}

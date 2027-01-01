@@ -1,7 +1,7 @@
 //! Which skills a call can show, and how much evidence its output needs.
 
 use super::{Read, SkillOpenCall, Wait};
-use crate::composition_kinds::shell::{pipeline_words, shell_output};
+use crate::composition_kinds::shell::shell_pipelines;
 use crate::snapshots::{for_each_skill_md_reference, u64_at, SnapshotAccumulator};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
 /// concrete unrelated folder (for example a task definition) cannot.
 fn references(text: &str, mut put: impl FnMut(String)) -> bool {
     let mut unknown = false;
-    for m in pattern!(r#"[^\s"'=();|&<>`]*SKILL\.md"#).find_iter(text) {
+    for m in pattern!(r#"[^\s"'=();|&<>`]*?SKILL\.md"#).find_iter(text) {
         if text[m.end()..].starts_with(|c: char| c.is_alphanumeric() || "_.-".contains(c)) {
             continue;
         }
@@ -250,10 +250,7 @@ impl<'a> Stage<'a> {
             .unwrap_or_default();
         let args = words.get(1..).unwrap_or_default();
         let text = words.join(" ");
-        let kind = if args
-            .iter()
-            .any(|arg| arg.starts_with('>') && arg != ">/dev/null")
-        {
+        let kind = if args.iter().any(|arg| arg == ">") {
             Kind::Write
         } else {
             match program {
@@ -436,9 +433,8 @@ fn classify(
                 .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
         },
     );
-    let mut resolved = None;
-    for pipeline in pipeline_words(&expanded) {
-        let stages: Vec<_> = pipeline.iter().map(|w| Stage::new(w)).collect();
+    for pipeline in shell_pipelines(&expanded) {
+        let stages: Vec<_> = pipeline.stages.iter().map(|w| Stage::new(w)).collect();
         let head = &stages[0];
         if edges && !head.quiet() {
             let passes = stages[1..].iter().all(Stage::passes);
@@ -470,7 +466,7 @@ fn classify(
             }
             continue;
         }
-        if let Some(word) = pipeline[0].last()
+        if let Some(word) = pipeline.stages[0].last()
             && let Some((var, path)) = word.split_once('=')
             && path.contains("SKILL.md")
             && !path.starts_with("$(")
@@ -521,16 +517,21 @@ fn classify(
                         .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
                 },
             );
-            let unknown = references(&text, |n| reads.add(n, read));
+            let mut explicit = Vec::new();
+            let unknown = references(&text, |n| {
+                explicit.push(n.clone());
+                reads.add(n, read);
+            });
             if unknown && read != Read::Mention {
                 // Use the shell reader's own assignments and cd resolution.
-                let output = resolved.get_or_insert_with(|| shell_output(&expanded, None));
                 let mut named = false;
-                for path in output.segments.iter().flat_map(|s| &s.paths) {
+                for path in &pipeline.paths {
                     if path.ends_with("/SKILL.md") {
                         references(path, |name| {
-                            named = true;
-                            reads.add(name, read);
+                            if !explicit.contains(&name) {
+                                named = true;
+                                reads.add(name, read);
+                            }
                         });
                     }
                 }

@@ -333,7 +333,7 @@ fn mcp_roster_uses_its_own_versioned_fact_page() {
     assert!(restored.session_start.has_mcp_roster());
     assert_eq!(fact_pages(&restored).unwrap(), facts);
     assert!(matches!(
-        read_fact_page(8, data, &mut restored),
+        read_fact_page(9, data, &mut restored),
         Err(ReconstructCause::INCOMPATIBLE)
     ));
     // Exact v1/v2 fact bytes from the reader/writer on main. Changing

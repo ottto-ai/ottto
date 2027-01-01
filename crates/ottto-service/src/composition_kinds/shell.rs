@@ -217,7 +217,7 @@ const MAX_VARS: usize = 32;
 pub(crate) fn shell_output(script: &str, cwd: Option<&Path>) -> ShellOutput {
     let mut state = EvalState::new(cwd);
     let mut segments = Vec::new();
-    eval_script(script, &mut state, &mut segments, 0);
+    eval_script(script, &mut state, &mut segments, 0, None);
     ShellOutput {
         segments,
         uneven: state.naming.uneven,
@@ -741,33 +741,22 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Words by pipeline and stage, including file redirects. Consumers that
-/// distinguish selectors from ranges need the stages before they are folded.
-pub(crate) fn pipeline_words(script: &str) -> Vec<Vec<Vec<String>>> {
-    let tokens = Lexer {
-        src: script,
-        pos: 0,
-        pending_heredocs: Vec::new(),
-    }
-    .tokens();
+/// The stages before a pipeline is folded, and the paths that pipeline
+/// showed. Callers can distinguish a range from a search or count.
+pub(crate) struct ShellPipeline {
+    pub(crate) stages: Vec<Vec<String>>,
+    pub(crate) paths: Vec<String>,
+}
+
+pub(crate) fn shell_pipelines(script: &str) -> Vec<ShellPipeline> {
     let mut pipelines = Vec::new();
-    let mut stages = Vec::new();
-    let mut words = Vec::new();
-    for token in tokens.into_iter().chain([Tok::Separator]) {
-        match token {
-            Tok::Word(word) | Tok::Redirect(Redir::Input, Some(word)) => words.push(word.text),
-            Tok::Redirect(Redir::StdoutToFile, Some(word)) => words.push(format!(">{}", word.text)),
-            Tok::Redirect(..) => {}
-            _ => {
-                if !words.is_empty() {
-                    stages.push(std::mem::take(&mut words));
-                }
-                if token != Tok::Pipe && !stages.is_empty() {
-                    pipelines.push(std::mem::take(&mut stages));
-                }
-            }
-        }
-    }
+    eval_script(
+        script,
+        &mut EvalState::new(None),
+        &mut Vec::new(),
+        0,
+        Some(&mut pipelines),
+    );
     pipelines
 }
 
@@ -786,7 +775,13 @@ impl SimpleCommand {
     }
 }
 
-fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>, depth: u8) {
+fn eval_script(
+    script: &str,
+    state: &mut EvalState,
+    out: &mut Vec<ShellSegment>,
+    depth: u8,
+    mut details: Option<&mut Vec<ShellPipeline>>,
+) {
     let tokens = Lexer {
         src: script,
         pos: 0,
@@ -820,7 +815,35 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
                 let branch = after_or;
                 after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
                 let before = state.git_dir.clone();
+                let at = out.len();
+                let words = details.as_ref().map(|_| {
+                    stages
+                        .iter()
+                        .filter(|s| !s.empty())
+                        .map(|stage| {
+                            let mut words: Vec<_> = stage
+                                .words
+                                .iter()
+                                .chain(&stage.inputs)
+                                .map(|w| w.text.clone())
+                                .collect();
+                            if stage.stdout_to_file {
+                                words.push(">".into());
+                            }
+                            words
+                        })
+                        .collect::<Vec<_>>()
+                });
                 eval_pipeline(stages, state, out, depth);
+                if let (Some(pipelines), Some(stages)) = (&mut details, words)
+                    && !stages.is_empty()
+                {
+                    let paths = out[at..]
+                        .iter()
+                        .flat_map(|s| s.paths.iter().cloned())
+                        .collect();
+                    pipelines.push(ShellPipeline { stages, paths });
+                }
                 let mut open = (branch || state.blocks > 0) && state.git_dir != before;
                 match token {
                     Tok::Open => {
@@ -1412,7 +1435,7 @@ fn eval_words(
                 ..Naming::default()
             };
             let mut segments = Vec::new();
-            eval_script(&script, &mut nested, &mut segments, depth + 1);
+            eval_script(&script, &mut nested, &mut segments, depth + 1, None);
             state.naming.uneven |= nested.naming.uneven;
             return Stage::Nested(segments);
         }

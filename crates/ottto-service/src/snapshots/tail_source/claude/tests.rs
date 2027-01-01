@@ -36,7 +36,8 @@ pub(in crate::snapshots) fn lines(responses: usize) -> Vec<String> {
                         "cache_read_input_tokens":0,"output_tokens":5}}})
             .to_string(),
         );
-        if i == 0 {
+        // Keep the numbered assistant rows in place for suffix and restart tests.
+        if i + 1 == responses {
             lines.push(
                 json!({"type":"user","sessionId":SESSION,"timestamp":at(i),
                 "message":{"role":"user","content":[{"type":"tool_result",
@@ -393,7 +394,10 @@ fn a_skill_call_survives_a_restart_and_its_result_retires_the_page() {
     load::<Claude>(&old, &mut acc).unwrap();
     assert!(acc.skill_use.is_empty());
     let head = load::<Claude>(&waiting, &mut acc).unwrap();
-    assert_eq!(acc.activity_summary().unwrap().skills, ["paper-lantern"]);
+    assert_eq!(
+        acc.activity_summary().unwrap().skills,
+        [SKILL, "paper-lantern"]
+    );
     assert!(acc.activity_skills.is_empty());
     acc.claude_skill_line(&json!({"type":"user","message":{"role":"user","content":[
         {"type":"tool_result","tool_use_id":"a","content":"Fold a square."}

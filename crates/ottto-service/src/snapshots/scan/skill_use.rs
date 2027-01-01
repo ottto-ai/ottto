@@ -128,6 +128,14 @@ fn insert(names: &mut BTreeSet<String>, name: &str) {
     }
 }
 
+pub(super) fn provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_.:-".contains(c))
+}
+
 fn texts(content: &Value) -> impl Iterator<Item = &str> {
     content.as_str().into_iter().chain(
         content
@@ -140,6 +148,12 @@ fn texts(content: &Value) -> impl Iterator<Item = &str> {
 
 impl SnapshotAccumulator {
     pub(super) fn merge_skill_use(&mut self, other: &mut Self) {
+        for name in std::mem::take(&mut other.provider_skills) {
+            insert(&mut self.provider_skills, &name);
+        }
+        for name in std::mem::take(&mut other.activity_skills) {
+            insert(&mut self.activity_skills, &name);
+        }
         // Each member owns its call ids. Only its pending evidence joins the upload.
         self.skill_detector_incomplete |=
             other.skill_detector_incomplete || other.skill_use.unnamed();
@@ -157,13 +171,15 @@ impl SnapshotAccumulator {
     }
 
     fn opened(&mut self, name: &str) {
-        if crate::key_shapes::holds_key(name) {
+        if crate::key_shapes::holds_key(name)
+            || crate::snapshots::bounded_activity_label(name).is_none()
+        {
             self.skill_detector_incomplete = true;
-        } else if crate::snapshots::bounded_activity_label(name).is_some() {
-            insert(&mut self.activity_skills, name);
-            self.skill_use.confirmed(name);
         } else {
-            self.skill_detector_incomplete = true;
+            insert(&mut self.activity_skills, name);
+            if contains(&self.activity_skills, name) {
+                self.skill_use.confirmed(name);
+            }
         }
     }
 
@@ -191,7 +207,7 @@ impl SnapshotAccumulator {
 
     fn invocation(&mut self, id: Option<&str>, name: &str) {
         let name = name.trim().trim_start_matches('/');
-        if !name.is_empty() && name.len() <= 128 && !name.contains(['/', '\\']) {
+        if provider_name(name) {
             self.wait_for_skill(SkillOpenCall {
                 waits_for: if id.is_some() {
                     Wait::Call
@@ -259,8 +275,7 @@ impl SnapshotAccumulator {
                         );
                     }
                 }
-                let mut pieces = texts(content);
-                let text = pieces.next().unwrap_or_default();
+                let text = texts(content).next().unwrap_or_default();
                 let pending = self.skill_use.take_waiting(Wait::NextUser, "").pop();
                 if text.starts_with("<command-")
                     && let Some((_, rest)) =
@@ -315,23 +330,19 @@ impl SnapshotAccumulator {
                     .filter(|a| !a.is_null() && *a != "")
                     .unwrap_or(&item["input"]);
                 if item["name"] == "wait" {
-                    let parsed;
-                    let args = if let Some(raw) = input.as_str() {
-                        parsed = serde_json::from_str::<Value>(raw).unwrap_or_default();
-                        &parsed
-                    } else {
-                        input
-                    };
-                    let cell = &args["cell_id"];
-                    if cell.is_string() || cell.is_number() {
-                        let number;
-                        let key = if let Some(key) = cell.as_str() {
-                            key
-                        } else {
-                            number = cell.to_string();
-                            &number
-                        };
-                        self.skill_use.rebind(Wait::Cell, key, Wait::Call, id);
+                    let parsed = input
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let cell = &parsed.as_ref().unwrap_or(input)["cell_id"];
+                    match cell {
+                        Value::String(key) => {
+                            self.skill_use.rebind(Wait::Cell, key, Wait::Call, id)
+                        }
+                        Value::Number(n) => {
+                            self.skill_use
+                                .rebind(Wait::Cell, &n.to_string(), Wait::Call, id)
+                        }
+                        _ => {}
                     }
                 } else if let Some(raw) = input.as_str() {
                     command::shell(self, id, raw, true);

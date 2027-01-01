@@ -59,10 +59,6 @@ impl SnapshotAccumulator {
         );
         self.activity_changed_file_hashes
             .extend(std::mem::take(&mut other.activity_changed_file_hashes));
-        self.activity_skills
-            .extend(std::mem::take(&mut other.activity_skills));
-        self.provider_skills
-            .extend(std::mem::take(&mut other.provider_skills));
         self.merge_skill_use(other);
         self.tool_usage_truncated |= other.tool_usage_truncated;
         self.add_artifacts(std::mem::take(&mut other.artifacts));
@@ -192,7 +188,7 @@ impl SnapshotAccumulator {
             &self.activity_skills,
             &unsure,
         ) {
-            if named_by_id(name) {
+            if named_by_id(name) || !crate::snapshots::scan::skill_use::provider_name(name) {
                 incomplete = true;
             } else if skills.len() < MAX_ACTIVITY_SKILLS {
                 skills.push(name.clone());
