@@ -372,7 +372,7 @@ impl TailSource for Codex {
                     .transpose()?;
                 // Never initialize a new clock in the middle of a file.
                 let active = if revision >= 3 {
-                    Option::<ActiveClock>::take(d)?.filter(ActiveClock::valid)
+                    <Option<ActiveClock> as Durable>::take(d)?.filter(ActiveClock::valid)
                 } else {
                     None
                 };

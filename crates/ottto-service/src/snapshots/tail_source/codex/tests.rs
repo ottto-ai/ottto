@@ -1149,7 +1149,7 @@ fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
             Ok((
                 Trailer::take(d)?,
                 CountedTrailer::take(d)?,
-                Option::<ActiveClock>::take(d)?,
+                <Option<ActiveClock> as Durable>::take(d)?,
             ))
         },
     )
@@ -1233,7 +1233,7 @@ fn a_staged_head_trailer_writes_no_parent_proof_refusal() {
             (staged.revision >= 2)
                 .then(|| CountedTrailer::take(d))
                 .transpose()?;
-            Option::<ActiveClock>::take(d)?;
+            <Option<ActiveClock> as Durable>::take(d)?;
             Ok(trailer)
         },
     )
@@ -1397,7 +1397,11 @@ fn codex_active_time_needs_the_complete_stream() {
         0,
         event(0, json!({"type":"user_message","message":"earlier"})),
     );
-    for rows in [missing, untimed, mixed, late] {
+    let mut fork = active_rows();
+    fork[0] = json!({"timestamp":at(0),"type":"session_meta","payload":{
+        "id":SESSION,"forked_from_id":"parent"}})
+    .to_string();
+    for rows in [missing, untimed, mixed, late, fork] {
         assert_eq!(
             active_item(parse(&rows).0.finish_view().0.clone()).active_seconds,
             None

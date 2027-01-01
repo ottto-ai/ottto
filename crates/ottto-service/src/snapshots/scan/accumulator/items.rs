@@ -584,8 +584,13 @@ impl SnapshotAccumulator {
                     native_count.is_some()
                         && self.codex_creator_header_id.as_deref()
                             == Some(source_session_id.as_str())
+                        && expected_path_id.as_ref().is_none_or(|id| id == &source_session_id)
                         && !self.codex_creator_evidence_conflicted
                         && self.codex_ordinal_sequence_valid
+                        // A fork needs a proven start for its own stream.
+                        && (!self.codex_is_fork
+                            || self.codex_ordinal_expected.is_some()
+                            || self.codex_legacy_trigger_seen)
                 })
                 .and_then(|clock| clock.seconds()),
             claude_active_seconds: facts.active_seconds,
