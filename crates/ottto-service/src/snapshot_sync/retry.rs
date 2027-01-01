@@ -581,6 +581,15 @@ pub(super) fn with_inplace_retry_test_clock<R>(
 }
 
 pub(super) fn current_rfc3339() -> String {
+    // A fixture that sets the scan clock also gets its scan start from it, so
+    // the age limits compare fixture files with the fixture's own day.
+    #[cfg(test)]
+    if let Some(seconds) = crate::scan_clock::test_utc_seconds() {
+        return OffsetDateTime::from_unix_timestamp(seconds as i64)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+    }
     Command::new("/bin/date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
         .output()
