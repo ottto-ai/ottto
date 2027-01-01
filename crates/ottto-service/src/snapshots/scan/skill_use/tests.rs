@@ -364,7 +364,7 @@ fn overflow_becomes_unsure_immediately() {
             &format!("cat skills/paper-lantern-{i}/SKILL.md"),
         );
     }
-    assert_eq!(acc.skill_use.open.len(), 31);
+    assert_eq!(acc.skill_use.open.len(), 32);
     assert!(acc.skill_use.valid());
     assert_eq!(acc.skill_use.unsure.len(), 33);
     assert!(acc.skill_use.unsure.contains("paper-lantern-32"));
@@ -713,6 +713,7 @@ fn a_cell_keeps_what_its_earlier_results_showed() {
         (CAT, vec!["", ""], false, true, false),
         (CAT, vec![TOP, ""], false, false, false),
         (CAT, vec![TOP, "Another line."], false, true, false),
+        (CAT, vec![TOP, "Another line.", ""], false, true, false),
         ("cat SKILL.md", vec![BODY, ""], true, false, false),
         ("cat SKILL.md", vec!["A line.", ""], false, false, true),
     ] {
@@ -819,6 +820,108 @@ fn a_failed_command_is_no_read_and_text_about_files_is_no_failure() {
         assert_eq!(acc.activity_skills.contains(NAME), opened, "{case}");
         assert_eq!(acc.skill_use.unsure.contains(NAME), unsure, "{case}");
         assert!(!acc.skill_detector_incomplete, "{case}");
+    }
+}
+
+#[test]
+fn only_what_a_result_shows_of_a_skill_counts() {
+    let listed = |range: std::ops::Range<usize>| {
+        let names: Vec<_> = range.map(|i| format!("a{i:02}")).collect();
+        names.join(",")
+    };
+    let denied = "cat: skills/paper-lantern/SKILL.md: Permission denied\n";
+    let demo = "\n---\nname: stone-bridge\ndescription: Demo\n---\nExample.\n";
+    let none: &[&str] = &[];
+    for (command, text, opened, incomplete) in [
+        // Nothing but failures, however long.
+        (
+            format!("cat{}", " skills/paper-lantern/SKILL.md".repeat(32)),
+            format!("Exit code 1\n{}", denied.repeat(32)),
+            none,
+            false,
+        ),
+        (
+            "sed -n '10p' skills/paper-lantern/SKILL.md".into(),
+            "File does not exist? Create it.".into(),
+            &[NAME],
+            false,
+        ),
+        // The failure names the second file, not the one its name ends like.
+        (
+            "cat skills/lantern/SKILL.md skills/paper-lantern/SKILL.md".into(),
+            format!("{}{denied}", "Fold a square.\n".repeat(25)),
+            &["lantern"],
+            false,
+        ),
+        // The definition of a scheduled task is no skill.
+        (
+            "cat skills/*/SKILL.md .claude/scheduled-tasks/stone-bridge/SKILL.md".into(),
+            format!("{BODY}{demo}"),
+            &[NAME],
+            false,
+        ),
+        (
+            "D=.claude/scheduled-tasks/demo/skills/paper-lantern; cat \"$D/SKILL.md\"".into(),
+            "Fold a square.".into(),
+            none,
+            false,
+        ),
+        (
+            "rg --files -g '*SKILL.md' | xargs cat".into(),
+            BODY.into(),
+            &[NAME],
+            false,
+        ),
+        // A rule in the text ends nothing.
+        (
+            CAT.into(),
+            format!("{TOP}\n---\nFold a square.\n"),
+            &[NAME],
+            false,
+        ),
+        // Files that are no skills take no place from one.
+        (
+            format!(
+                "cat packages/app/{{{}}}/SKILL.md skills/paper-lantern/SKILL.md",
+                listed(0..64)
+            ),
+            BODY.into(),
+            &[NAME],
+            false,
+        ),
+        // Searched names leave the one read its place.
+        (
+            format!("rg word skills/{{{}}}/SKILL.md; {CAT}", listed(0..40)),
+            denied.into(),
+            none,
+            false,
+        ),
+        // A quote can belong to the name, which then is unknown.
+        (
+            "cat \"/srv/skills/it's/SKILL.md\"".into(),
+            "Fold a square.".into(),
+            none,
+            true,
+        ),
+    ] {
+        for source in APPS {
+            let acc = run(source, &command, &text);
+            let case = format!("{source:?} {command}");
+            assert_eq!(names(&acc), opened, "{case}");
+            assert!(acc.skill_use.is_empty(), "{case}");
+            assert_eq!(acc.skill_detector_incomplete, incomplete, "{case}");
+        }
+    }
+}
+
+/// The saved page takes back every name that waits.
+#[test]
+fn a_space_that_is_no_space_cannot_spoil_the_saved_page() {
+    for source in APPS {
+        let mut acc = start(source);
+        call(&mut acc, "a", "ls 'skills/paper-lantern\u{a0}'");
+        assert_eq!(acc.skill_use.open[0].name.as_deref(), Some(NAME));
+        assert!(acc.skill_use.valid());
     }
 }
 

@@ -387,7 +387,7 @@ fn a_skill_call_survives_a_restart_and_its_result_retires_the_page() {
     assert_eq!(waiting.revision, old.revision);
     assert_eq!(
         waiting.pages[&page],
-        b"\x08\x01\x00\x01\x00\x01a\x01\x0dpaper-lantern\x00\x01\x01"
+        b"\x08\x01\x00\x01\x00\x01a\x01\x0dpaper-lantern\x00\x01\x01\x00"
     );
     let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
     load::<Claude>(&old, &mut acc).unwrap();

@@ -18,9 +18,10 @@ mod result;
 #[cfg(test)]
 mod tests;
 
-const MAX_OPEN: usize = 32;
+/// Reads that wait for a result, and one place for the command a person typed.
+const MAX_OPEN: usize = 33;
 const MAX_ID: usize = 512;
-/// More than 33 names and 32 calls can take.
+/// More than 33 names and 33 calls can take.
 pub(in crate::snapshots) const MAX_PAGE: usize = 32 * 1024;
 
 #[derive(Clone, Default)]
@@ -69,6 +70,19 @@ enum Shown {
     /// Only the block with the name and the description.
     Top,
     Body,
+}
+
+impl Shown {
+    /// What two results of one read show together.
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, one) | (one, Self::Nothing) => one,
+            (one, same) if one == same => one,
+            (Self::Body, _) | (_, Self::Body) => Self::Body,
+            (Self::Top, Self::Failed) | (Self::Failed, Self::Top) => Self::Top,
+            _ => Self::Unclear,
+        }
+    }
 }
 
 durable_enum!(Wait { 0 => Call, 1 => Cell, 2 => NextUser });
@@ -208,15 +222,12 @@ impl SnapshotAccumulator {
     }
 
     fn wait_for_skill(&mut self, call: SkillOpenCall) {
-        if call
-            .name
-            .as_deref()
-            .is_some_and(crate::key_shapes::holds_key)
-        {
+        // Only a name that the saved page takes back may wait.
+        let kept = |name: &String| provider_name(name) && !crate::key_shapes::holds_key(name);
+        if !call.name.as_ref().is_none_or(kept) {
             self.skill_detector_incomplete = true;
             return;
         }
-        // The last place is for the one command a person typed.
         let room = MAX_OPEN - usize::from(call.waits_for != Wait::NextUser);
         if self.skill_use.open.len() < room
             && (call.waits_for == Wait::NextUser || !call.id.is_empty())

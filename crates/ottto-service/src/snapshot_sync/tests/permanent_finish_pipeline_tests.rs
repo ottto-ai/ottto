@@ -1599,7 +1599,7 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
         let summary = &offered[0]["activity_summary"];
         assert_eq!(
             summary["skills"],
-            serde_json::json!(["weekly-report", "pdf"])
+            serde_json::json!(["pdf", "weekly-report"])
         );
         assert_eq!(
             summary["capability_collection_version"],

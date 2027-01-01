@@ -46,7 +46,9 @@ fn odd_names() -> Vec<String> {
 }
 
 /// The ways a name reaches the evidence of a session.
-const WAYS: [&str; 5] = ["started", "opened", "shown", "pending", "many"];
+const WAYS: [&str; 4] = ["opened", "shown", "pending", "many"];
+/// Fewer names than a session has places for named facts.
+const FEW: usize = 7;
 
 fn said(source: SnapshotSource, text: String) -> Value {
     let at = "2026-10-29T10:00:30Z";
@@ -112,13 +114,19 @@ fn answer(source: SnapshotSource, id: &str, text: &str) -> Value {
     }
 }
 
+/// A command that prints the file, quoted only where a shell needs it.
+fn read(name: &str) -> String {
+    let path = format!("/srv/skills/{name}/SKILL.md");
+    if name.contains(|c: char| c.is_whitespace() || c == '\'') {
+        format!("cat \"{path}\"")
+    } else {
+        format!("cat {path}")
+    }
+}
+
 fn opened(source: SnapshotSource, name: &str) -> Vec<Value> {
     vec![
-        command(
-            source,
-            "read",
-            &format!("cat \"/srv/skills/{name}/SKILL.md\""),
-        ),
+        command(source, "read", &read(name)),
         answer(source, "read", "Fold a square."),
     ]
 }
@@ -127,7 +135,6 @@ fn lines(source: SnapshotSource, way: &str) -> Vec<Value> {
     let names = odd_names();
     let each = |make: &dyn Fn(&str) -> Vec<Value>| names.iter().flat_map(|n| make(n)).collect();
     match way {
-        "started" => each(&|name| started(source, name)),
         "opened" => each(&|name| opened(source, name)),
         "shown" => each(&|name| {
             let block = format!("---\nname: {name}\ndescription: Fold\n---\nGo.\n");
@@ -136,10 +143,7 @@ fn lines(source: SnapshotSource, way: &str) -> Vec<Value> {
                 answer(source, "read", &block),
             ]
         }),
-        "pending" => each(&|name| {
-            let read = format!("cat \"/srv/skills/{name}/SKILL.md\"");
-            vec![command(source, &format!("open-{name}"), &read)]
-        }),
+        "pending" => each(&|name| vec![command(source, &format!("open-{name}"), &read(name))]),
         // More names than an upload takes, of every strength, last ones first.
         _ => (0..60)
             .rev()
@@ -148,11 +152,7 @@ fn lines(source: SnapshotSource, way: &str) -> Vec<Value> {
                 match i % 3 {
                     0 => started(source, &name),
                     1 => opened(source, &name),
-                    _ => vec![command(
-                        source,
-                        &name,
-                        &format!("cat /srv/skills/{name}/SKILL.md"),
-                    )],
+                    _ => vec![command(source, &name, &read(&name))],
                 }
             })
             .collect(),
@@ -160,10 +160,10 @@ fn lines(source: SnapshotSource, way: &str) -> Vec<Value> {
 }
 
 /// The request body of one session, as the service writes it.
-fn body(source: SnapshotSource, way: &str) -> Value {
+fn body(source: SnapshotSource, lines: &[Value]) -> Value {
     let on = mode(true);
     let mut f = Fixture::new(source);
-    f.append(&lines(source, way));
+    f.append(lines);
     f.flip_to(on);
     f.route();
     let walked = f.flip_walk(on.policy, f.attribution_for(on).as_ref());
@@ -171,7 +171,9 @@ fn body(source: SnapshotSource, way: &str) -> Value {
     request.source = source.api_slug().into();
     request.upload_policy = on.policy;
     request.snapshots = walked.scan.snapshots;
-    assert_eq!(request.snapshots.len(), 1, "{source:?} {way}");
+    assert_eq!(request.snapshots.len(), 1, "{source:?}");
+    // The real one holds the scratch folder's name and time.
+    request.snapshots[0].source_file_fingerprint = Some("f".repeat(64));
     serde_json::to_value(request).unwrap()
 }
 
@@ -182,24 +184,32 @@ fn body(source: SnapshotSource, way: &str) -> Value {
 fn odd_skill_names_are_sent_as_the_receiver_takes_them() {
     use base64::Engine;
     use std::io::Write;
+    let names = odd_names();
     let mut bodies = BTreeMap::new();
     for source in SOURCES {
-        for way in WAYS {
+        let mut cases: Vec<_> = WAYS.map(|way| (way.to_owned(), lines(source, way))).into();
+        for (i, few) in names.chunks(FEW).enumerate() {
+            let lines = few.iter().flat_map(|name| started(source, name));
+            cases.push((format!("started-{i}"), lines.collect()));
+        }
+        for (way, lines) in cases {
             let case = format!("{}/{way}", source.api_slug());
-            let body = body(source, way);
-            let skills = body["snapshots"][0]["activity_summary"]["skills"]
+            let body = body(source, &lines);
+            let skills: Vec<&str> = body["snapshots"][0]["activity_summary"]["skills"]
                 .as_array()
-                .unwrap_or_else(|| panic!("{case}: no names"));
-            let skills: Vec<&str> = skills.iter().map(|name| name.as_str().unwrap()).collect();
+                .into_iter()
+                .flatten()
+                .map(|name| name.as_str().unwrap())
+                .collect();
             assert!(
                 skills.is_sorted_by(|a, b| a < b),
                 "{case}: sorted, and no name twice: {skills:?}"
             );
-            assert!(!skills.is_empty() && skills.len() <= 32, "{case}");
+            assert!(skills.len() <= 32, "{case}");
             bodies.insert(case, body);
         }
     }
-    let actual = json!({"names": odd_names(), "bodies": bodies});
+    let actual = json!({"names": names, "bodies": bodies});
     let fixture = include_str!("../fixtures/skill_names_emitted.json");
     if actual != serde_json::from_str::<Value>(fixture).unwrap() {
         // Made on Linux CI only. The compressed text is lossless.
@@ -238,6 +248,7 @@ fn names_alone_neither_read_nor_send_an_unchanged_session() {
             }
         });
         f.send_all(&committed, &sent.scan);
+        drop((committed, sent));
         let posts = f.uploader.posts.len();
         assert_eq!(posts, 1, "{source:?}");
         assert!(skills(&f.uploader.posts[0][0])

@@ -50,29 +50,26 @@ impl SnapshotAccumulator {
                 waiting.push(SkillOpenCall {
                     waits_for: Wait::Cell,
                     id: cell.clone(),
-                    shown: call.shown.max(now),
+                    shown: call.shown.with(now),
                     ..call.clone()
                 });
                 continue;
             }
             let Some(name) = &call.name else {
                 let silent = reply.said == 0 && (reply.nonzero || !reply.failures.is_empty());
-                self.skill_detector_incomplete |= call.shown.max(now) < Shown::Top
+                self.skill_detector_incomplete |= call.shown.with(now) != Shown::Top
                     && call.reads != Read::Mention
                     && !reply.denied
                     && !silent;
                 continue;
             };
-            match (call.shown, now) {
+            match call.shown.with(now) {
                 _ if call.reads == Read::Other => {}
-                (_, Shown::Body) => self.opened(name),
-                (_, Shown::Top | Shown::Failed) | (Shown::Top | Shown::Failed, Shown::Nothing) => {}
-                (Shown::Nothing, Shown::Nothing)
+                Shown::Body | Shown::Text => self.opened(name),
+                Shown::Top | Shown::Failed => {}
+                Shown::Nothing
                     if reply.denied || !matches!(call.reads, Read::Whole | Read::Script) => {}
-                (Shown::Nothing | Shown::Text, Shown::Text) | (Shown::Text, Shown::Nothing) => {
-                    self.opened(name);
-                }
-                _ => self.unsure(name),
+                Shown::Nothing | Shown::Unclear => self.unsure(name),
             }
         }
         self.skill_use.open.extend(waiting);
@@ -105,7 +102,7 @@ impl SkillOpenCall {
     }
 }
 
-/// From this size on a text is not taken for a message about a failure.
+/// From this size on a text with more than failures in it holds none.
 const LONG: usize = 1500;
 /// Text that is more than a message next to a failure.
 const SOME: usize = 300;
@@ -134,25 +131,25 @@ impl<'a> Reply<'a> {
                 .is_match(line)
         };
         let failure = |line: &&str| {
-            pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
+            pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist\.|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
                 .is_match(line)
         };
-        let mut lines = text.split('\n').filter(|line| !line.trim().is_empty());
+        let lines = text.split('\n').filter(|line| !line.trim().is_empty());
         let ran = error
             && (lines.clone().next().is_some_and(|l| exit(&l))
                 || lines.clone().next_back().is_some_and(|l| exit(&l)));
         let short = text.chars().nth(LONG - 1).is_none();
-        let failures: Vec<_> = if short {
-            lines.clone().filter(failure).collect()
-        } else {
-            Vec::new()
-        };
+        let mut failures = Vec::new();
         let mut said = 0;
-        while said < SOME
-            && let Some(line) = lines.next()
-        {
-            if !(short && failure(&line)) && !exit(&line) {
+        for line in lines {
+            if failure(&line) {
+                failures.push(line);
+            } else if !exit(&line) {
                 said += line.chars().take(SOME).count();
+            }
+            if said >= SOME && !short {
+                failures.clear();
+                break;
             }
         }
         let (fronts, more_fronts) = fronts(text, calls);
@@ -179,7 +176,7 @@ impl<'a> Reply<'a> {
         if self
             .failures
             .iter()
-            .any(|line| line.to_lowercase().contains(&file))
+            .any(|line| names_file(&line.to_lowercase(), &file))
         {
             return Shown::Failed;
         }
@@ -207,6 +204,12 @@ impl<'a> Reply<'a> {
             Shown::Text
         }
     }
+}
+
+/// Whether the line holds this path, and not one that only ends like it.
+fn names_file(line: &str, file: &str) -> bool {
+    line.match_indices(file)
+        .any(|(at, _)| !line[..at].ends_with(|c: char| c.is_alphanumeric() || "_.:-".contains(c)))
 }
 
 /// Codex names the cell in the first line of a result that is not the last.
@@ -237,10 +240,8 @@ fn fronts<'a>(text: &'a str, calls: &[SkillOpenCall]) -> (Vec<(&'a str, bool)>, 
             .skip(1)
             .take(39)
             .peekable();
-        if !lines
-            .peek()
-            .is_some_and(|line| pattern!(r"^[a-z_-]+:").is_match(unnumbered(line)))
-        {
+        let key = |line: &str| pattern!(r"^[a-z_-]+:").is_match(unnumbered(line));
+        if !lines.peek().is_some_and(|line| key(line)) {
             continue;
         }
         let mut name = None;
@@ -265,12 +266,17 @@ fn fronts<'a>(text: &'a str, calls: &[SkillOpenCall]) -> (Vec<(&'a str, bool)>, 
             && description
             && (closed || count < 39)
         {
-            let body = lines
-                .take(7)
-                // The next block is no text of this one.
-                .take_while(|line| unnumbered(line).trim_end() != "---")
+            let after: Vec<_> = lines.take(8).collect();
+            // The next block is no text of this one. A rule alone is none.
+            let rule = |line: &str| unnumbered(line).trim_end() == "---";
+            let next = after
+                .windows(2)
+                .position(|pair| rule(pair[0]) && key(pair[1]));
+            let body = after[..next.unwrap_or(after.len()).min(7)]
+                .iter()
                 .any(|line| {
                     !unnumbered(line).is_empty()
+                        && !rule(line)
                         && !["==>", "… ", "[", "Chunk"]
                             .iter()
                             .any(|p| line.starts_with(p))

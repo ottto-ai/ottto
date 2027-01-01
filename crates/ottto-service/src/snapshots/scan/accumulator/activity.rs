@@ -189,7 +189,7 @@ impl SnapshotAccumulator {
             &unsure,
         ) {
             // The server takes only these names. Another one refuses the upload.
-            if named_by_id(name) || bounded_activity_label(name).is_none() {
+            if named_by_id(name) || bounded_activity_label(name).as_ref() != Some(name) {
                 incomplete = true;
             } else if skills.len() < MAX_ACTIVITY_SKILLS {
                 skills.push(name.clone());

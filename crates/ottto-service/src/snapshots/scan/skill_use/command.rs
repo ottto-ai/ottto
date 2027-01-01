@@ -6,11 +6,13 @@ use crate::snapshots::{
     bounded_activity_label, for_each_skill_md_reference, u64_at, SnapshotAccumulator,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Reads {
     named: BTreeMap<String, Read>,
+    /// Files of the same name that are no skills.
+    others: BTreeSet<String>,
     unnamed: Option<Read>,
     first: Option<String>,
     last: Option<String>,
@@ -25,7 +27,11 @@ const MAX_HEREDOCS: usize = 32;
 
 impl Reads {
     fn add(&mut self, name: String, read: Read) {
-        if self.named.len() < MAX_NAMES || self.named.contains_key(&name) {
+        if read == Read::Other {
+            if self.others.len() < MAX_NAMES {
+                self.others.insert(name);
+            }
+        } else if self.named.len() < MAX_NAMES || self.named.contains_key(&name) {
             let entry = self.named.entry(name).or_insert(read);
             *entry = (*entry).max(read);
         } else {
@@ -55,22 +61,24 @@ impl Reads {
     fn register(mut self, acc: &mut SnapshotAccumulator, id: &str, raw: &str) {
         if !raw.contains("SKILL.md") {
             for m in pattern!(r#"skills/([^/\\ \t\r\n"'`;|&()<>]+)"#).captures_iter(raw) {
-                if bounded_activity_label(&m[1]).is_some() {
-                    self.add(m[1].into(), Read::Mention);
+                if let Some(name) = bounded_activity_label(&m[1]) {
+                    self.add(name, Read::Mention);
                 } else {
                     self.unnamed = self.unnamed.max(Some(Read::Mention));
                 }
             }
         }
         // Another file matters only when a read without a name could show it.
-        let unnamed = self.unnamed > Some(Read::Mention);
-        for (name, reads) in self
-            .named
-            .into_iter()
-            .filter(|(_, read)| unnamed || *read != Read::Other)
-            .map(|(n, r)| (Some(n), r))
-            .chain(self.unnamed.map(|read| (None, read)))
-        {
+        if self.unnamed > Some(Read::Mention) {
+            for name in self.others {
+                self.named.entry(name).or_insert(Read::Other);
+            }
+        }
+        let named = self.named.into_iter().map(|(n, r)| (Some(n), r));
+        let mut calls: Vec<_> = named.chain(self.unnamed.map(|read| (None, read))).collect();
+        // The places go to the reads first.
+        calls.sort_by_key(|(_, read)| std::cmp::Reverse(*read));
+        for (name, reads) in calls {
             acc.wait_for_skill(SkillOpenCall {
                 waits_for: Wait::Call,
                 id: kept_id(id),
@@ -118,10 +126,13 @@ pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
 }
 
 /// A space ends a path in a command. In one path it must not turn the last
-/// word of a folder's name into a skill, so that name is then unknown.
+/// word of a folder's name into a skill, so that name is then unknown. The
+/// same goes for a quote that belongs to the name.
 fn without_spaces(path: &str) -> String {
-    path.replace(char::is_whitespace, "?")
+    path.replace(|c: char| c.is_whitespace() || QUOTES.contains(&c), "?")
 }
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
 
 /// A bare name, a skill root or a variable root can denote a skill. A
 /// concrete unrelated folder (for example a task definition) cannot: its name
@@ -130,7 +141,8 @@ fn references(text: &str, mut put: impl FnMut(String, bool)) -> bool {
     let mut unknown = false;
     let quoted = pattern!(r#"(^|[ \t\r\n=(,\[{])(["'`][~./$][^"'`\n;|&]*/SKILL\.md)"#);
     let text = &quoted.replace_all(text, |m: &regex::Captures<'_>| {
-        m[1].to_owned() + &without_spaces(&m[2])
+        let (quote, path) = m[2].split_at(1);
+        format!("{}{quote}{}", &m[1], without_spaces(path))
     });
     for m in pattern!(r#"[^ \t\r\n"'=();|&<>`]*?SKILL\.md"#).find_iter(text) {
         if text[m.end()..].starts_with(|c: char| c.is_alphanumeric() || "_.-".contains(c)) {
@@ -138,19 +150,19 @@ fn references(text: &str, mut put: impl FnMut(String, bool)) -> bool {
         }
         let path = m.as_str();
         let Some(dir) = path.strip_suffix("/SKILL.md") else {
-            unknown |=
-                path == "SKILL.md" || path.ends_with(",SKILL.md") || path.ends_with("{SKILL.md");
+            unknown |= path == "SKILL.md"
+                || [",SKILL.md", "{SKILL.md", "*SKILL.md"]
+                    .iter()
+                    .any(|end| path.ends_with(end));
             continue;
         };
-        if dir.contains("scheduled-tasks/") {
-            continue;
-        }
         let (root, name) = dir.rsplit_once('/').unwrap_or(("", dir));
-        let other = root.bytes().any(|b| b.is_ascii_alphabetic())
-            && !root.contains("skills")
-            && !root.contains(['$', '{', '*'])
-            && !pattern!(r"^r[0-9]+$").is_match(root)
-            && !name.contains(['$', '*', '?']);
+        let other = dir.contains(TASKS)
+            || root.bytes().any(|b| b.is_ascii_alphabetic())
+                && !root.contains("skills")
+                && !root.contains(['$', '{', '*'])
+                && !pattern!(r"^r[0-9]+$").is_match(root)
+                && !name.contains(['$', '*', '?']);
         let mut put = |name| put(name, !other);
         if let Some(parts) =
             pattern!(r"^([A-Za-z0-9_.:-]*)\{([A-Za-z0-9_.,:-]+)\}([A-Za-z0-9_.:-]*)$")
@@ -431,13 +443,15 @@ impl<'a> Stage<'a> {
         } else {
             files.next()?
         };
-        let mut names = Vec::new();
-        let unknown = references(path, |name, skill| names.extend(skill.then_some(name)));
-        if path.ends_with("SKILL.md") && !unknown && names.len() == 1 {
-            names.pop()
-        } else {
-            None
-        }
+        let mut only = None;
+        let mut count = 0;
+        let unknown = references(path, |name, skill| {
+            if skill {
+                only = Some(name);
+                count += 1;
+            }
+        });
+        only.filter(|_| path.ends_with("SKILL.md") && !unknown && count == 1)
     }
 }
 
@@ -480,7 +494,10 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
 /// The longest value of a variable that is written into a path.
 const MAX_VALUE: usize = 2048;
 
-/// Variables of a shell text, and of the text around it.
+const MAX_VARS: usize = 1024;
+
+/// Variables of a shell text, and of the text around it. A variable that is
+/// not kept leaves a read without a name.
 #[derive(Default)]
 struct Scope<'a> {
     vars: BTreeMap<String, String>,
@@ -495,16 +512,22 @@ impl Scope<'_> {
 
     fn set(&mut self, name: String, value: &str) {
         let value = skill_folder(value);
-        if (1..=MAX_VALUE).contains(&value.len()) {
+        if (1..=MAX_VALUE).contains(&value.len())
+            && (self.vars.len() < MAX_VARS || self.vars.contains_key(&name))
+        {
             self.vars.insert(name, value.to_owned());
         }
     }
 }
 
-/// The part of a folder that names the skill.
+/// The definition of a scheduled task is a SKILL.md too, and no skill.
+const TASKS: &str = "scheduled-tasks/";
+
+/// The part of a folder that names the skill, or tells that it holds none.
 fn skill_folder(path: &str) -> &str {
     let path = path.trim_end_matches('/');
-    path.rfind("skills/").map_or(path, |at| &path[at..])
+    let at = path.find(TASKS).or_else(|| path.rfind("skills/"));
+    at.map_or(path, |at| &path[at..])
 }
 
 /// Bindings last only for this shell text. A variable holding file names is
@@ -572,8 +595,9 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
             }
             if !nested
                 && word.ends_with("/SKILL.md")
-                && let Some((start, _)) = word.split_once(char::is_whitespace)
+                && let Some(start) = word.split(char::is_whitespace).next()
                 && start.contains('/')
+                && (start.len() < word.len() || word.contains(QUOTES))
             {
                 *word = without_spaces(word);
             }

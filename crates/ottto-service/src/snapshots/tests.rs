@@ -730,7 +730,7 @@ fn claude_skill_evidence_separates_invocations_from_references() {
     // One spelling per skill, the one its `skill_id` fact hashes: backend
     // admission promotes these names by exact bytes.
     let summary = accumulator.activity_summary().expect("activity summary");
-    assert_eq!(summary.skills, vec!["repo-task-lifecycle", "Review", "pdf"]);
+    assert_eq!(summary.skills, vec!["Review", "pdf", "repo-task-lifecycle"]);
     assert_eq!(
         summary.capability_collection_version.as_deref(),
         Some("agent_capability_usage:v2")
