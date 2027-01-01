@@ -35,7 +35,7 @@ impl SnapshotAccumulator {
             [only] => Cow::Borrowed(only.as_ref()),
             _ => Cow::Owned(pieces.join("\n")),
         };
-        let stopped = |first: &str| first.starts_with("Script failed");
+        let stopped = |first: &str| first.trim_start().starts_with("Script failed");
         let error = error
             || codex
                 && texts(content).next().is_some_and(stopped)
@@ -165,7 +165,7 @@ impl<'a> Reply<'a> {
             errors,
             skill_error,
             said,
-            cut: is_cut(text),
+            cut: pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(text),
             edges: kept_edges(pieces),
         }
     }
@@ -214,11 +214,6 @@ impl<'a> Reply<'a> {
 fn failure(line: &str) -> bool {
     pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist\.[ \t\r]*$|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
         .is_match(line)
-}
-
-/// An app or a program left something out here.
-fn is_cut(text: &str) -> bool {
-    pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(text)
 }
 
 /// Codex names the cell in the first line of a result that is not the last.
@@ -312,13 +307,17 @@ fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
 /// whether that is more than failures and notes about a cut.
 fn has_text(text: &str) -> (bool, bool) {
     let mut lines = text.split('\n').filter(|line| {
-        let bare = unnumbered(line).trim();
+        let bare = unnumbered(line).trim().trim_matches('\u{feff}');
         !bare.is_empty()
             && bare != "---"
             && !pattern!(r"^(?:==> .* <==|\[(?:Showing lines |[0-9]+ more lines )[^\]]*\]|Chunk ID: [0-9A-Za-z_]+)[ \t\r]*$")
                 .is_match(line)
     });
-    let skill = |line| !failure(line) && !is_cut(line);
+    let note = |line| {
+        pattern!(r"^[ \t]*(?:…[0-9]+ tokens truncated…|Warning: truncated output[^\n]*|<persisted-output>|\[output truncated[^\]]*\]?)[ \t\r]*$")
+            .is_match(line)
+    };
+    let skill = |line| !failure(line) && !note(line);
     let Some(first) = lines.next() else {
         return (false, false);
     };

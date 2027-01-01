@@ -365,9 +365,9 @@ impl SnapshotAccumulator {
                 let input = input[usize::from(input[0].is_empty())];
                 if item["name"] != "wait" {
                     command::shell(self, id, input, true);
-                } else if input.len() <= MAX_TEXT
-                    && let Ok(input) = serde_json::from_str::<Value>(input)
-                {
+                } else if input.len() > MAX_TEXT {
+                    self.skill_detector_incomplete = true;
+                } else if let Ok(input) = serde_json::from_str::<Value>(input) {
                     let cell = &input["cell_id"];
                     let cell = cell
                         .as_str()

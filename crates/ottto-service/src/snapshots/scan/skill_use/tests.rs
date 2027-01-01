@@ -269,8 +269,10 @@ fn empty_and_failed_results_follow_the_read_kind() {
     }
     // Codex marks a script that failed in the first line.
     let failed = "Script failed\nWall time 1.0 seconds\nOutput:\nScript error:\nstopped";
-    let acc = run(Codex, CAT, failed);
-    assert!(acc.activity_skills.is_empty() && acc.skill_use.is_empty());
+    for failed in [failed, &format!("\n{failed}")] {
+        let acc = run(Codex, CAT, failed);
+        assert!(acc.activity_skills.is_empty() && acc.skill_use.is_empty());
+    }
     for source in [ClaudeCode, Pi] {
         let mut acc = start(source);
         for cmd in [CAT, "tail skills/paper-lantern/SKILL.md", "cat SKILL.md"] {
@@ -763,6 +765,16 @@ fn a_cell_keeps_what_its_earlier_results_showed() {
 }
 
 #[test]
+fn a_wait_that_is_too_long_marks_the_list() {
+    let mut acc = start(Codex);
+    let input = format!("{}{}", json!({"cell_id":"g1:41"}), " ".repeat(1 << 20));
+    acc.codex_skill_item(
+        &json!({"type":"function_call","name":"wait","call_id":"a","arguments":input}),
+    );
+    assert!(acc.skill_detector_incomplete);
+}
+
+#[test]
 fn only_the_first_line_of_a_result_names_a_running_cell() {
     let acc = cell(CAT, &["Running cell private-project\nFold a square."]);
     assert!(acc.activity_skills.contains(NAME) && acc.skill_use.is_empty());
@@ -998,6 +1010,8 @@ fn a_skill_is_only_called_unused_with_a_proof() {
     let unsure: (Names, Names) = (&[], &[NAME]);
     let both: (Names, Names) = (&[], &[NAME, "stone-bridge"]);
     let none: (Names, Names) = (&[], &[]);
+    let two: (Names, Names) = (&[NAME, "stone-bridge"], &[]);
+    let second: (Names, Names) = (&["stone-bridge"], &[NAME]);
     let open_top = TOP.strip_suffix("---\n").unwrap();
     let more: String = (0..64)
         .map(|i| format!("\n{}", BODY.replace(NAME, &format!("s{i}"))))
@@ -1040,6 +1054,23 @@ fn a_skill_is_only_called_unused_with_a_proof() {
             "cat skills/paper-lantern/SKILL.md skills/stone-bridge/SKILL.md",
             format!("{TOP}cat: skills/stone-bridge/SKILL.md: Permission denied\n"),
             both,
+            false,
+        ),
+        // Text about a cut is text.
+        (
+            "cat skills/*/SKILL.md",
+            format!(
+                "{TOP}Say what 'tokens truncated' means.\n{}",
+                BODY.replace(NAME, "stone-bridge")
+            ),
+            two,
+            false,
+        ),
+        // A byte-order mark is no text.
+        (
+            "cat skills/paper-lantern/SKILL.md skills/stone-bridge/SKILL.md",
+            format!("{TOP}\n\u{feff}{}", BODY.replace(NAME, "stone-bridge")),
+            second,
             false,
         ),
         // Another file of the name, in other letters.
