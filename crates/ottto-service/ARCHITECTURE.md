@@ -396,7 +396,9 @@ to count.
 the optional session member `context_size_counts` covers every billed transcript reply,
 including those earlier than the cache and pause window (60 seconds before the first
 own response). Copies set aside by the money fold are excluded. The list requires
-complete coverage, and busts compare the same billed replies in transcript order.
+complete coverage with unambiguous request IDs and no resolver conflicts. When the
+cache window omits a billed reply, every billed reply must name its model in the
+transcript. Busts compare the same billed replies in transcript order.
 Each reply contributes once at its largest single prompt, with its
 billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
 and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
