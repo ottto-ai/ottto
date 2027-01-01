@@ -83,7 +83,7 @@ pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
 /// concrete unrelated folder (for example a task definition) cannot.
 fn references(text: &str, mut put: impl FnMut(String)) -> bool {
     let mut unknown = false;
-    for m in pattern!(r#"[^\s"'=();|&<>`]*?SKILL\.md"#).find_iter(text) {
+    for m in pattern!(r#"[^ \t\r\n"'=();|&<>`]*?SKILL\.md"#).find_iter(text) {
         if text[m.end()..].starts_with(|c: char| c.is_alphanumeric() || "_.-".contains(c)) {
             continue;
         }
@@ -100,12 +100,14 @@ fn references(text: &str, mut put: impl FnMut(String)) -> bool {
         if root.bytes().any(|b| b.is_ascii_alphabetic())
             && !root.contains("skills")
             && !root.contains(['$', '{', '*'])
-            && !pattern!(r"^r\d+$").is_match(root)
+            && !pattern!(r"^r[0-9]+$").is_match(root)
             && !name.contains(['$', '*', '?'])
         {
             continue;
         }
-        if let Some(parts) = pattern!(r"^([\w.:-]*)\{([\w.,:-]+)\}([\w.:-]*)$").captures(name)
+        if let Some(parts) =
+            pattern!(r"^([A-Za-z0-9_.:-]*)\{([A-Za-z0-9_.,:-]+)\}([A-Za-z0-9_.:-]*)$")
+                .captures(name)
             && (!parts[1].is_empty() || !parts[3].is_empty())
         {
             for word in parts[2].split(',') {
@@ -169,18 +171,18 @@ pub(super) fn shell(acc: &mut SnapshotAccumulator, id: &str, raw: &str, codex: b
         };
         let mut printing = commands.iter().filter(|s| {
             s.trim().contains(char::is_whitespace)
-                && pattern!(r"(^|[;&|\n(]\s*)(cat|sed|head|tail|nl|git|rg|grep|ls|cd|find|awk|jq|python3?|title=|printf|echo|for|wc|bat|test|source|set|gh|S=|bash|scripts/|\./|\.agents/)").is_match(s)
+                && pattern!(r"(^|[;&|\n(][ \t\r\n]*)(cat|sed|head|tail|nl|git|rg|grep|ls|cd|find|awk|jq|python3?|title=|printf|echo|for|wc|bat|test|source|set|gh|S=|bash|scripts/|\./|\.agents/)").is_match(s)
         });
         let single = printing.next().filter(|_| printing.next().is_none());
         let mut dirs = BTreeMap::new();
         if codex {
-            for m in pattern!(r#"([a-zA-Z_]\w*)\s*=\s*["'`]?([^\s"'`;&|()<>]*skills/[\w.-]+)"#)
+            for m in pattern!(r#"([a-zA-Z_][A-Za-z0-9_]*)[ \t\r\n]*=[ \t\r\n]*["'`]?([^ \t\r\n"'`;&|()<>]*skills/[A-Za-z0-9_.-]+)"#)
                 .captures_iter(raw)
             {
                 dirs.insert(m[1].to_owned(), m[2].to_owned());
             }
             for m in
-                pattern!(r#"store\(\s*["'`](\w+)["'`]\s*,\s*["'`]([^\s"'`;&|()<>]*skills/[\w.-]+)"#)
+                pattern!(r#"store\([ \t\r\n]*["'`]([A-Za-z0-9_]+)["'`][ \t\r\n]*,[ \t\r\n]*["'`]([^ \t\r\n"'`;&|()<>]*skills/[A-Za-z0-9_.-]+)"#)
                     .captures_iter(raw)
             {
                 dirs.insert(format!("load:{}", &m[1]), m[2].into());
@@ -203,6 +205,20 @@ enum Kind {
     Shell,
     Write,
     Search,
+}
+
+const SCRIPTS: [&str; 6] = ["python", "node", "ruby", "perl", "deno", "uv"];
+
+/// Programs whose output is known. Any other may be a helper that prints files.
+const KNOWN: &str =
+    "grep rg egrep fgrep ag wc ls find fd stat test echo printf cp mv rm ln mkdir touch diff \
+    cmp git shasum md5 sha256sum du file basename dirname cut sort uniq jq awk sed gh chmod \
+    readlink realpath open code tar zip rsync scp comm tr cd pwd date for done fi";
+
+fn identifier(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with(|c: char| c.is_ascii_digit())
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 struct Stage<'a> {
@@ -234,7 +250,7 @@ impl<'a> Stage<'a> {
                     | "exec"
                     | "builtin"
                     | "elif"
-            ) || pattern!(r"^[A-Za-z_]\w*=").is_match(w)
+            ) || w.split_once('=').is_some_and(|(var, _)| identifier(var))
             {
                 words = &words[1..];
             } else {
@@ -256,34 +272,43 @@ impl<'a> Stage<'a> {
             match program {
                 "cat" | "bat" | "batcat" | "less" | "more" | "head" | "nl" => Kind::Whole,
                 "tail" => Kind::Part,
-                "sed" if pattern!(r"\s-[a-zA-Z]*i\b|--in-place").is_match(&text) => Kind::Write,
+                "sed" if pattern!(r"[ \t\r\n]-[a-zA-Z]*i(?-u:\b)|--in-place").is_match(&text) => {
+                    Kind::Write
+                }
                 "sed"
-                    if pattern!(r"\s-[a-zA-Z]*n").is_match(&text)
-                        && !pattern!(r"\d[,p]|,\s*[/+$]|\$p").is_match(&text) =>
+                    if pattern!(r"[ \t\r\n]-[a-zA-Z]*n").is_match(&text)
+                        && !pattern!(r"[0-9][,p]|,[ \t\r\n]*[/+$]|\$p").is_match(&text) =>
                 {
                     Kind::Search
                 }
-                "sed" if text.contains(" -n") && !pattern!(r"(^|[^\d,])1,|1p").is_match(&text) => {
+                "sed" if text.contains(" -n") && !pattern!(r"(^|[^0-9,])1,|1p").is_match(&text) => {
                     Kind::Part
                 }
                 "sed" => Kind::Whole,
                 "awk" if text.contains("NR") && !text.contains('~') => {
-                    if pattern!(r"NR\s*<").is_match(&text) && !text.contains('>') {
+                    if pattern!(r"NR[ \t\r\n]*<").is_match(&text) && !text.contains('>') {
                         Kind::Whole
                     } else {
                         Kind::Part
                     }
                 }
-                "awk" if pattern!(r"/[^/]+/\s*,\s*/[^/]+/").is_match(&text) => Kind::Part,
-                "git" if text.contains(':') && pattern!(r"\b(show|cat-file)\b").is_match(&text) => {
+                "awk" if pattern!(r"/[^/]+/[ \t\r\n]*,[ \t\r\n]*/[^/]+/").is_match(&text) => {
+                    Kind::Part
+                }
+                "git"
+                    if text.contains(':')
+                        && pattern!(r"(?-u:\b)(show|cat-file)(?-u:\b)").is_match(&text) =>
+                {
                     Kind::Whole
                 }
                 "bash" | "sh" | "zsh" | "ssh" => Kind::Shell,
-                "xargs" if pattern!(r"\b(cat|head|tail|sed|nl)\b").is_match(&text) => Kind::Whole,
-                "find" if pattern!(r"-exec\s+(cat|head|sed|tail|nl)").is_match(&text) => {
+                "xargs" if pattern!(r"(?-u:\b)(cat|head|tail|sed|nl)(?-u:\b)").is_match(&text) => {
                     Kind::Whole
                 }
-                p if pattern!(r"^(python|node|ruby|perl|deno|uv)").is_match(p) => Kind::Script,
+                "find" if pattern!(r"-exec[ \t\r\n]+(cat|head|sed|tail|nl)").is_match(&text) => {
+                    Kind::Whole
+                }
+                p if SCRIPTS.iter().any(|s| p.starts_with(s)) => Kind::Script,
                 _ => Kind::Search,
             }
         };
@@ -318,8 +343,10 @@ impl<'a> Stage<'a> {
     }
 
     fn unknown(&self) -> bool {
-        self.kind == Kind::Search && pattern!(r"^[A-Za-z_][\w-]*$").is_match(self.program)
-            && !pattern!(r"^(grep|rg|egrep|fgrep|ag|wc|ls|find|fd|stat|test|echo|printf|cp|mv|rm|ln|mkdir|touch|diff|cmp|git|shasum|md5|sha256sum|du|file|basename|dirname|cut|sort|uniq|jq|awk|sed|gh|chmod|readlink|realpath|open|code|tar|zip|rsync|scp|comm|tr|cd|pwd|date|for|done|fi)$").is_match(self.program)
+        self.kind == Kind::Search
+            && identifier(&self.program.replace('-', "_"))
+            && !self.program.starts_with('-')
+            && !KNOWN.split(' ').any(|known| known == self.program)
     }
 
     fn quiet(&self) -> bool {
@@ -337,7 +364,7 @@ impl<'a> Stage<'a> {
                 | "source"
                 | "unset"
                 | "title"
-        ) || pattern!(r"^git( -C \S+)? rev-parse").is_match(&self.text)
+        ) || pattern!(r"^git( -C [^ \t\r\n]+)? rev-parse").is_match(&self.text)
     }
 
     fn edge(&self, last: bool) -> Option<String> {
@@ -364,14 +391,15 @@ impl<'a> Stage<'a> {
 }
 
 fn script_read(text: &str) -> bool {
-    pattern!(r"open\(|read_text|readFile").is_match(text)
-        && !pattern!(r#"write_text|writeFile|["']w["']"#).is_match(text)
+    let any = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    any(&["open(", "read_text", "readFile"])
+        && !any(&["write_text", "writeFile", "'w'", "\"w\"", "'w\"", "\"w'"])
 }
 
 fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
     let context = std::iter::once(stage)
         .chain(rest)
-        .any(|s| pattern!(r"\s-[ABC]\s*([3-9]|\d\d)").is_match(&s.text));
+        .any(|s| pattern!(r"[ \t\r\n]-[ABC][ \t\r\n]*([3-9]|[0-9][0-9])").is_match(&s.text));
     if stage.reads() {
         if rest.iter().all(Stage::passes) {
             if stage.kind == Kind::Part || rest.iter().any(|s| matches!(s.program, "tail" | "sed"))
@@ -415,22 +443,22 @@ fn classify(
     let mut folder = None::<String>;
     let mut printed = false;
     if script.contains("<<") {
-        for m in
-            pattern!(r#"(?m)^([^\n]*?)<<-?\s*\\?['"]?(\w+)['"]?[^\n]*\n"#).captures_iter(script)
+        for m in pattern!(r#"(?m)^([^\n]*?)<<-?[ \t\r\n]*\\?['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n"#)
+            .captures_iter(script)
         {
             let rest = &script[m.get(0).unwrap().end()..];
             let body = rest
                 .split_once(&format!("\n{}", &m[2]))
                 .map_or(rest, |(b, _)| b);
-            let read = pattern!(r"python|node|bash|sh\b|ruby|perl").is_match(&m[1])
-                && (script_read(body) || pattern!(r"\bcat\b").is_match(body))
+            let read = pattern!(r"python|node|bash|sh(?-u:\b)|ruby|perl").is_match(&m[1])
+                && (script_read(body) || pattern!(r"(?-u:\b)cat(?-u:\b)").is_match(body))
                 && !body.contains("write_text")
                 && !body.contains("writeFile");
             reads.paths(body, if read { Read::Script } else { Read::Mention });
         }
     }
 
-    let expanded = pattern!(r#"\$\{\s*load\(\s*["'`](\w+)["'`]\s*\)\s*\}/SKILL\.md"#).replace_all(
+    let expanded = pattern!(r#"\$\{[ \t\r\n]*load\([ \t\r\n]*["'`]([A-Za-z0-9_]+)["'`][ \t\r\n]*\)[ \t\r\n]*\}/SKILL\.md"#).replace_all(
         script,
         |m: &regex::Captures<'_>| {
             dirs.get(&format!("load:{}", &m[1]))
@@ -445,7 +473,7 @@ fn classify(
                 *word = format!("{dir}/SKILL.md");
             }
             if word.contains('$') {
-                let named = pattern!(r"\$\{?(\w+)\}?/SKILL\.md").replace_all(
+                let named = pattern!(r"\$\{?([A-Za-z0-9_]+)\}?/SKILL\.md").replace_all(
                     word,
                     |m: &regex::Captures<'_>| {
                         vars.get(&m[1])
@@ -457,7 +485,7 @@ fn classify(
         }
         for word in &pipeline[0] {
             if let Some((var, value)) = word.split_once('=')
-                && pattern!(r"^[A-Za-z_]\w*$").is_match(var)
+                && identifier(var)
             {
                 if (1..=MAX_VALUE).contains(&value.len()) && !value.contains(['(', '`']) {
                     vars.insert(var.into(), value.trim_end_matches('/').into());
@@ -491,7 +519,7 @@ fn classify(
             if list.contains("SKILL.md") {
                 reads.paths(&list, Read::Mention);
                 files.insert(name.clone(), list);
-            } else if list.len() <= MAX_VALUE && pattern!(r"^[\w.: -]+$").is_match(&list) {
+            } else if list.len() <= MAX_VALUE && pattern!(r"^[A-Za-z0-9_.: -]+$").is_match(&list) {
                 let folders = if words.len() == 1 {
                     list
                 } else {
@@ -513,7 +541,7 @@ fn classify(
         }
         for (i, stage) in stages.iter().enumerate() {
             let rest = &stages[i + 1..];
-            for var in pattern!(r"\$\{?(\w+)").captures_iter(&stage.text) {
+            for var in pattern!(r"\$\{?([A-Za-z0-9_]+)").captures_iter(&stage.text) {
                 if let Some(paths) = files.get(&var[1]) {
                     if stage.reads() && rest.iter().all(Stage::passes) {
                         reads.paths(paths, Read::Part);

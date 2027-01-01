@@ -47,7 +47,7 @@ impl SnapshotAccumulator {
             }
             return;
         }
-        let cut = pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated \d+ ").is_match(&text);
+        let cut = pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(&text);
         let edges = kept_edges(&pieces);
         let size = text.chars().take(1500).count();
         let short_error = error && size < 300;
@@ -119,16 +119,17 @@ fn running_cell(content: &Value) -> Option<String> {
             break;
         }
     }
-    if !pattern!(r"(?i)running|yielded").is_match(&prefix) {
+    if !pattern!(r"[Rr]unning|RUNNING|[Yy]ielded").is_match(&prefix) {
         return None;
     }
-    let found = pattern!(r#"(?i)cell(?:_id| id)?["\s:]+([\w-]+)"#).captures(&prefix)?;
+    let found =
+        pattern!(r#"[Cc]ell(?:_id| id| ID)?[" \t\r\n:]+([A-Za-z0-9_-]+)"#).captures(&prefix)?;
     Some(found[1].to_string())
 }
 
 // Read and nl can prefix every line, including a blank line, with its number.
 fn unnumbered(line: &str) -> &str {
-    pattern!(r"^[ \t]*\d+[ \t]*[\t→:|│][ \t]?")
+    pattern!(r"^[ \t]*[0-9]+[ \t]*[\t→:|│][ \t]?")
         .find(line)
         .map_or(line, |m| &line[m.end()..])
 }
@@ -201,8 +202,9 @@ fn kept_edges(pieces: &[Cow<'_, str>]) -> (bool, bool) {
         return (false, false);
     };
     let last = marks.last().unwrap_or(first);
-    let head = pattern!(r"^\s*Warning: truncated output[^\n]*\n(Total output lines[^\n]*\n)?")
-        .replace(&text[..first.start()], "");
+    let head =
+        pattern!(r"^[ \t\r\n]*Warning: truncated output[^\n]*\n(Total output lines[^\n]*\n)?")
+            .replace(&text[..first.start()], "");
     let kept = |s: &str| {
         s.lines()
             .filter(|l| l.trim().chars().nth(30).is_some())
@@ -240,8 +242,10 @@ fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) {
         }
     }
     let raw = text.trim_start();
-    if pattern!(r"^Script (completed|running|failed)[^\n]*\n(Wall time[^\n]*\n)?(Output:)?\s*$")
-        .is_match(raw)
+    if pattern!(
+        r"^Script (completed|running|failed)[^\n]*\n(Wall time[^\n]*\n)?(Output:)?[ \t\r\n]*$"
+    )
+    .is_match(raw)
     {
         return;
     }
@@ -250,7 +254,7 @@ fn codex_texts<'a>(text: &'a str, out: &mut Vec<Cow<'a, str>>) {
     {
         walk(value, out);
     } else if text.contains("\"output\":\"")
-        || pattern!(r#"^(Warning: [^\n]*\n(Total output lines[^\n]*\n)?\s*)?\[["{\[]"#)
+        || pattern!(r#"^(Warning: [^\n]*\n(Total output lines[^\n]*\n)?[ \t\r\n]*)?\[["{\[]"#)
             .is_match(text)
     {
         // A cut can leave the JSON incomplete. Unescape just one level.
