@@ -60,7 +60,9 @@ pub(in crate::snapshots) fn apply_pi_line(value: &Value, accumulator: &mut Snaps
             // Pi user prompts use both legacy top-level `role` and current
             // nested `message.role`. This is the only chance to capture prompt
             // text for a title fallback.
-            accumulator.pi_skill_message(value.get("message").unwrap_or(value));
+            if !accumulator.seen_pi_usage_keys.copied_entry(value) {
+                accumulator.pi_skill_message(value.get("message").unwrap_or(value));
+            }
             let role = pi_message_role(value);
             pi_prompt_content(value, role.as_deref(), accumulator);
             let timestamp = pi_usage_record_timestamp(value);

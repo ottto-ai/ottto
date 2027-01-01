@@ -217,7 +217,7 @@ const MAX_VARS: usize = 32;
 pub(crate) fn shell_output(script: &str, cwd: Option<&Path>) -> ShellOutput {
     let mut state = EvalState::new(cwd);
     let mut segments = Vec::new();
-    eval_script(script, &mut state, &mut segments, 0, None);
+    eval_script(script, &mut state, &mut segments, 0);
     ShellOutput {
         segments,
         uneven: state.naming.uneven,
@@ -741,23 +741,6 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// The words of every stage of a pipeline, before it is folded. A redirect of
-/// the output to a file is a last word `>`.
-pub(crate) type PipelineWords = Vec<Vec<String>>;
-
-/// Callers can tell a range from a search or a count.
-pub(crate) fn shell_pipelines(script: &str) -> Vec<PipelineWords> {
-    let mut pipelines = Vec::new();
-    eval_script(
-        script,
-        &mut EvalState::new(None),
-        &mut Vec::new(),
-        0,
-        Some(&mut pipelines),
-    );
-    pipelines
-}
-
 /// One simple command: its words and redirects.
 #[derive(Debug, Default)]
 struct SimpleCommand {
@@ -773,81 +756,89 @@ impl SimpleCommand {
     }
 }
 
-fn eval_script(
-    script: &str,
-    state: &mut EvalState,
-    out: &mut Vec<ShellSegment>,
-    depth: u8,
-    mut details: Option<&mut Vec<PipelineWords>>,
-) {
+/// Every pipeline of a script, with the token that ends it.
+fn pipelines(script: &str) -> impl Iterator<Item = (Vec<SimpleCommand>, Tok)> {
     let tokens = Lexer {
         src: script,
         pos: 0,
         pending_heredocs: Vec::new(),
     }
     .tokens();
-    let mut pipeline: Vec<SimpleCommand> = vec![SimpleCommand::default()];
+    let end = tokens.len();
+    let mut tokens = tokens.into_iter().chain([Tok::Separator]).enumerate();
+    std::iter::from_fn(move || {
+        let mut pipeline: Vec<SimpleCommand> = vec![SimpleCommand::default()];
+        for (at, token) in tokens.by_ref() {
+            match token {
+                // A line that ends in a pipe goes on in the next one.
+                Tok::Separator
+                    if at < end
+                        && pipeline.len() > 1
+                        && pipeline.last().is_some_and(|c| c.empty()) => {}
+                Tok::Word(word) => pipeline.last_mut().expect("never empty").words.push(word),
+                Tok::Redirect(kind, target) => {
+                    let command = pipeline.last_mut().expect("never empty");
+                    match kind {
+                        Redir::StdoutToFile => command.stdout_to_file = true,
+                        Redir::HereDoc => command.heredoc = true,
+                        Redir::Input => command.inputs.extend(target),
+                        Redir::Other => {}
+                    }
+                }
+                Tok::Pipe => pipeline.push(SimpleCommand::default()),
+                Tok::Separator | Tok::Background | Tok::Or | Tok::Open | Tok::Close => {
+                    return Some((pipeline, token));
+                }
+            }
+        }
+        None
+    })
+}
+
+/// The words of every stage of each pipeline, as written. A redirect of the
+/// output to a file is a last word `>`. Callers can tell a range from a search.
+pub(crate) fn shell_pipelines(script: &str) -> impl Iterator<Item = Vec<Vec<String>>> {
+    pipelines(script)
+        .map(|(stages, _)| {
+            let stages = stages.into_iter().filter(|stage| !stage.empty());
+            stages
+                .map(|stage| {
+                    let written = stage.stdout_to_file.then(|| ">".to_owned());
+                    let words = stage.words.into_iter().chain(stage.inputs);
+                    words.map(|word| word.text).chain(written).collect()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|stages| !stages.is_empty())
+}
+
+fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>, depth: u8) {
     let mut after_or = false;
     let mut groups = Vec::new();
     let mut home = leading_home(script);
-    let end = tokens.len();
-    for (at, token) in tokens.into_iter().chain([Tok::Separator]).enumerate() {
+    for (stages, token) in pipelines(script) {
+        let branch = after_or;
+        after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
+        let before = state.git_dir.clone();
+        eval_pipeline(stages, state, out, depth);
+        let mut open = (branch || state.blocks > 0) && state.git_dir != before;
         match token {
-            // A line that ends in a pipe goes on in the next one.
-            Tok::Separator
-                if at < end && pipeline.len() > 1 && pipeline.last().is_some_and(|c| c.empty()) => {
+            Tok::Open => {
+                state.naming.uneven = true;
+                groups.push(state.git_dir.clone());
             }
-            Tok::Word(word) => pipeline.last_mut().expect("never empty").words.push(word),
-            Tok::Redirect(kind, target) => {
-                let command = pipeline.last_mut().expect("never empty");
-                match kind {
-                    Redir::StdoutToFile => command.stdout_to_file = true,
-                    Redir::HereDoc => command.heredoc = true,
-                    Redir::Input => command.inputs.extend(target),
-                    Redir::Other => {}
-                }
-            }
-            Tok::Pipe => pipeline.push(SimpleCommand::default()),
-            Tok::Separator | Tok::Background | Tok::Or | Tok::Open | Tok::Close => {
-                let stages = std::mem::replace(&mut pipeline, vec![SimpleCommand::default()]);
-                let branch = after_or;
-                after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
-                let before = state.git_dir.clone();
-                if let Some(pipelines) = &mut details {
-                    let words: PipelineWords = stages
-                        .iter()
-                        .filter(|stage| !stage.empty())
-                        .map(|stage| {
-                            let written = stage.stdout_to_file.then(|| ">".to_owned());
-                            let words = stage.words.iter().chain(&stage.inputs);
-                            words.map(|w| w.text.clone()).chain(written).collect()
-                        })
-                        .collect();
-                    if !words.is_empty() {
-                        pipelines.push(words);
-                    }
-                }
-                eval_pipeline(stages, state, out, depth);
-                let mut open = (branch || state.blocks > 0) && state.git_dir != before;
-                match token {
-                    Tok::Open => {
-                        state.naming.uneven = true;
-                        groups.push(state.git_dir.clone());
-                    }
-                    Tok::Close => open |= groups.pop().is_some_and(|dir| dir != state.git_dir),
-                    _ => {}
-                }
-                if open {
-                    state.git_dir = None;
-                }
-                if home.is_some() {
-                    state.home = home.take();
-                }
-                // `cd ~/x && a &` leaves the folder with the job it starts.
-                if token == Tok::Background {
-                    state.home = None;
-                }
-            }
+            Tok::Close => open |= groups.pop().is_some_and(|dir| dir != state.git_dir),
+            _ => {}
+        }
+        if open {
+            state.git_dir = None;
+        }
+        if home.is_some() {
+            state.home = home.take();
+        }
+        // `cd ~/x && a &` leaves the folder with the job it starts.
+        if token == Tok::Background {
+            state.home = None;
         }
         if out.len() >= MAX_SEGMENTS {
             return;
@@ -1419,7 +1410,7 @@ fn eval_words(
                 ..Naming::default()
             };
             let mut segments = Vec::new();
-            eval_script(&script, &mut nested, &mut segments, depth + 1, None);
+            eval_script(&script, &mut nested, &mut segments, depth + 1);
             state.naming.uneven |= nested.naming.uneven;
             return Stage::Nested(segments);
         }

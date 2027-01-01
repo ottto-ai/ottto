@@ -195,6 +195,8 @@ impl SnapshotAccumulator {
                 skills.push(name.clone());
             }
         }
+        // The strongest names are kept, in the order the server hashes them.
+        skills.sort_unstable();
         // Only a session that named every read can support "no skill used".
         let capability_collection_version =
             self.source.emits_capability_collection_version().then(|| {

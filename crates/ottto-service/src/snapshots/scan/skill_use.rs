@@ -19,6 +19,9 @@ mod result;
 mod tests;
 
 const MAX_OPEN: usize = 32;
+const MAX_ID: usize = 512;
+/// More than 33 names and 32 calls can take.
+pub(in crate::snapshots) const MAX_PAGE: usize = 32 * 1024;
 
 #[derive(Clone, Default)]
 pub(in crate::snapshots) struct SkillUse {
@@ -34,6 +37,7 @@ struct SkillOpenCall {
     reads: Read,
     first: bool,
     last: bool,
+    shown: Shown,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,8 @@ enum Wait {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Read {
+    /// A file of the same name that is no skill.
+    Other,
     Mention,
     Script,
     Part,
@@ -52,8 +58,22 @@ enum Read {
     Skill,
 }
 
+/// What the results so far show of one read. A Codex cell can have several.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Shown {
+    #[default]
+    Nothing,
+    Failed,
+    Text,
+    Unclear,
+    /// Only the block with the name and the description.
+    Top,
+    Body,
+}
+
 durable_enum!(Wait { 0 => Call, 1 => Cell, 2 => NextUser });
-durable_enum!(Read { 0 => Whole, 1 => Part, 2 => Script, 3 => Skill, 4 => Mention });
+durable_enum!(Read { 0 => Whole, 1 => Part, 2 => Script, 3 => Skill, 4 => Mention, 5 => Other });
+durable_enum!(Shown { 0 => Nothing, 1 => Failed, 2 => Text, 3 => Unclear, 4 => Top, 5 => Body });
 durable_struct!(SkillOpenCall {
     D waits_for: Wait,
     L id: String,
@@ -61,13 +81,14 @@ durable_struct!(SkillOpenCall {
     D reads: Read,
     N first: bool,
     N last: bool,
+    D shown: Shown,
 });
 durable_struct!(SkillUse {
     N unsure: BTreeSet<String>,
     D open: Vec<SkillOpenCall>,
 });
-crate::heap_layout_bound::no_heap!(true; Wait: Call | Cell | NextUser, Read: Mention | Script | Part | Whole | Skill);
-crate::heap_layout_bound::fields!(SkillOpenCall; waits_for, id, name, reads, first, last);
+crate::heap_layout_bound::no_heap!(true; Wait: Call | Cell | NextUser, Read: Other | Mention | Script | Part | Whole | Skill, Shown: Nothing | Failed | Text | Unclear | Top | Body);
+crate::heap_layout_bound::fields!(SkillOpenCall; waits_for, id, name, reads, first, last, shown);
 crate::heap_layout_bound::fields!(SkillUse; unsure, open);
 
 impl SkillUse {
@@ -76,7 +97,14 @@ impl SkillUse {
     }
 
     pub(in crate::snapshots) fn valid(&self) -> bool {
-        self.open.len() <= MAX_OPEN && self.unsure.len() <= MAX_ACTIVITY_SKILLS + 1
+        let calls = self.open.iter();
+        self.open.len() <= MAX_OPEN
+            && self.unsure.len() <= MAX_ACTIVITY_SKILLS + 1
+            && calls.clone().all(|call| call.id.len() <= MAX_ID)
+            && calls
+                .filter_map(|call| call.name.as_ref())
+                .chain(&self.unsure)
+                .all(|name| provider_name(name))
     }
 
     fn pending_reads(&self) -> impl Iterator<Item = Option<&String>> {
@@ -107,15 +135,6 @@ impl SkillUse {
             .extract_if(.., |c| c.waits_for == wait && c.id == id)
             .collect()
     }
-
-    fn rebind(&mut self, from: Wait, id: &str, to: Wait, next: &str) {
-        for call in &mut self.open {
-            if call.waits_for == from && call.id == id {
-                call.waits_for = to;
-                call.id = next.to_owned();
-            }
-        }
-    }
 }
 
 fn contains(names: &BTreeSet<String>, name: &str) -> bool {
@@ -134,6 +153,12 @@ pub(super) fn provider_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || "_.:-".contains(c))
+}
+
+/// An id too long to keep matches no result: its calls stay uncertain.
+fn kept_id(id: &str) -> String {
+    let id = if id.len() <= MAX_ID { id } else { "" };
+    id.to_owned()
 }
 
 fn texts(content: &Value) -> impl Iterator<Item = &str> {
@@ -171,15 +196,14 @@ impl SnapshotAccumulator {
     }
 
     fn opened(&mut self, name: &str) {
-        if crate::key_shapes::holds_key(name)
-            || crate::snapshots::bounded_activity_label(name).is_none()
-        {
+        let label = crate::snapshots::bounded_activity_label(name);
+        let Some(name) = label.filter(|name| !crate::key_shapes::holds_key(name)) else {
             self.skill_detector_incomplete = true;
-        } else {
-            insert(&mut self.activity_skills, name);
-            if contains(&self.activity_skills, name) {
-                self.skill_use.confirmed(name);
-            }
+            return;
+        };
+        insert(&mut self.activity_skills, &name);
+        if contains(&self.activity_skills, &name) {
+            self.skill_use.confirmed(&name);
         }
     }
 
@@ -192,15 +216,17 @@ impl SnapshotAccumulator {
             self.skill_detector_incomplete = true;
             return;
         }
-        if self.skill_use.open.len() < MAX_OPEN
+        // The last place is for the one command a person typed.
+        let room = MAX_OPEN - usize::from(call.waits_for != Wait::NextUser);
+        if self.skill_use.open.len() < room
             && (call.waits_for == Wait::NextUser || !call.id.is_empty())
         {
             self.skill_use.open.push(call);
         } else if let Some(name) = call.name {
-            if call.reads != Read::Mention && call.waits_for != Wait::NextUser {
+            if call.reads > Read::Mention {
                 self.unsure(&name);
             }
-        } else if call.reads != Read::Mention {
+        } else if call.reads > Read::Mention {
             self.skill_detector_incomplete = true;
         }
     }
@@ -219,11 +245,12 @@ impl SnapshotAccumulator {
             } else {
                 Wait::NextUser
             },
-            id: id.unwrap_or_default().into(),
+            id: kept_id(id.unwrap_or_default()),
             name: provider_name(name).then(|| name.into()),
             reads: Read::Skill,
             first: false,
             last: false,
+            shown: Shown::Nothing,
         });
     }
 
@@ -339,16 +366,15 @@ impl SnapshotAccumulator {
                     let parsed = input
                         .as_str()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let cell = &parsed.as_ref().unwrap_or(input)["cell_id"];
-                    match cell {
-                        Value::String(key) => {
-                            self.skill_use.rebind(Wait::Cell, key, Wait::Call, id)
-                        }
-                        Value::Number(n) => {
-                            self.skill_use
-                                .rebind(Wait::Cell, &n.to_string(), Wait::Call, id)
-                        }
-                        _ => {}
+                    let cell = match &parsed.as_ref().unwrap_or(input)["cell_id"] {
+                        Value::String(key) => key.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => return,
+                    };
+                    for mut call in self.skill_use.take_waiting(Wait::Cell, &cell) {
+                        call.waits_for = Wait::Call;
+                        call.id = kept_id(id);
+                        self.wait_for_skill(call);
                     }
                 } else if let Some(raw) = input.as_str() {
                     command::shell(self, id, raw, true);

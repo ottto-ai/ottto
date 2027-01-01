@@ -252,9 +252,9 @@ fn empty_and_failed_results_follow_the_read_kind() {
             (CAT, "", true),
             ("tail skills/paper-lantern/SKILL.md", "", false),
             (CAT, "Script error: stopped", false),
-            (CAT, "No such file or directory", false),
+            (CAT, "cd: notes: No such file or directory", false),
             (CAT, "paper-lantern/SKILL.md: No such file", false),
-            (CAT, "does not exist", false),
+            (CAT, "fatal: path 'x' does not exist in 'HEAD'", false),
             (CAT, "<persisted-output>", true),
             (CAT, "[output truncated", true),
         ] {
@@ -324,6 +324,8 @@ fn a_printed_transcript_stays_closed() {
         let cmd = "grep skills/paper-lantern/SKILL.md notes";
         for text in [
             json!({"output":transcript}).to_string(),
+            transcript.clone(),
+            format!("{transcript}\n{transcript}"),
             format!("+{}", BODY.replace('\n', "\n+")),
         ] {
             assert!(names(&run(source, cmd, &text)).is_empty());
@@ -362,7 +364,8 @@ fn overflow_becomes_unsure_immediately() {
             &format!("cat skills/paper-lantern-{i}/SKILL.md"),
         );
     }
-    assert_eq!(acc.skill_use.open.len(), 32);
+    assert_eq!(acc.skill_use.open.len(), 31);
+    assert!(acc.skill_use.valid());
     assert_eq!(acc.skill_use.unsure.len(), 33);
     assert!(acc.skill_use.unsure.contains("paper-lantern-32"));
     assert_eq!(names(&acc).len(), 32);
@@ -571,14 +574,24 @@ fn recorded_commands_give_their_recorded_evidence() {
             for source in APPS {
                 // Codex does not mark a failed command.
                 let failed = kind == "missing" && source != Codex;
-                let want = case
-                    .get("missing_unmarked")
-                    .filter(|_| kind == "missing" && !failed)
-                    .unwrap_or(&case[kind]);
+                let want = &case[kind];
                 let mut acc = start(source);
                 call(&mut acc, "a", command);
-                result(&mut acc, "a", text.as_str().unwrap(), failed);
-                let used = acc.provider_skills.iter().chain(&acc.activity_skills);
+                let text = text.as_str().unwrap();
+                let text = match source {
+                    ClaudeCode if failed => format!("Exit code 1\n{text}"),
+                    Pi if failed => format!("{text}\nCommand exited with code 1"),
+                    _ => text.to_owned(),
+                };
+                result(&mut acc, "a", &text, failed);
+                // A command never starts a skill.
+                assert!(acc.provider_skills.is_empty(), "{command}");
+                let sent = names(&acc);
+                let pending = acc.skill_use.unsure.iter();
+                let mut kept: Vec<_> = acc.activity_skills.iter().chain(pending).collect();
+                kept.sort();
+                assert_eq!(sent.iter().collect::<Vec<_>>(), kept, "{command}");
+                let used = acc.activity_skills.iter();
                 let mut got: Vec<String> = used.map(|name| name.to_lowercase()).collect();
                 got.sort();
                 got.dedup();
@@ -664,4 +677,240 @@ fn a_started_skill_with_other_letters_or_a_space_is_never_called_unused() {
             }
         }
     }
+}
+
+/// One Codex cell: its command, then each result. All but the last still run.
+fn cell(command: &str, results: &[&str]) -> SnapshotAccumulator {
+    let mut acc = start(Codex);
+    call(&mut acc, "call-0", command);
+    for (i, text) in results.iter().enumerate() {
+        let state = if i + 1 < results.len() {
+            "running with cell ID g1:41"
+        } else {
+            "completed"
+        };
+        acc.codex_skill_item(
+            &json!({"type":"function_call_output","call_id":format!("call-{i}"),"output":[
+                {"type":"input_text","text":format!("Script {state}\nWall time 1.0 seconds\nOutput:\n")},
+                {"type":"input_text","text":text}
+            ]}),
+        );
+        acc.codex_skill_item(
+            &json!({"type":"function_call","name":"wait","call_id":format!("call-{}", i + 1),
+            "arguments":json!({"cell_id":"g1:41"}).to_string()}),
+        );
+    }
+    acc
+}
+
+#[test]
+fn a_cell_keeps_what_its_earlier_results_showed() {
+    let tail = "tail -5 skills/paper-lantern/SKILL.md";
+    for (command, results, opened, unsure, incomplete) in [
+        (tail, vec!["Fold a square.", ""], true, false, false),
+        (CAT, vec!["Fold a square.", "", ""], true, false, false),
+        (CAT, vec!["", BODY], true, false, false),
+        (CAT, vec!["", ""], false, true, false),
+        (CAT, vec![TOP, ""], false, false, false),
+        (CAT, vec![TOP, "Another line."], false, true, false),
+        ("cat SKILL.md", vec![BODY, ""], true, false, false),
+        ("cat SKILL.md", vec!["A line.", ""], false, false, true),
+    ] {
+        let acc = cell(command, &results);
+        let case = format!("{command} {results:?}");
+        assert_eq!(acc.activity_skills.contains(NAME), opened, "{case}");
+        assert_eq!(acc.skill_use.unsure.contains(NAME), unsure, "{case}");
+        assert_eq!(acc.skill_detector_incomplete, incomplete, "{case}");
+        assert!(acc.skill_use.open.is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn only_the_first_line_of_a_result_names_a_running_cell() {
+    let acc = cell(CAT, &["Running cell private-project\nFold a square."]);
+    assert!(acc.activity_skills.contains(NAME) && acc.skill_use.is_empty());
+}
+
+#[test]
+fn the_names_sent_are_sorted_as_the_server_hashes_them() {
+    let mut acc = start(ClaudeCode);
+    acc.note_provider_skill(Some("stone-bridge".into()));
+    call(&mut acc, "a", CAT);
+    result(&mut acc, "a", "Fold a square.", false);
+    call(&mut acc, "b", "cat skills/Blue-Kite/SKILL.md");
+    assert_eq!(names(&acc), ["Blue-Kite", NAME, "stone-bridge"]);
+}
+
+#[test]
+fn a_quoted_name_is_kept_without_its_spaces() {
+    for source in APPS {
+        let text = "---\nname: \" paper-lantern \"\ndescription: Fold\n---\nStart.\n";
+        let acc = run(source, "cat SKILL.md", text);
+        assert_eq!(names(&acc), [NAME]);
+        assert!(!acc.skill_detector_incomplete);
+    }
+}
+
+#[test]
+fn a_failed_command_is_no_read_and_text_about_files_is_no_failure() {
+    let denied = "cat: skills/paper-lantern/SKILL.md: Permission denied\n";
+    let python = "python3 -c \"print(open('skills/paper-lantern/SKILL.md').read())\"";
+    let failed = |output: &str| json!({"exit_code":1,"output":output}).to_string();
+    let middle = "sed -n '10,12p' skills/paper-lantern/SKILL.md";
+    for (source, command, text, error, opened, unsure) in [
+        (Codex, CAT, failed(denied), false, false, false),
+        (Codex, CAT, failed(""), false, false, false),
+        (Codex, CAT, failed("A line."), false, false, true),
+        (
+            ClaudeCode,
+            python,
+            "Permission denied".into(),
+            true,
+            false,
+            false,
+        ),
+        (Pi, python, "Permission denied".into(), true, false, false),
+        (ClaudeCode, middle, "x".repeat(900), true, false, false),
+        (
+            ClaudeCode,
+            middle,
+            format!("Exit code 1\n{}", "x".repeat(900)),
+            true,
+            true,
+            false,
+        ),
+        (
+            ClaudeCode,
+            CAT,
+            format!("Exit code 1\n{denied}"),
+            true,
+            false,
+            false,
+        ),
+        (
+            Pi,
+            CAT,
+            format!("{denied}\nCommand exited with code 1"),
+            true,
+            false,
+            false,
+        ),
+        (
+            ClaudeCode,
+            middle,
+            "If the file does not exist, create it.".into(),
+            false,
+            true,
+            false,
+        ),
+        (
+            Codex,
+            middle,
+            "If the file does not exist, create it.".into(),
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let mut acc = start(source);
+        call(&mut acc, "a", command);
+        result(&mut acc, "a", &text, error);
+        let case = format!("{source:?} {command} {}", &text[..text.len().min(60)]);
+        assert_eq!(acc.activity_skills.contains(NAME), opened, "{case}");
+        assert_eq!(acc.skill_use.unsure.contains(NAME), unsure, "{case}");
+        assert!(!acc.skill_detector_incomplete, "{case}");
+    }
+}
+
+#[test]
+fn a_file_that_is_no_skill_stays_out_when_another_read_has_no_name() {
+    let text = format!("{BODY}\n---\nname: stone-bridge\ndescription: Demo\n---\nExample.\n");
+    for source in APPS {
+        let command = "cat skills/*/SKILL.md packages/app/stone-bridge/SKILL.md";
+        let acc = run(source, command, &text);
+        assert_eq!(names(&acc), [NAME], "{source:?}");
+        assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+    }
+}
+
+#[test]
+fn a_pi_fork_does_not_use_the_skills_of_its_parent() {
+    let mut acc = start(Pi);
+    apply_pi_line(
+        &json!({"type":"session","id":"child","parentSession":"parent.jsonl",
+            "timestamp":"2026-10-20T10:00:00Z"}),
+        &mut acc,
+    );
+    for (minute, name) in [("09:59", NAME), ("10:01", "stone-bridge")] {
+        apply_pi_line(
+            &json!({"type":"message","timestamp":format!("2026-10-20T{minute}:00Z"),
+                "message":{"role":"user","content":[{"type":"text",
+                "text":format!("<skill name=\"{name}\" location=\"skills/{name}/SKILL.md\">\nFold.")}]}}),
+            &mut acc,
+        );
+    }
+    assert_eq!(names(&acc), ["stone-bridge"]);
+}
+
+/// A short text whose variables would grow without an end.
+#[test]
+fn variables_cannot_make_a_command_grow() {
+    let doubled = format!("X=x; {} {CAT}", "X=$X$X; ".repeat(64));
+    let long = format!(
+        "D={}; {}",
+        "d".repeat(2000),
+        "cat $D/SKILL.md; ".repeat(2000)
+    );
+    let words = "w ".repeat(900);
+    let looped = format!(
+        "for s in {words}; do {} done",
+        "cat skills/$s/SKILL.md; ".repeat(900)
+    );
+    for source in APPS {
+        let acc = run(source, &doubled, "Fold a square.");
+        assert_eq!(names(&acc), [NAME]);
+        for command in [&long, &looped] {
+            let acc = run(source, command, "Fold a square.");
+            assert!(acc.skill_detector_incomplete, "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn one_call_or_result_keeps_a_bounded_number_of_names() {
+    let many: Vec<_> = (0..500).map(|i| format!("s{i}")).collect();
+    let blocks: String = many
+        .iter()
+        .map(|name| format!("---\nname: {name}\ndescription: x\n---\nGo\n"))
+        .collect();
+    for source in APPS {
+        for command in [
+            "cat SKILL.md".to_owned(),
+            format!("cat skills/{{{}}}/SKILL.md", many.join(",")),
+        ] {
+            let acc = run(source, &command, &blocks);
+            assert!(acc.activity_skills.len() <= 33 && acc.skill_detector_incomplete);
+            assert!(acc.skill_use.valid());
+        }
+        let mut acc = start(source);
+        call(&mut acc, &"i".repeat(2000), CAT);
+        assert!(acc.skill_use.open.is_empty() && acc.skill_use.unsure.contains(NAME));
+        acc.skill_use.unsure.insert("n".repeat(129));
+        assert!(!acc.skill_use.valid());
+    }
+}
+
+#[test]
+fn a_typed_command_keeps_its_place_when_all_others_are_taken() {
+    let mut acc = start(ClaudeCode);
+    let files: Vec<_> = (0..40).map(|i| format!("skills/s{i}/SKILL.md")).collect();
+    call(&mut acc, "a", &format!("rg word {}", files.join(" ")));
+    for line in [
+        json!({"type":"user","message":{"role":"user",
+            "content":"<command-name>/paper-lantern</command-name>"}}),
+        json!({"type":"user","isMeta":true,"message":{"role":"user","content":"Instructions"}}),
+    ] {
+        apply_claude_code_line(&line, &mut acc);
+    }
+    assert!(acc.provider_skills.contains(NAME));
 }

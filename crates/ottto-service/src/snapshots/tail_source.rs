@@ -1047,6 +1047,9 @@ impl Fact {
         let (fact, version) = Self::tag(into.source, page, &mut d)?;
         match fact {
             Self::SkillUse => {
+                if d.remaining() > scan::skill_use::MAX_PAGE {
+                    return Err(ReconstructCause::Corrupt);
+                }
                 into.skill_use = scan::skill_use::SkillUse::take(&mut d)?;
                 if !into.skill_use.valid() {
                     return Err(ReconstructCause::Corrupt);

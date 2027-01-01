@@ -1,6 +1,6 @@
 //! Which skills a call can show, and how much evidence its output needs.
 
-use super::{Read, SkillOpenCall, Wait};
+use super::{kept_id, Read, Shown, SkillOpenCall, Wait};
 use crate::composition_kinds::shell::shell_pipelines;
 use crate::snapshots::{
     bounded_activity_label, for_each_skill_md_reference, u64_at, SnapshotAccumulator,
@@ -14,19 +14,42 @@ struct Reads {
     unnamed: Option<Read>,
     first: Option<String>,
     last: Option<String>,
+    written: usize,
 }
+
+/// More names than can wait for a result.
+const MAX_NAMES: usize = 64;
+/// What the variables of one call may add to its text.
+const MAX_WRITTEN: usize = 64 * 1024;
+const MAX_HEREDOCS: usize = 32;
 
 impl Reads {
     fn add(&mut self, name: String, read: Read) {
-        let entry = self.named.entry(name).or_insert(Read::Mention);
-        *entry = (*entry).max(read);
+        if self.named.len() < MAX_NAMES || self.named.contains_key(&name) {
+            let entry = self.named.entry(name).or_insert(read);
+            *entry = (*entry).max(read);
+        } else {
+            self.unnamed = self.unnamed.max(Some(read.max(Read::Mention)));
+        }
     }
 
     fn paths(&mut self, text: &str, read: Read) {
-        let unknown = references(text, |name| self.add(name, read));
+        let unknown = references(text, |name, skill| {
+            self.add(name, if skill { read } else { Read::Other });
+        });
         if unknown && read != Read::Mention {
             self.unnamed = Some(Read::Whole);
         }
+    }
+
+    /// Whether a variable may be written out once more. Without it the call
+    /// has a read that it cannot name.
+    fn write(&mut self, value: &str) -> bool {
+        self.written += value.len();
+        if self.written > MAX_WRITTEN {
+            self.unnamed = Some(Read::Whole);
+        }
+        self.written <= MAX_WRITTEN
     }
 
     fn register(mut self, acc: &mut SnapshotAccumulator, id: &str, raw: &str) {
@@ -39,19 +62,23 @@ impl Reads {
                 }
             }
         }
+        // Another file matters only when a read without a name could show it.
+        let unnamed = self.unnamed > Some(Read::Mention);
         for (name, reads) in self
             .named
             .into_iter()
+            .filter(|(_, read)| unnamed || *read != Read::Other)
             .map(|(n, r)| (Some(n), r))
             .chain(self.unnamed.map(|read| (None, read)))
         {
             acc.wait_for_skill(SkillOpenCall {
                 waits_for: Wait::Call,
-                id: id.into(),
+                id: kept_id(id),
                 first: name.is_some() && self.first == name,
                 last: name.is_some() && self.last == name,
                 name,
                 reads,
+                shown: Shown::Nothing,
             });
         }
     }
@@ -81,7 +108,11 @@ pub(super) fn file(
 
 pub(super) fn attachment(acc: &mut SnapshotAccumulator, path: &str) {
     if path.ends_with("/SKILL.md") {
-        let unknown = references(&without_spaces(path), |name| acc.opened(&name));
+        let unknown = references(&without_spaces(path), |name, skill| {
+            if skill {
+                acc.opened(&name);
+            }
+        });
         acc.skill_detector_incomplete |= unknown;
     }
 }
@@ -93,8 +124,9 @@ fn without_spaces(path: &str) -> String {
 }
 
 /// A bare name, a skill root or a variable root can denote a skill. A
-/// concrete unrelated folder (for example a task definition) cannot.
-fn references(text: &str, mut put: impl FnMut(String)) -> bool {
+/// concrete unrelated folder (for example a task definition) cannot: its name
+/// comes with `false`. Returns whether a skill has no name here.
+fn references(text: &str, mut put: impl FnMut(String, bool)) -> bool {
     let mut unknown = false;
     let quoted = pattern!(r#"(^|[ \t\r\n=(,\[{])(["'`][~./$][^"'`\n;|&]*/SKILL\.md)"#);
     let text = &quoted.replace_all(text, |m: &regex::Captures<'_>| {
@@ -114,25 +146,27 @@ fn references(text: &str, mut put: impl FnMut(String)) -> bool {
             continue;
         }
         let (root, name) = dir.rsplit_once('/').unwrap_or(("", dir));
-        if root.bytes().any(|b| b.is_ascii_alphabetic())
+        let other = root.bytes().any(|b| b.is_ascii_alphabetic())
             && !root.contains("skills")
             && !root.contains(['$', '{', '*'])
             && !pattern!(r"^r[0-9]+$").is_match(root)
-            && !name.contains(['$', '*', '?'])
-        {
-            continue;
-        }
+            && !name.contains(['$', '*', '?']);
+        let mut put = |name| put(name, !other);
         if let Some(parts) =
             pattern!(r"^([A-Za-z0-9_.:-]*)\{([A-Za-z0-9_.,:-]+)\}([A-Za-z0-9_.:-]*)$")
                 .captures(name)
             && (!parts[1].is_empty() || !parts[3].is_empty())
         {
+            if parts[1].len() + parts[3].len() > 96 {
+                unknown |= !other;
+                continue;
+            }
             for word in parts[2].split(',') {
                 let expanded = format!("{}{word}{}/SKILL.md", &parts[1], &parts[3]);
-                unknown |= !for_each_skill_md_reference(&expanded, &mut put);
+                unknown |= !for_each_skill_md_reference(&expanded, &mut put) && !other;
             }
         } else {
-            unknown |= !for_each_skill_md_reference(path, &mut put);
+            unknown |= !for_each_skill_md_reference(path, &mut put) && !other;
         }
     }
     unknown
@@ -191,18 +225,18 @@ pub(super) fn shell(acc: &mut SnapshotAccumulator, id: &str, raw: &str, codex: b
                 && pattern!(r"(^|[;&|\n(][ \t\r\n]*)(cat|sed|head|tail|nl|git|rg|grep|ls|cd|find|awk|jq|python3?|title=|printf|echo|for|wc|bat|test|source|set|gh|S=|bash|scripts/|\./|\.agents/)").is_match(s)
         });
         let single = printing.next().filter(|_| printing.next().is_none());
-        let mut dirs = BTreeMap::new();
+        let mut dirs = Scope::default();
         if codex {
             for m in pattern!(r#"([a-zA-Z_][A-Za-z0-9_]*)[ \t\r\n]*=[ \t\r\n]*["'`]?([^ \t\r\n"'`;&|()<>]*skills/[A-Za-z0-9_.-]+)"#)
                 .captures_iter(raw)
             {
-                dirs.insert(m[1].to_owned(), m[2].to_owned());
+                dirs.set(m[1].to_owned(), &m[2]);
             }
             for m in
                 pattern!(r#"store\([ \t\r\n]*["'`]([A-Za-z0-9_]+)["'`][ \t\r\n]*,[ \t\r\n]*["'`]([^ \t\r\n"'`;&|()<>]*skills/[A-Za-z0-9_.-]+)"#)
                     .captures_iter(raw)
             {
-                dirs.insert(format!("load:{}", &m[1]), m[2].into());
+                dirs.set(format!("load:{}", &m[1]), &m[2]);
             }
         }
         for command in &commands {
@@ -398,7 +432,7 @@ impl<'a> Stage<'a> {
             files.next()?
         };
         let mut names = Vec::new();
-        let unknown = references(path, |name| names.push(name));
+        let unknown = references(path, |name, skill| names.extend(skill.then_some(name)));
         if path.ends_with("SKILL.md") && !unknown && names.len() == 1 {
             names.pop()
         } else {
@@ -446,23 +480,53 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
 /// The longest value of a variable that is written into a path.
 const MAX_VALUE: usize = 2048;
 
+/// Variables of a shell text, and of the text around it.
+#[derive(Default)]
+struct Scope<'a> {
+    vars: BTreeMap<String, String>,
+    outer: Option<&'a Scope<'a>>,
+}
+
+impl Scope<'_> {
+    fn get(&self, name: &str) -> Option<&str> {
+        let outer = || self.outer?.get(name);
+        self.vars.get(name).map(String::as_str).or_else(outer)
+    }
+
+    fn set(&mut self, name: String, value: &str) {
+        let value = skill_folder(value);
+        if (1..=MAX_VALUE).contains(&value.len()) {
+            self.vars.insert(name, value.to_owned());
+        }
+    }
+}
+
+/// The part of a folder that names the skill.
+fn skill_folder(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    path.rfind("skills/").map_or(path, |at| &path[at..])
+}
+
 /// Bindings last only for this shell text. A variable holding file names is
 /// a mention until a program actually prints those files.
-fn classify(
-    script: &str,
-    reads: &mut Reads,
-    dirs: &BTreeMap<String, String>,
-    edges: bool,
-    depth: usize,
-) {
+fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, depth: usize) {
     let mut files = BTreeMap::<String, String>::new();
-    let mut vars = dirs.clone();
+    let mut vars = Scope {
+        outer: Some(dirs),
+        ..Scope::default()
+    };
     let mut folder = None::<String>;
     let mut printed = false;
     if script.contains("<<") {
-        for m in pattern!(r#"(?m)^([^\n]*?)<<-?[ \t\r\n]*\\?['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n"#)
-            .captures_iter(script)
+        for (i, m) in
+            pattern!(r#"(?m)^([^\n]*?)<<-?[ \t\r\n]*\\?['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n"#)
+                .captures_iter(script)
+                .take(MAX_HEREDOCS + 1)
+                .enumerate()
         {
+            if i == MAX_HEREDOCS {
+                reads.unnamed = Some(Read::Whole);
+            }
             let rest = &script[m.get(0).unwrap().end()..];
             let body = rest
                 .split_once(&format!("\n{}", &m[2]))
@@ -479,6 +543,7 @@ fn classify(
         script,
         |m: &regex::Captures<'_>| {
             dirs.get(&format!("load:{}", &m[1]))
+                .filter(|dir| reads.write(dir))
                 .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
         },
     );
@@ -490,6 +555,7 @@ fn classify(
         for word in pipeline.iter_mut().flatten() {
             if let Some(dir) = &folder
                 && matches!(word.as_str(), "SKILL.md" | "./SKILL.md")
+                && reads.write(dir)
             {
                 *word = format!("{dir}/SKILL.md");
             }
@@ -498,6 +564,7 @@ fn classify(
                     word,
                     |m: &regex::Captures<'_>| {
                         vars.get(&m[1])
+                            .filter(|dir| reads.write(dir))
                             .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
                     },
                 );
@@ -515,8 +582,8 @@ fn classify(
             if let Some((var, value)) = word.split_once('=')
                 && identifier(var)
             {
-                if (1..=MAX_VALUE).contains(&value.len()) && !value.contains(['(', '`']) {
-                    vars.insert(var.into(), value.trim_end_matches('/').into());
+                if !value.contains(['(', '`']) {
+                    vars.set(var.into(), value);
                 }
             } else if !matches!(word.as_str(), "export" | "local") {
                 break;
@@ -536,7 +603,7 @@ fn classify(
             folder = head
                 .args
                 .last()
-                .map(|dir| dir.trim_end_matches('/').to_owned())
+                .map(|dir| skill_folder(dir).to_owned())
                 .filter(|dir| dir.contains("skills/"));
         }
         if head.program == "for"
@@ -553,7 +620,7 @@ fn classify(
                 } else {
                     format!("{{{}}}", words.join(","))
                 };
-                vars.insert(name.clone(), folders);
+                vars.set(name.clone(), &folders);
             }
             continue;
         }
@@ -570,7 +637,9 @@ fn classify(
         for (i, stage) in stages.iter().enumerate() {
             let rest = &stages[i + 1..];
             for var in pattern!(r"\$\{?([A-Za-z0-9_]+)").captures_iter(&stage.text) {
-                if let Some(paths) = files.get(&var[1]) {
+                if let Some(paths) = files.get(&var[1])
+                    && reads.write(paths)
+                {
                     if stage.reads() && rest.iter().all(Stage::passes) {
                         reads.paths(paths, Read::Part);
                     } else if matches!(stage.kind, Kind::Shell | Kind::Script) || stage.unknown() {
@@ -596,7 +665,6 @@ fn classify(
                 "find" | "ls" | "fd" | "rg" | "grep" | "printf" | "echo" | "git"
             ) && rest.iter().any(|s| s.program == "xargs" && s.reads())
             {
-                reads.unnamed = Some(Read::Whole);
                 read = Read::Whole;
             }
             reads.paths(&stage.text, read);
