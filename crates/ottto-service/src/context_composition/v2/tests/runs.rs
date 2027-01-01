@@ -124,7 +124,7 @@ fn health_body_has_exactly_the_server_fields() {
             "cpu_seconds": 3,
             "duration_ms": 7000,
             "accounted_bytes": 12345,
-            "collector_version": COLLECTOR_VERSION,
+            "collector_version": ottto_core::compiled_release_version(),
             "scopes_quarantined": 1,
             "files_quarantined": 2,
             "agent_resets": 0,
