@@ -756,8 +756,9 @@ impl SimpleCommand {
     }
 }
 
-/// Every pipeline of a script, with the token that ends it.
-fn pipelines(script: &str) -> impl Iterator<Item = (Vec<SimpleCommand>, Tok)> {
+/// Every pipeline of a script, with the token that ends it. The second value
+/// tells that the script goes on after the last one.
+fn pipelines(script: &str) -> (impl Iterator<Item = (Vec<SimpleCommand>, Tok)>, bool) {
     let tokens = Lexer {
         src: script,
         pos: 0,
@@ -766,7 +767,7 @@ fn pipelines(script: &str) -> impl Iterator<Item = (Vec<SimpleCommand>, Tok)> {
     .tokens();
     let end = tokens.len();
     let mut tokens = tokens.into_iter().chain([Tok::Separator]).enumerate();
-    std::iter::from_fn(move || {
+    let next = move || {
         let mut pipeline: Vec<SimpleCommand> = vec![SimpleCommand::default()];
         for (at, token) in tokens.by_ref() {
             match token {
@@ -792,13 +793,15 @@ fn pipelines(script: &str) -> impl Iterator<Item = (Vec<SimpleCommand>, Tok)> {
             }
         }
         None
-    })
+    };
+    (std::iter::from_fn(next), end == MAX_TOKENS)
 }
 
 /// The words of every stage of each pipeline, as written. A redirect of the
 /// output to a file is a last word `>`. Callers can tell a range from a search.
-pub(crate) fn shell_pipelines(script: &str) -> impl Iterator<Item = Vec<Vec<String>>> {
-    pipelines(script)
+pub(crate) fn shell_pipelines(script: &str) -> (impl Iterator<Item = Vec<Vec<String>>>, bool) {
+    let (pipelines, cut) = pipelines(script);
+    let words = pipelines
         .map(|(stages, _)| {
             let stages = stages.into_iter().filter(|stage| !stage.empty());
             stages
@@ -809,14 +812,15 @@ pub(crate) fn shell_pipelines(script: &str) -> impl Iterator<Item = Vec<Vec<Stri
                 })
                 .collect::<Vec<_>>()
         })
-        .filter(|stages| !stages.is_empty())
+        .filter(|stages| !stages.is_empty());
+    (words, cut)
 }
 
 fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>, depth: u8) {
     let mut after_or = false;
     let mut groups = Vec::new();
     let mut home = leading_home(script);
-    for (stages, token) in pipelines(script) {
+    for (stages, token) in pipelines(script).0 {
         let branch = after_or;
         after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
         let before = state.git_dir.clone();

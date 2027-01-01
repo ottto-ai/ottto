@@ -21,6 +21,9 @@ mod tests;
 /// Reads that wait for a result, and one place for the command a person typed.
 const MAX_OPEN: usize = 33;
 const MAX_ID: usize = 512;
+/// The longest call and the longest result that are looked at. What is longer
+/// can have shown a skill.
+const MAX_TEXT: usize = 1024 * 1024;
 /// More than 33 names and 33 calls can take.
 pub(in crate::snapshots) const MAX_PAGE: usize = 32 * 1024;
 
@@ -50,12 +53,9 @@ enum Wait {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Read {
-    /// A file of the same name that is no skill.
-    Other,
     Mention,
     Script,
-    Part,
-    Whole,
+    File,
     Skill,
 }
 
@@ -64,11 +64,10 @@ enum Read {
 enum Shown {
     #[default]
     Nothing,
-    Failed,
+    /// Only the block with the name and the description, or a failure.
+    NotUsed,
     Text,
     Unclear,
-    /// Only the block with the name and the description.
-    Top,
     Body,
 }
 
@@ -79,15 +78,14 @@ impl Shown {
             (Self::Nothing, one) | (one, Self::Nothing) => one,
             (one, same) if one == same => one,
             (Self::Body, _) | (_, Self::Body) => Self::Body,
-            (Self::Top, Self::Failed) | (Self::Failed, Self::Top) => Self::Top,
             _ => Self::Unclear,
         }
     }
 }
 
 durable_enum!(Wait { 0 => Call, 1 => Cell, 2 => NextUser });
-durable_enum!(Read { 0 => Whole, 1 => Part, 2 => Script, 3 => Skill, 4 => Mention, 5 => Other });
-durable_enum!(Shown { 0 => Nothing, 1 => Failed, 2 => Text, 3 => Unclear, 4 => Top, 5 => Body });
+durable_enum!(Read { 0 => File, 1 => Script, 2 => Skill, 3 => Mention });
+durable_enum!(Shown { 0 => Nothing, 1 => NotUsed, 2 => Text, 3 => Unclear, 4 => Body });
 durable_struct!(SkillOpenCall {
     D waits_for: Wait,
     L id: String,
@@ -101,7 +99,7 @@ durable_struct!(SkillUse {
     N unsure: BTreeSet<String>,
     D open: Vec<SkillOpenCall>,
 });
-crate::heap_layout_bound::no_heap!(true; Wait: Call | Cell | NextUser, Read: Other | Mention | Script | Part | Whole | Skill, Shown: Nothing | Failed | Text | Unclear | Top | Body);
+crate::heap_layout_bound::no_heap!(true; Wait: Call | Cell | NextUser, Read: Mention | Script | File | Skill, Shown: Nothing | NotUsed | Text | Unclear | Body);
 crate::heap_layout_bound::fields!(SkillOpenCall; waits_for, id, name, reads, first, last, shown);
 crate::heap_layout_bound::fields!(SkillUse; unsure, open);
 
@@ -121,10 +119,15 @@ impl SkillUse {
                 .all(|name| provider_name(name))
     }
 
+    /// What can have shown a skill already, or still can.
     fn pending_reads(&self) -> impl Iterator<Item = Option<&String>> {
         self.open
             .iter()
-            .filter(|call| matches!(call.reads, Read::Whole | Read::Part | Read::Script))
+            .filter(|call| match call.reads {
+                Read::Skill => false,
+                Read::Mention => call.shown == Shown::Unclear,
+                Read::File | Read::Script => true,
+            })
             .map(|call| call.name.as_ref())
     }
 
@@ -224,20 +227,13 @@ impl SnapshotAccumulator {
     fn wait_for_skill(&mut self, call: SkillOpenCall) {
         // Only a name that the saved page takes back may wait.
         let kept = |name: &String| provider_name(name) && !crate::key_shapes::holds_key(name);
-        if !call.name.as_ref().is_none_or(kept) {
-            self.skill_detector_incomplete = true;
-            return;
-        }
-        let room = MAX_OPEN - usize::from(call.waits_for != Wait::NextUser);
-        if self.skill_use.open.len() < room
-            && (call.waits_for == Wait::NextUser || !call.id.is_empty())
+        let typed = call.waits_for == Wait::NextUser;
+        if self.skill_use.open.len() < MAX_OPEN - usize::from(!typed)
+            && (typed || !call.id.is_empty())
+            && call.name.as_ref().is_none_or(kept)
         {
             self.skill_use.open.push(call);
-        } else if let Some(name) = call.name {
-            if call.reads > Read::Mention {
-                self.unsure(&name);
-            }
-        } else if call.reads > Read::Mention {
+        } else {
             self.skill_detector_incomplete = true;
         }
     }
@@ -279,7 +275,7 @@ impl SnapshotAccumulator {
                     .as_str()
                     .or_else(|| input["path"].as_str())
                 {
-                    command::file(self, id, path, input, name == "Grep");
+                    command::file(self, id, path, name == "Grep");
                 }
             }
             "Bash" => {
@@ -429,7 +425,6 @@ impl SnapshotAccumulator {
                                 self,
                                 id,
                                 args["path"].as_str().unwrap_or_default(),
-                                args,
                                 false,
                             ),
                             _ => {}

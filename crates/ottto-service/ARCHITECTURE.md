@@ -98,15 +98,20 @@ file-system hint / periodic listing → select file → read new bytes from save
   evidence is read only for the session group a change affects.
 - **Skill use.** Each reducer matches calls to their results. A provider start
   takes precedence over a file read, and a confirmed read takes precedence over
-  an uncertain one. A search or mention needs the file's opening block and
-  instructions in the result. Only pending calls are checked. The head keeps
-  started and opened names and the incomplete marker. Optional session fact 8
-  (version 1) holds up to 33 uncertain names, 32 pending reads and one typed command, with
-  local call or cell ids, read kinds, output edges and what earlier partial
-  results showed. It holds no command or result text. Older heads continue
-  without the page. An older reader holds a file with the page as newer state. At
-  upload a pending read counts as inferred without changing the page. The first eight skill facts and up to 32 names use
-  the strongest spelling of each name, subject to the names policy. The summary
+  an uncertain one. A read counts as "not used" only with a proof: nothing came
+  back but names and descriptions, the app marked the call as failed, or every
+  line is a known failure. Anything else is uncertain. A search or mention needs
+  the file's opening block and instructions in the result. Whatever a limit
+  drops, and a skill read next to another file of its name, marks the list
+  incomplete. A call or result over 1 MB is not looked at and counts as
+  uncertain. The head keeps started and opened names and the incomplete marker.
+  Optional session fact 8 (version 1) holds the uncertain names, up to 32
+  pending calls and one typed command, with call or cell ids, read kinds, output
+  edges and what earlier partial results showed. It holds no command or result
+  text. Older heads continue without the page. An older reader holds a file with
+  the page as newer state. At upload a pending read counts as inferred without
+  changing the page. The first eight skill facts and up to 32 names use the
+  strongest spelling of each name, subject to the names policy. The summary
   lists the names in byte order, as the server hashes them. A name the server
   would refuse is left out and the marker says incomplete: it would cost the
   session its whole upload. New names alone select no read and no upload.

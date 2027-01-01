@@ -1,6 +1,6 @@
 //! Match returned text to the reads that could have produced it.
 
-use super::{texts, Read, Shown, SkillOpenCall, Wait};
+use super::{texts, Read, Shown, SkillOpenCall, Wait, MAX_TEXT};
 use crate::snapshots::SnapshotAccumulator;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -20,7 +20,9 @@ impl SnapshotAccumulator {
         }
         let mut pieces = Vec::new();
         let mut failed = 0;
-        for text in texts(content) {
+        // An empty text takes room too.
+        let small = texts(content).map(|t| t.len() + 64).sum::<usize>() <= MAX_TEXT;
+        for text in texts(content).take_while(|_| small) {
             if codex {
                 failed += codex_texts(text, &mut pieces);
             } else {
@@ -31,66 +33,72 @@ impl SnapshotAccumulator {
             [only] => Cow::Borrowed(only.as_ref()),
             _ => Cow::Owned(pieces.join("\n")),
         };
-        let mut reply = Reply::new(&text, &calls, error);
-        reply.nonzero |= failed > 0 && failed == pieces.len();
-        if reply.cut {
-            reply.edges = kept_edges(&pieces);
-        }
+        let reply = small.then(|| {
+            let mut reply = Reply::new(&text, &calls, error);
+            reply.nonzero |= failed > 0 && failed == pieces.len();
+            if reply.cut {
+                reply.edges = kept_edges(&pieces);
+            }
+            reply
+        });
         let cell = codex.then(|| running_cell(content)).flatten();
         let mut waiting = Vec::new();
         for call in &calls {
-            let now = match &call.name {
-                Some(name) => reply.shows(call, name),
-                None => self.unnamed_skills(call.reads, &calls, &reply),
+            let now = match &reply {
+                None => Shown::Unclear,
+                Some(reply) if call.name.is_some() => reply.shows(call),
+                Some(reply) => self.unnamed_skills(call, &calls, reply),
             };
-            if let Some(cell) = &cell
-                && (now != Shown::Body || call.reads == Read::Other)
+            let shown = call.shown.with(now);
+            let read = call.reads > Read::Mention;
+            if let Some(name) = &call.name
+                && (shown == Shown::Body || shown == Shown::Text && read)
             {
+                self.opened(name);
+            } else if let Some(cell) = &cell {
                 // More may come. What was shown so far stays with the call.
                 waiting.push(SkillOpenCall {
                     waits_for: Wait::Cell,
                     id: cell.clone(),
-                    shown: call.shown.with(now),
+                    shown,
                     ..call.clone()
                 });
-                continue;
-            }
-            let Some(name) = &call.name else {
-                let silent = reply.said == 0 && (reply.nonzero || !reply.failures.is_empty());
-                self.skill_detector_incomplete |= call.shown.with(now) != Shown::Top
-                    && call.reads != Read::Mention
-                    && !reply.denied
-                    && !silent;
-                continue;
-            };
-            match call.shown.with(now) {
-                _ if call.reads == Read::Other => {}
-                Shown::Body | Shown::Text => self.opened(name),
-                Shown::Top | Shown::Failed => {}
-                Shown::Nothing
-                    if reply.denied || !matches!(call.reads, Read::Whole | Read::Script) => {}
-                Shown::Nothing | Shown::Unclear => self.unsure(name),
+            } else if shown == Shown::Unclear
+                || read && matches!(shown, Shown::Nothing | Shown::Text)
+            {
+                match &call.name {
+                    Some(name) => self.unsure(name),
+                    None => self.skill_detector_incomplete = true,
+                }
             }
         }
         self.skill_use.open.extend(waiting);
     }
 
     /// Blocks that no read of this call names belong to its read without one.
-    fn unnamed_skills(&mut self, read: Read, calls: &[SkillOpenCall], reply: &Reply<'_>) -> Shown {
+    fn unnamed_skills(
+        &mut self,
+        read: &SkillOpenCall,
+        calls: &[SkillOpenCall],
+        reply: &Reply<'_>,
+    ) -> Shown {
         let mut shown = Shown::Nothing;
-        for &(name, body) in &reply.fronts {
+        for &(name, body) in &reply.blocks.found {
             if calls.iter().any(|call| call.is(name)) {
                 continue;
             }
-            shown = Shown::Top;
-            if body && read == Read::Mention {
+            shown = shown.with(reply.block(body));
+            if body && read.reads == Read::Mention {
                 // Other files of a folder without a plain name.
                 self.skill_detector_incomplete = true;
             } else if body {
                 self.opened(name);
             }
         }
-        self.skill_detector_incomplete |= reply.more_fronts;
+        self.skill_detector_incomplete |= reply.blocks.more;
+        if shown == Shown::Nothing {
+            shown = reply.shows(read);
+        }
         shown
     }
 }
@@ -102,23 +110,22 @@ impl SkillOpenCall {
     }
 }
 
-/// From this size on a text with more than failures in it holds none.
-const LONG: usize = 1500;
-/// Text that is more than a message next to a failure.
+/// Less text than this next to a failure can be a message about it.
 const SOME: usize = 300;
 /// Blocks looked at for reads without a name.
 const MAX_FRONTS: usize = 64;
 
 /// What one result shows.
 struct Reply<'a> {
-    fronts: Vec<(&'a str, bool)>,
-    more_fronts: bool,
+    blocks: Blocks<'a>,
     /// The call did not run.
     denied: bool,
     /// It ran, and a command in it failed.
     nonzero: bool,
-    failures: Vec<&'a str>,
-    /// Length of the text that is no message about a failure, up to `SOME`.
+    /// A line is a known message about a failure, and one names a skill.
+    errors: bool,
+    skill_error: bool,
+    /// Length of the text that is no such line.
     said: usize,
     cut: bool,
     edges: (bool, bool),
@@ -126,90 +133,78 @@ struct Reply<'a> {
 
 impl<'a> Reply<'a> {
     fn new(text: &'a str, calls: &[SkillOpenCall], error: bool) -> Self {
-        let exit = |line: &&str| {
+        let exit = |line: &str| {
             pattern!(r"^[ \t]*(?:Exit code [0-9]+|Command (?:exited with code [0-9]+|timed out after .*|aborted))[ \t\r]*$")
                 .is_match(line)
         };
-        let failure = |line: &&str| {
+        let failure = |line: &str| {
             pattern!(r#"^(?:.*: (?:No such file(?: or directory)?|Permission denied|Is a directory|Not a directory|Operation not permitted)(?: \(os error [0-9]+\))?[ \t\r"'}\]]*$|[A-Za-z]*Error: .*(?:No such file|[Pp]ermission denied|Is a directory|ENOENT|EACCES|not exist)|(?:ENOENT|EACCES|EISDIR|EPERM|ENOTDIR): |fatal: |File does not exist\.|[^ \t]+: (?:no matches found|permission denied|no such file or directory): |[gm]?awk: )"#)
                 .is_match(line)
         };
         let lines = text.split('\n').filter(|line| !line.trim().is_empty());
         let ran = error
-            && (lines.clone().next().is_some_and(|l| exit(&l))
-                || lines.clone().next_back().is_some_and(|l| exit(&l)));
-        let short = text.chars().nth(LONG - 1).is_none();
-        let mut failures = Vec::new();
-        let mut said = 0;
+            && (lines.clone().next().is_some_and(exit)
+                || lines.clone().next_back().is_some_and(exit));
+        let (mut errors, mut skill_error, mut said) = (false, false, 0);
         for line in lines {
-            if failure(&line) {
-                failures.push(line);
-            } else if !exit(&line) {
-                said += line.chars().take(SOME).count();
-            }
-            if said >= SOME && !short {
-                failures.clear();
-                break;
+            let skill = line.contains("SKILL.md");
+            if (said < SOME || skill) && failure(line) {
+                errors = true;
+                skill_error |= skill;
+            } else if !exit(line) {
+                said += line.len();
             }
         }
-        let (fronts, more_fronts) = fronts(text, calls);
         Self {
-            fronts,
-            more_fronts,
+            blocks: blocks(text, calls),
             denied: error && !ran || text.starts_with("Script error:"),
             nonzero: ran,
-            failures,
+            errors,
+            skill_error,
             said,
             cut: pattern!(r"tokens truncated|Warning: truncated output|<persisted-output>|\[output truncated|truncated [0-9]+ ").is_match(text),
             edges: (false, false),
         }
     }
 
-    fn shows(&self, call: &SkillOpenCall, name: &str) -> Shown {
-        if let Some((_, body)) = self.fronts.iter().find(|(front, _)| call.is(front)) {
-            return if *body { Shown::Body } else { Shown::Top };
+    fn block(&self, body: bool) -> Shown {
+        if body {
+            Shown::Body
+        } else if self.blocks.only {
+            Shown::NotUsed
+        } else {
+            Shown::Unclear
         }
-        if call.reads <= Read::Mention || self.denied {
-            return Shown::Nothing;
-        }
-        let file = format!("{name}/SKILL.md").to_lowercase();
-        if self
-            .failures
-            .iter()
-            .any(|line| names_file(&line.to_lowercase(), &file))
-        {
-            return Shown::Failed;
-        }
-        let vague = self.failures.iter().any(|line| !line.contains("/SKILL.md"));
-        if self.said == 0 {
-            return if vague || self.nonzero && self.failures.is_empty() {
-                Shown::Failed
-            } else {
-                Shown::Nothing
-            };
-        }
-        if self.cut && call.reads != Read::Script {
-            return if edge_visible(call, self.edges) {
+    }
+
+    /// "Not used" needs a proof: nothing came back but names and descriptions,
+    /// the app says that the call failed, or every line is a known failure.
+    fn shows(&self, call: &SkillOpenCall) -> Shown {
+        let mut blocks = self.blocks.found.iter();
+        if let Some(&(_, body)) = blocks.find(|(name, _)| call.is(name)) {
+            self.block(body)
+        } else if self.denied || self.said == 0 && (self.errors || self.nonzero) {
+            Shown::NotUsed
+        } else if self.said == 0 {
+            Shown::Nothing
+        } else if call.reads == Read::Mention {
+            Shown::Text
+        } else if self.cut && call.reads != Read::Script {
+            if edge_visible(call, self.edges) {
                 Shown::Body
             } else {
                 Shown::Unclear
-            };
-        }
-        let only_tops = !self.fronts.is_empty() && self.fronts.iter().all(|(_, body)| !body);
-        if call.reads == Read::Script || (vague || self.nonzero) && self.said < SOME || only_tops {
+            }
+        } else if call.reads == Read::Script
+            || self.skill_error
+            || (self.errors || self.nonzero) && self.said < SOME
+            || self.blocks.only
+        {
             Shown::Unclear
-        } else if call.reads == Read::Part {
-            Shown::Body
         } else {
             Shown::Text
         }
     }
-}
-
-/// Whether the line holds this path, and not one that only ends like it.
-fn names_file(line: &str, file: &str) -> bool {
-    line.match_indices(file)
-        .any(|(at, _)| !line[..at].ends_with(|c: char| c.is_alphanumeric() || "_.:-".contains(c)))
 }
 
 /// Codex names the cell in the first line of a result that is not the last.
@@ -227,29 +222,39 @@ fn unnumbered(line: &str) -> &str {
         .map_or(line, |m| &line[m.end()..])
 }
 
-/// A name and description identify the block. Only nearby text after its
-/// closing line proves the instructions were shown. Names of the calls always
-/// fit. The second value tells that other names did not.
-fn fronts<'a>(text: &'a str, calls: &[SkillOpenCall]) -> (Vec<(&'a str, bool)>, bool) {
+/// The blocks of a result that hold a name and a description.
+struct Blocks<'a> {
+    /// The second value tells that text follows before the next block.
+    found: Vec<(&'a str, bool)>,
+    /// Others did not fit. Names of the calls always do.
+    more: bool,
+    /// There are blocks, and nothing else.
+    only: bool,
+}
+
+fn blocks<'a>(text: &'a str, calls: &[SkillOpenCall]) -> Blocks<'a> {
     let mut found: Vec<(&str, bool)> = Vec::new();
-    let mut more = false;
+    let (mut more, mut other, mut end) = (false, false, 0);
+    let mut last = None;
     for start in pattern!(r"(?m)---[ \t]*$").find_iter(text) {
+        if start.start() < end {
+            continue;
+        }
         let rest = &text[start.end()..];
         let mut lines = rest[..rest.floor_char_boundary(6000)]
             .split('\n')
             .skip(1)
             .take(39)
             .peekable();
-        let key = |line: &str| pattern!(r"^[a-z_-]+:").is_match(unnumbered(line));
-        if !lines.peek().is_some_and(|line| key(line)) {
+        let key = |line: &&str| pattern!(r"^[a-z_-]+:").is_match(unnumbered(line));
+        if !lines.peek().is_some_and(key) {
             continue;
         }
-        let mut name = None;
-        let mut description = false;
-        let mut count = 0;
-        let mut closed = false;
-        for line in &mut lines {
+        let (mut name, mut description, mut closed) = (None, false, false);
+        let (mut count, mut stop) = (0, start.end() + 1);
+        for line in lines {
             count += 1;
+            stop += line.len() + 1;
             let line = unnumbered(line);
             if line.trim_end() == "---" {
                 closed = true;
@@ -262,35 +267,32 @@ fn fronts<'a>(text: &'a str, calls: &[SkillOpenCall]) -> (Vec<(&'a str, bool)>, 
             }
             description |= line.starts_with("description:");
         }
-        if let Some(name) = name
-            && description
-            && (closed || count < 39)
-        {
-            let after: Vec<_> = lines.take(8).collect();
-            // The next block is no text of this one. A rule alone is none.
-            let rule = |line: &str| unnumbered(line).trim_end() == "---";
-            let next = after
-                .windows(2)
-                .position(|pair| rule(pair[0]) && key(pair[1]));
-            let body = after[..next.unwrap_or(after.len()).min(7)]
-                .iter()
-                .any(|line| {
-                    !unnumbered(line).is_empty()
-                        && !rule(line)
-                        && !["==>", "… ", "[", "Chunk"]
-                            .iter()
-                            .any(|p| line.starts_with(p))
-                });
-            if let Some(known) = found.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                known.1 |= body;
-            } else if found.len() < MAX_FRONTS || calls.iter().any(|call| call.is(name)) {
-                found.push((name, body));
-            } else {
-                more = true;
-            }
+        let Some(name) = name.filter(|_| description && (closed || count < 39)) else {
+            continue;
+        };
+        let line = text[..start.start()].rfind('\n').map_or(0, |at| at + 1);
+        let before = has_text(&text[end.min(line)..line]);
+        *last.map_or(&mut other, |at: usize| &mut found[at].1) |= before;
+        end = text.floor_char_boundary(stop);
+        last = found.iter().position(|(n, _)| n.eq_ignore_ascii_case(name));
+        if last.is_none() && (found.len() < MAX_FRONTS || calls.iter().any(|call| call.is(name))) {
+            last = Some(found.len());
+            found.push((name, false));
         }
+        more |= last.is_none();
     }
-    (found, more)
+    *last.map_or(&mut other, |at| &mut found[at].1) |= has_text(&text[end..]);
+    let only = !found.is_empty() && !other && found.iter().all(|(_, body)| !body);
+    Blocks { found, more, only }
+}
+
+/// Whether there is more than blank lines, rules and marks between files.
+fn has_text(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        let bare = unnumbered(line).trim();
+        let mark = ["==>", "… ", "[", "Chunk"];
+        !bare.is_empty() && bare != "---" && !mark.iter().any(|mark| line.starts_with(mark))
+    })
 }
 
 fn edge_visible(call: &SkillOpenCall, (head, tail): (bool, bool)) -> bool {

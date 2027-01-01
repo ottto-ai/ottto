@@ -166,7 +166,19 @@ fn body(source: SnapshotSource, lines: &[Value]) -> Value {
     f.append(lines);
     f.flip_to(on);
     f.route();
-    let walked = f.flip_walk(on.policy, f.attribution_for(on).as_ref());
+    let attribution = f.attribution_for(on);
+    let walked = f.walk_as(on.policy, attribution.as_ref(), |item| {
+        // Claude's usage gets its hours after this step. They come before the
+        // fingerprint here, so that the receiver finds what was counted.
+        if item.usage_buckets.is_empty() {
+            item.usage_buckets.push(SnapshotUsageBucket {
+                bucket_start: "2026-10-29T10:00:00Z".into(),
+                model_usage: item.model_usage.clone(),
+                first_activity_at: Some("2026-10-29T10:00:01Z".into()),
+                last_activity_at: Some("2026-10-29T10:00:01Z".into()),
+            });
+        }
+    });
     let mut request = crate::snapshots::tests::valid_v6_batch_request();
     request.source = source.api_slug().into();
     request.upload_policy = on.policy;
@@ -174,16 +186,6 @@ fn body(source: SnapshotSource, lines: &[Value]) -> Value {
     assert_eq!(request.snapshots.len(), 1, "{source:?}");
     // The real one holds the scratch folder's name and time.
     request.snapshots[0].source_file_fingerprint = Some("f".repeat(64));
-    // Claude's usage gets its hours after this step.
-    let item = &mut request.snapshots[0];
-    if item.usage_buckets.is_empty() {
-        item.usage_buckets.push(SnapshotUsageBucket {
-            bucket_start: "2026-10-29T10:00:00Z".into(),
-            model_usage: item.model_usage.clone(),
-            first_activity_at: Some("2026-10-29T10:00:01Z".into()),
-            last_activity_at: Some("2026-10-29T10:00:01Z".into()),
-        });
-    }
     serde_json::to_value(request).unwrap()
 }
 
@@ -266,6 +268,16 @@ fn names_alone_neither_read_nor_send_an_unchanged_session() {
             .is_none_or(Vec::is_empty));
 
         f.assert_quiet_also_after_a_restart(on);
+        // A new listing finds the file again, now and after a restart.
+        for _ in 0..2 {
+            f.index.traversal = None;
+            let walked = f.flip_walk(on.policy, attribution.as_ref());
+            assert!(f.index.traversal.is_some(), "{source:?}");
+            assert_eq!((walked.modes.0, walked.modes.1), (0, 0), "{source:?}");
+            assert_eq!(walked.bytes, 0, "{source:?}");
+            assert!(walked.scan.snapshots.is_empty(), "{source:?}");
+            f.restart(on);
+        }
         assert_eq!(f.uploader.posts.len(), posts, "{source:?}");
 
         f.rearm_for_read();

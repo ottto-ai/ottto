@@ -250,11 +250,12 @@ fn empty_and_failed_results_follow_the_read_kind() {
     for source in APPS {
         for (cmd, text, unsure) in [
             (CAT, "", true),
-            ("tail skills/paper-lantern/SKILL.md", "", false),
+            ("tail skills/paper-lantern/SKILL.md", "", true),
             (CAT, "Script error: stopped", false),
             (CAT, "cd: notes: No such file or directory", false),
             (CAT, "paper-lantern/SKILL.md: No such file", false),
             (CAT, "fatal: path 'x' does not exist in 'HEAD'", false),
+            (CAT, "fatal: no such path\nA line.", true),
             (CAT, "<persisted-output>", true),
             (CAT, "[output truncated", true),
         ] {
@@ -366,8 +367,7 @@ fn overflow_becomes_unsure_immediately() {
     }
     assert_eq!(acc.skill_use.open.len(), 32);
     assert!(acc.skill_use.valid());
-    assert_eq!(acc.skill_use.unsure.len(), 33);
-    assert!(acc.skill_use.unsure.contains("paper-lantern-32"));
+    assert!(acc.skill_detector_incomplete);
     assert_eq!(names(&acc).len(), 32);
     // A list that does not hold every skill cannot tell "not used".
     let version = acc
@@ -526,7 +526,7 @@ fn a_cut_codex_cell_has_an_edge_only_with_one_command() {
 fn native_file_reads_distinguish_offsets_and_searches() {
     for (tool, offset, text, opened, unsure) in [
         ("Read", 1, "", false, true),
-        ("Read", 5, "", false, false),
+        ("Read", 5, "", false, true),
         ("Read", 5, "Start", true, false),
         ("Grep", 1, "Start", false, false),
         ("Grep", 1, BODY, true, false),
@@ -722,6 +722,22 @@ fn a_cell_keeps_what_its_earlier_results_showed() {
         (CAT, vec![TOP, "Another line.", ""], false, true, false),
         ("cat SKILL.md", vec![BODY, ""], true, false, false),
         ("cat SKILL.md", vec!["A line.", ""], false, false, true),
+        ("cat SKILL.md", vec![TOP, ""], false, false, false),
+        // The text can go on after the block, in the next result.
+        (
+            "cat SKILL.md",
+            vec![TOP, "Fold a square.", ""],
+            false,
+            false,
+            true,
+        ),
+        (
+            "cat skills/paper-lantern/*.md",
+            vec![TOP, "Fold."],
+            false,
+            true,
+            false,
+        ),
     ] {
         let acc = cell(command, &results);
         let case = format!("{command} {results:?}");
@@ -836,6 +852,7 @@ fn only_what_a_result_shows_of_a_skill_counts() {
         names.join(",")
     };
     let denied = "cat: skills/paper-lantern/SKILL.md: Permission denied\n";
+    const DEMO_TOP: &str = "---\nname: stone-bridge\ndescription: Demo\n---\n";
     let demo = "\n---\nname: stone-bridge\ndescription: Demo\n---\nExample.\n";
     let none: &[&str] = &[];
     for (command, text, opened, incomplete) in [
@@ -852,18 +869,31 @@ fn only_what_a_result_shows_of_a_skill_counts() {
             &[NAME],
             false,
         ),
-        // The failure names the second file, not the one its name ends like.
+        // The definition of a scheduled task is no skill. Its text can stand
+        // next to one, and then the list does not tell which was read.
         (
-            "cat skills/lantern/SKILL.md skills/paper-lantern/SKILL.md".into(),
-            format!("{}{denied}", "Fold a square.\n".repeat(25)),
-            &["lantern"],
+            "cat .claude/scheduled-tasks/stone-bridge/SKILL.md".into(),
+            demo.into(),
+            none,
             false,
         ),
-        // The definition of a scheduled task is no skill.
         (
             "cat skills/*/SKILL.md .claude/scheduled-tasks/stone-bridge/SKILL.md".into(),
             format!("{BODY}{demo}"),
+            none,
+            true,
+        ),
+        (
+            format!("{CAT} packages/app/paper-lantern/SKILL.md"),
+            BODY.into(),
             &[NAME],
+            true,
+        ),
+        // Names and descriptions, and nothing else.
+        (
+            "head -4 skills/{paper-lantern,stone-bridge}/SKILL.md".into(),
+            format!("==> skills/paper-lantern/SKILL.md <==\n{TOP}\n==> skills/stone-bridge/SKILL.md <==\n{DEMO_TOP}"),
+            none,
             false,
         ),
         (
@@ -878,10 +908,10 @@ fn only_what_a_result_shows_of_a_skill_counts() {
             &[NAME],
             false,
         ),
-        // A rule in the text ends nothing.
+        // A rule in the text ends nothing, whatever follows it.
         (
             CAT.into(),
-            format!("{TOP}\n---\nFold a square.\n"),
+            format!("{TOP}\n---\nnote: Fold a square.\n"),
             &[NAME],
             false,
         ),
@@ -895,12 +925,26 @@ fn only_what_a_result_shows_of_a_skill_counts() {
             &[NAME],
             false,
         ),
-        // Searched names leave the one read its place.
+        // What takes the last place is dropped, and the list says so.
         (
             format!("rg word skills/{{{}}}/SKILL.md; {CAT}", listed(0..40)),
             denied.into(),
             none,
-            false,
+            true,
+        ),
+        // A call and a result that are too long to look at.
+        (
+            format!("{CAT} {}", " ".repeat(1 << 20)),
+            BODY.into(),
+            none,
+            true,
+        ),
+        // More words than the lexer reads.
+        (
+            format!("{}; {CAT}", "x ".repeat(9000)),
+            BODY.into(),
+            none,
+            true,
         ),
         // A quote can belong to the name, which then is unknown.
         (
@@ -932,13 +976,15 @@ fn a_space_that_is_no_space_cannot_spoil_the_saved_page() {
 }
 
 #[test]
-fn a_file_that_is_no_skill_stays_out_when_another_read_has_no_name() {
-    let text = format!("{BODY}\n---\nname: stone-bridge\ndescription: Demo\n---\nExample.\n");
+fn a_result_that_is_too_long_proves_nothing() {
     for source in APPS {
-        let command = "cat skills/*/SKILL.md packages/app/stone-bridge/SKILL.md";
-        let acc = run(source, command, &text);
-        assert_eq!(names(&acc), [NAME], "{source:?}");
-        assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+        let long = format!("{TOP}{}", " \n".repeat(1 << 19));
+        for (command, unsure) in [(CAT, true), ("cat SKILL.md", false)] {
+            let acc = run(source, command, &long);
+            assert!(acc.activity_skills.is_empty());
+            assert_eq!(acc.skill_use.unsure.contains(NAME), unsure);
+            assert_eq!(acc.skill_detector_incomplete, !unsure);
+        }
     }
 }
 
@@ -1003,7 +1049,7 @@ fn one_call_or_result_keeps_a_bounded_number_of_names() {
         }
         let mut acc = start(source);
         call(&mut acc, &"i".repeat(2000), CAT);
-        assert!(acc.skill_use.open.is_empty() && acc.skill_use.unsure.contains(NAME));
+        assert!(acc.skill_use.open.is_empty() && acc.skill_detector_incomplete);
         acc.skill_use.unsure.insert("n".repeat(129));
         assert!(!acc.skill_use.valid());
     }

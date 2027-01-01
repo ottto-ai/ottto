@@ -1,18 +1,18 @@
 //! Which skills a call can show, and how much evidence its output needs.
 
-use super::{kept_id, Read, Shown, SkillOpenCall, Wait};
+use super::{kept_id, Read, Shown, SkillOpenCall, Wait, MAX_TEXT};
 use crate::composition_kinds::shell::shell_pipelines;
-use crate::snapshots::{
-    bounded_activity_label, for_each_skill_md_reference, u64_at, SnapshotAccumulator,
-};
+use crate::snapshots::{bounded_activity_label, for_each_skill_md_reference, SnapshotAccumulator};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Reads {
     named: BTreeMap<String, Read>,
-    /// Files of the same name that are no skills.
+    /// Files read here that are no skills.
     others: BTreeSet<String>,
+    /// A limit dropped something: the session's list is then incomplete.
+    lost: bool,
     unnamed: Option<Read>,
     first: Option<String>,
     last: Option<String>,
@@ -27,35 +27,33 @@ const MAX_HEREDOCS: usize = 32;
 
 impl Reads {
     fn add(&mut self, name: String, read: Read) {
-        if read == Read::Other {
-            if self.others.len() < MAX_NAMES {
-                self.others.insert(name);
-            }
-        } else if self.named.len() < MAX_NAMES || self.named.contains_key(&name) {
+        if self.named.len() < MAX_NAMES || self.named.contains_key(&name) {
             let entry = self.named.entry(name).or_insert(read);
             *entry = (*entry).max(read);
         } else {
-            self.unnamed = self.unnamed.max(Some(read.max(Read::Mention)));
+            self.lost = true;
         }
     }
 
     fn paths(&mut self, text: &str, read: Read) {
         let unknown = references(text, |name, skill| {
-            self.add(name, if skill { read } else { Read::Other });
+            if skill {
+                self.add(name, read);
+            } else if read > Read::Mention {
+                self.others.insert(name);
+            }
         });
         if unknown && read != Read::Mention {
-            self.unnamed = Some(Read::Whole);
+            self.unnamed = Some(Read::File);
         }
     }
 
-    /// Whether a variable may be written out once more. Without it the call
-    /// has a read that it cannot name.
+    /// Whether a variable may be written out once more.
     fn write(&mut self, value: &str) -> bool {
         self.written += value.len();
-        if self.written > MAX_WRITTEN {
-            self.unnamed = Some(Read::Whole);
-        }
-        self.written <= MAX_WRITTEN
+        let fits = self.written <= MAX_WRITTEN;
+        self.lost |= !fits;
+        fits
     }
 
     fn register(mut self, acc: &mut SnapshotAccumulator, id: &str, raw: &str) {
@@ -68,12 +66,14 @@ impl Reads {
                 }
             }
         }
-        // Another file matters only when a read without a name could show it.
-        if self.unnamed > Some(Read::Mention) {
-            for name in self.others {
-                self.named.entry(name).or_insert(Read::Other);
-            }
+        // A skill and another file of its name can show the same block.
+        let named = |name| self.named.get(name) > Some(&Read::Mention);
+        self.lost |= self.others.iter().any(named);
+        if self.unnamed > Some(Read::Mention) && !self.others.is_empty() {
+            self.lost = true;
+            self.unnamed = None;
         }
+        acc.skill_detector_incomplete |= self.lost;
         let named = self.named.into_iter().map(|(n, r)| (Some(n), r));
         let mut calls: Vec<_> = named.chain(self.unnamed.map(|read| (None, read))).collect();
         // The places go to the reads first.
@@ -92,24 +92,19 @@ impl Reads {
     }
 }
 
-pub(super) fn file(
-    acc: &mut SnapshotAccumulator,
-    id: &str,
-    path: &str,
-    input: &Value,
-    search: bool,
-) {
-    if !path.contains("SKILL.md") && !path.contains("skills/") {
+/// Whether the call can be about a skill, and is not too long to look at.
+fn fits(acc: &mut SnapshotAccumulator, call: &str) -> bool {
+    let skill = call.contains("SKILL.md") || call.contains("skills/");
+    acc.skill_detector_incomplete |= skill && call.len() > MAX_TEXT;
+    skill && call.len() <= MAX_TEXT
+}
+
+pub(super) fn file(acc: &mut SnapshotAccumulator, id: &str, path: &str, search: bool) {
+    if !fits(acc, path) {
         return;
     }
     let mut reads = Reads::default();
-    let read = if search {
-        Read::Mention
-    } else if u64_at(input, &["offset"]).is_some_and(|n| n > 1) {
-        Read::Part
-    } else {
-        Read::Whole
-    };
+    let read = if search { Read::Mention } else { Read::File };
     reads.paths(&without_spaces(path), read);
     reads.register(acc, id, path);
 }
@@ -222,7 +217,7 @@ fn codex_commands(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn shell(acc: &mut SnapshotAccumulator, id: &str, raw: &str, codex: bool) {
-    if !raw.contains("SKILL.md") && !raw.contains("skills/") {
+    if !fits(acc, raw) {
         return;
     }
     let mut reads = Reads::default();
@@ -262,8 +257,7 @@ pub(super) fn shell(acc: &mut SnapshotAccumulator, id: &str, raw: &str, codex: b
 
 #[derive(PartialEq, Eq)]
 enum Kind {
-    Whole,
-    Part,
+    File,
     Script,
     Shell,
     Write,
@@ -333,8 +327,7 @@ impl<'a> Stage<'a> {
             Kind::Write
         } else {
             match program {
-                "cat" | "bat" | "batcat" | "less" | "more" | "head" | "nl" => Kind::Whole,
-                "tail" => Kind::Part,
+                "cat" | "bat" | "batcat" | "less" | "more" | "head" | "tail" | "nl" => Kind::File,
                 "sed" if pattern!(r"[ \t\r\n]-[a-zA-Z]*i(?-u:\b)|--in-place").is_match(&text) => {
                     Kind::Write
                 }
@@ -344,32 +337,25 @@ impl<'a> Stage<'a> {
                 {
                     Kind::Search
                 }
-                "sed" if text.contains(" -n") && !pattern!(r"(^|[^0-9,])1,|1p").is_match(&text) => {
-                    Kind::Part
-                }
-                "sed" => Kind::Whole,
-                "awk" if text.contains("NR") && !text.contains('~') => {
-                    if pattern!(r"NR[ \t\r\n]*<").is_match(&text) && !text.contains('>') {
-                        Kind::Whole
-                    } else {
-                        Kind::Part
-                    }
-                }
-                "awk" if pattern!(r"/[^/]+/[ \t\r\n]*,[ \t\r\n]*/[^/]+/").is_match(&text) => {
-                    Kind::Part
+                "sed" => Kind::File,
+                "awk"
+                    if text.contains("NR") && !text.contains('~')
+                        || pattern!(r"/[^/]+/[ \t\r\n]*,[ \t\r\n]*/[^/]+/").is_match(&text) =>
+                {
+                    Kind::File
                 }
                 "git"
                     if text.contains(':')
                         && pattern!(r"(?-u:\b)(show|cat-file)(?-u:\b)").is_match(&text) =>
                 {
-                    Kind::Whole
+                    Kind::File
                 }
                 "bash" | "sh" | "zsh" | "ssh" => Kind::Shell,
                 "xargs" if pattern!(r"(?-u:\b)(cat|head|tail|sed|nl)(?-u:\b)").is_match(&text) => {
-                    Kind::Whole
+                    Kind::File
                 }
                 "find" if pattern!(r"-exec[ \t\r\n]+(cat|head|sed|tail|nl)").is_match(&text) => {
-                    Kind::Whole
+                    Kind::File
                 }
                 p if SCRIPTS.iter().any(|s| p.starts_with(s)) => Kind::Script,
                 _ => Kind::Search,
@@ -384,7 +370,7 @@ impl<'a> Stage<'a> {
     }
 
     fn reads(&self) -> bool {
-        matches!(self.kind, Kind::Whole | Kind::Part)
+        self.kind == Kind::File
     }
 
     fn passes(&self) -> bool {
@@ -467,11 +453,7 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
         .any(|s| pattern!(r"[ \t\r\n]-[ABC][ \t\r\n]*([3-9]|[0-9][0-9])").is_match(&s.text));
     if stage.reads() {
         if rest.iter().all(Stage::passes) {
-            if stage.kind == Kind::Part || rest.iter().any(|s| matches!(s.program, "tail" | "sed"))
-            {
-                return Read::Part;
-            }
-            return Read::Whole;
+            return Read::File;
         }
         let filter = rest.iter().any(|s| {
             matches!(
@@ -491,13 +473,7 @@ fn verdict(stage: &Stage<'_>, rest: &[Stage<'_>], first: bool) -> Read {
     Read::Mention
 }
 
-/// The longest value of a variable that is written into a path.
-const MAX_VALUE: usize = 2048;
-
-const MAX_VARS: usize = 1024;
-
-/// Variables of a shell text, and of the text around it. A variable that is
-/// not kept leaves a read without a name.
+/// Variables of a shell text, and of the text around it.
 #[derive(Default)]
 struct Scope<'a> {
     vars: BTreeMap<String, String>,
@@ -512,9 +488,7 @@ impl Scope<'_> {
 
     fn set(&mut self, name: String, value: &str) {
         let value = skill_folder(value);
-        if (1..=MAX_VALUE).contains(&value.len())
-            && (self.vars.len() < MAX_VARS || self.vars.contains_key(&name))
-        {
+        if !value.is_empty() {
             self.vars.insert(name, value.to_owned());
         }
     }
@@ -548,7 +522,7 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
                 .enumerate()
         {
             if i == MAX_HEREDOCS {
-                reads.unnamed = Some(Read::Whole);
+                reads.lost = true;
             }
             let rest = &script[m.get(0).unwrap().end()..];
             let body = rest
@@ -570,7 +544,9 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
                 .map_or_else(|| m[0].to_owned(), |d| format!("{d}/SKILL.md"))
         },
     );
-    for mut pipeline in shell_pipelines(&expanded) {
+    let (pipelines, cut) = shell_pipelines(&expanded);
+    reads.lost |= cut;
+    for mut pipeline in pipelines {
         let nested = pipeline.iter().flatten().any(|word| {
             let program = word.rsplit('/').next().unwrap_or_default();
             matches!(program, "bash" | "sh" | "zsh" | "ssh")
@@ -638,7 +614,7 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
             if list.contains("SKILL.md") {
                 reads.paths(&list, Read::Mention);
                 files.insert(name.clone(), list);
-            } else if list.len() <= MAX_VALUE && pattern!(r"^[A-Za-z0-9_.: -]+$").is_match(&list) {
+            } else if pattern!(r"^[A-Za-z0-9_.: -]+$").is_match(&list) {
                 let folders = if words.len() == 1 {
                     list
                 } else {
@@ -665,7 +641,7 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
                     && reads.write(paths)
                 {
                     if stage.reads() && rest.iter().all(Stage::passes) {
-                        reads.paths(paths, Read::Part);
+                        reads.paths(paths, Read::File);
                     } else if matches!(stage.kind, Kind::Shell | Kind::Script) || stage.unknown() {
                         reads.paths(paths, Read::Script);
                     }
@@ -689,7 +665,7 @@ fn classify(script: &str, reads: &mut Reads, dirs: &Scope<'_>, edges: bool, dept
                 "find" | "ls" | "fd" | "rg" | "grep" | "printf" | "echo" | "git"
             ) && rest.iter().any(|s| s.program == "xargs" && s.reads())
             {
-                read = Read::Whole;
+                read = Read::File;
             }
             reads.paths(&stage.text, read);
             break;
