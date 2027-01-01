@@ -1130,12 +1130,15 @@ class RunnerClockTests(unittest.TestCase):
     HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
     AT, REAL = 1_000, 9_000
 
-    def run_clock(self, body=lambda: None, env=HOSTED, platform="linux", sets=True, fail=None):
+    def run_clock(self, body=lambda: None, env=HOSTED, platform="linux", sets=True, fail=None,
+                  on_restore=lambda: None):
         """Run `body` inside the clock on a fake machine; record its commands."""
         self.wall, self.mono, self.calls, self.log = self.REAL, 50, [], ""
 
         def command(args, **_kwargs):
             self.calls.append(args[1:])
+            if args[1] == "date" and args[-1] != f"@{self.AT}":
+                on_restore()
             if args[1:] == fail:
                 raise RuntimeError("command failed")
             if args[1] == "date" and sets:
@@ -1196,6 +1199,38 @@ class RunnerClockTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "after the run"):
             self.run_clock(moved)
         self.assert_restored()
+
+    def test_a_restore_that_fails_still_starts_time_sync_and_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "command failed"):
+            self.run_clock(fail=["date", "-u", "-s", f"@{self.REAL}"])
+        self.assertEqual(self.calls[-1], ["systemctl", "start", "chrony"])
+
+        def moved_back():
+            self.mono += 100
+
+        with self.assertRaisesRegex(RuntimeError, "after the restore"):
+            self.run_clock(on_restore=moved_back)
+
+    def test_a_second_cancel_does_not_interrupt_the_restore(self):
+        self.run_clock(self.work, on_restore=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self.assert_restored()
+
+    def test_each_arm_runs_inside_the_clock_at_the_given_date(self):
+        events = []
+
+        @contextlib.contextmanager
+        def clock(arm, seconds):
+            events.append((arm, seconds))
+            yield
+            events.append("restored")
+
+        with mock.patch.object(money_equivalence, "runner_clock", clock), \
+                mock.patch.object(money_equivalence.subprocess, "run",
+                                  lambda args, **_kwargs: events.append(args[0])):
+            for arm in ("base", "head"):
+                money_equivalence.run_arm(arm, f"{arm}-tests", Path("."), {}, self.AT)
+        self.assertEqual(events, [("base", self.AT), "base-tests", "restored",
+                                  ("head", self.AT), "head-tests", "restored"])
 
     def test_an_error_or_a_cancel_restores_the_clock_and_the_handlers(self):
         numbers = (signal.SIGINT, signal.SIGTERM)

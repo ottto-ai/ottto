@@ -22,7 +22,7 @@ def output(args):
     return subprocess.check_output(args, text=True).strip()
 
 
-CLOCK_TOLERANCE_SECONDS = 30
+CLOCK_TOLERANCE_SECONDS = 5
 
 
 def require_hosted_runner():
@@ -48,33 +48,45 @@ def runner_clock(arm, seconds):
     signals = (signal.SIGINT, signal.SIGTERM)
     handlers = {number: signal.signal(number, cancelled) for number in signals}
     real, started = time.time(), time.monotonic()
+
+    def require_clock(expected, since, when):
+        drift = time.time() - expected - (time.monotonic() - since)
+        if abs(drift) > CLOCK_TOLERANCE_SECONDS:
+            raise RuntimeError(f"{arm}: the runner clock is {drift:.0f} s off {when}")
+
     try:
         # Time sync would undo the date. A failure here stops the comparison.
         command(["sudo", "systemctl", "stop", "chrony"])
         command(["sudo", "date", "-u", "-s", f"@{seconds}"], stdout=subprocess.DEVNULL)
         set_at = time.monotonic()
-
-        def require_clock(when):
-            drift = time.time() - seconds - (time.monotonic() - set_at)
-            if abs(drift) > CLOCK_TOLERANCE_SECONDS:
-                raise RuntimeError(f"{arm}: the runner clock is {drift:.0f} s off {when}")
-
-        require_clock("before the run")
+        require_clock(seconds, set_at, "before the run")
         print(f"MONEY_EQUIVALENCE_CLOCK {arm} "
               + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds)), flush=True)
         yield
-        require_clock("after the run")
+        require_clock(seconds, set_at, "after the run")
     finally:
         # A second cancel must not interrupt the restore.
         for number in signals:
             signal.signal(number, signal.SIG_IGN)
         try:
-            now = int(real + time.monotonic() - started)
-            command(["sudo", "date", "-u", "-s", f"@{now}"], stdout=subprocess.DEVNULL)
-            command(["sudo", "systemctl", "start", "chrony"])
+            try:
+                now = int(real + time.monotonic() - started)
+                command(["sudo", "date", "-u", "-s", f"@{now}"], stdout=subprocess.DEVNULL)
+            finally:
+                # Time sync also corrects a date the line above could not set.
+                command(["sudo", "systemctl", "start", "chrony"])
+            require_clock(real, started, "after the restore")
         finally:
             for number, handler in handlers.items():
                 signal.signal(number, handler)
+
+
+def run_arm(arm, binary, tree, env, seconds):
+    """Run one arm's money tests at `seconds`; return its exit status and log."""
+    with runner_clock(arm, seconds):
+        return subprocess.run([binary, "money_equivalence_tests::", "--nocapture",
+                               "--test-threads=1"], cwd=tree, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 # Disk-only lifecycle fixtures print a VERIFIED line each and omit the receipt file.
@@ -956,10 +968,7 @@ def main():
             # Native tests must emit a VERIFIED receipt each; an unsupported
             # layout's explicit UNEXECUTED line (layout_supported() false, e.g.
             # an unpinned toolchain) or a zero-match test result cannot pass.
-            with runner_clock(arm, base_date):
-                result = subprocess.run([bins[0], "money_equivalence_tests::", "--nocapture",
-                                  "--test-threads=1"], cwd=tree, env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            result = run_arm(arm, bins[0], tree, env, base_date)
             print(result.stdout, flush=True)
             (receipts / f"{arm}.log").write_text(result.stdout)
             result.check_returncode()
