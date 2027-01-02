@@ -955,26 +955,24 @@ fn codex_legacy_baseline_unknown_and_new_usage() {
     }
 }
 
-/// [behaviour] The store holds a revision-3 head for both older readers.
-/// The current reader keeps the unknown counts and duration.
+/// [behaviour] Rollback: a stored revision-2 Codex head is held by a
+/// revision-1 reader through the real store read, while the current reader
+/// loads it with every counted position unknown.
 #[test]
-fn codex_revision_three_head_holds_earlier_readers() {
+fn codex_revision_two_head_holds_a_revision_one_reader() {
     let f = LegacyFixture::under(Frozen::RevisionOne);
     let read = |revision| state_v2::load_head(&f.route.index, &f.key, revision);
-    for revision in [1, 2] {
-        let error = read(revision).err().expect("an older reader holds the head");
-        assert_eq!(
-            error.downcast_ref::<state_v2::Hold>(),
-            Some(&state_v2::Hold::Future)
-        );
-    }
+    let error = read(1).err().expect("a revision-1 reader holds the head");
+    assert_eq!(
+        error.downcast_ref::<state_v2::Hold>(),
+        Some(&state_v2::Hold::Future)
+    );
     let head = read(Codex::REDUCTION_REVISION).unwrap().unwrap();
-    assert_eq!(head.revision, 3);
-
+    assert_eq!(head.revision, 2);
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
     Codex::decode_head(head.revision, &head.body, &mut acc).unwrap();
-    assert_eq!(acc.counted_requests, None);
     assert_eq!(acc.codex_active, None);
+    assert_eq!(acc.counted_requests, None);
     let mut older = SnapshotAccumulator::new(SnapshotSource::Codex);
     assert!(Codex::decode_head(1, &head.body, &mut older).is_err());
 }

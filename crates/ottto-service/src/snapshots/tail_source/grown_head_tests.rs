@@ -304,10 +304,11 @@ fn codex_layout() -> String {
     super::super::codex::shape_layout(&mut s);
     // A live Claude Desktop marker, the request-1 MCP schema count kept in
     // the opening-settings fact and a sealed Codex start kept in the prelude
-    // fact: none stores bytes in any head. The clock has its own trailer shape.
+    // fact: none stores bytes in any head.
     s.text()
         .replace("I codex_active: Option<ActiveClock>;", "")
-        // Skill evidence has its own optional page and byte contract.
+        // The clock and skill evidence have their own page byte contracts.
+        .replace("fact-kind=9;", "")
         .replace("fact-kind=8;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
@@ -319,9 +320,9 @@ fn codex_layout() -> String {
         .replace("I codex_tokens: CodexStartTokens;", "")
 }
 
-// Revision 3 appends the optional clock after the counted request trailer.
+// The roster is a separate fact, with no change to the Codex head or trailer bytes.
 const CODEX_LAYOUT_SHA256: &str =
-    "b8efec336142a0ec94b9e3da61f9950bba7c8265ad85968184f128808350913f";
+    "563fb32e7d9e1b8a527cb26a8ac396f3571f5c079222f4527b6bdf56d2040883";
 
 /// [format] Codex's persisted head, pages and prelude fact have one layout pin.
 #[test]

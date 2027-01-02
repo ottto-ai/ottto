@@ -29,7 +29,7 @@ use crate::snapshots::sampled_scan::transition_fixture::line_restart;
 const PRE_DIGEST_CLAUDE_SHA256: &str =
     "f3bdc92f9eb1269e3c007a9eedfb79d38ab3c85e8228bdedc10b5434e236f37e";
 const PRE_DIGEST_CODEX_SHA256: &str =
-    "b8c7732434d3820a2aa63af91eb4458c4c1f20046dc2cfb4bf6c3d74e5a2f920";
+    "b87cc0d5c69f93adf3600e651dc9ca90dddfb4127c4a660cc527e3ade7acdd2a";
 const PRE_DIGEST_PI_SHA256: &str =
     "3b0ffb67fa93c0a076f5166ad3083017a161987e5601d0219ed43c01adbc5009";
 
@@ -110,6 +110,7 @@ fn pre_digest<S: TailSource>(family: Collection, positive: usize, expected: &str
             view.positive_usage_evidence,
         );
         assert_eq!(scalars, (0, positive, true));
+        let mut staged = seam::tests::stage_full::<S>(&view, &certificate, &id);
         if S::SOURCE == SnapshotSource::Codex {
             let (events, pending) = view
                 .accumulator
@@ -119,8 +120,17 @@ fn pre_digest<S: TailSource>(family: Collection, positive: usize, expected: &str
                 .open_turn_ui_pending()
                 .unwrap();
             assert_eq!((events, pending.input_tokens), (1, 20));
+            // Pin the unstarted clock separately from the revision 2 fixture.
+            assert_eq!(
+                staged.pages.remove(&(Collection::SessionFacts, 9)).unwrap(),
+                [9, 1, 0, 0, 0]
+            );
+            staged
+                .collections
+                .get_mut(&Collection::SessionFacts)
+                .unwrap()
+                .elements -= 1;
         }
-        let staged = seam::tests::stage_full::<S>(&view, &certificate, &id);
         assert!(staged
             .pages
             .iter()

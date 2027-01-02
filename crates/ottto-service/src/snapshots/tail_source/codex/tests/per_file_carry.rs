@@ -4,7 +4,7 @@
 //! request-1 breakdown), and grows transcripts. After the previous release has run on that store, the target
 //! resumes the files it held, and every sealed start is still there byte for
 //! byte.
-use super::{lines, SESSION};
+use super::{event, lines, parse_lines, SESSION};
 use crate::durable_tail_codec::{Dec, Enc};
 use crate::snapshots::e2_pipeline_scan_fixture::E2ScanFixture;
 use crate::snapshots::state_v2::{self, Collection};
@@ -63,6 +63,14 @@ fn session_lines(session: &str, turns: usize) -> Vec<String> {
         .into_iter()
         .map(|line| line.replace(SESSION, session))
         .collect();
+    // The growing and quiet clocks share the store with a readable
+    // growing file whose first result has no preceding prompt.
+    if matches!(session, PROVEN | QUIET) && turns > 0 {
+        lines.insert(
+            3,
+            event(0, serde_json::json!({"type":"user_message","message":"go"})),
+        );
+    }
     if session == PROVEN && turns > 0 {
         let usage = serde_json::json!({"input_tokens":100,"cached_input_tokens":0,
             "cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,
@@ -87,9 +95,8 @@ fn write_rollout(root: &Path, session: &str, turns: usize) -> PathBuf {
     path
 }
 
-/// Grow `key` by one closed turn; `lines(n)` is a prefix of `lines(n + 1)`.
-fn grow(manifest: &mut Manifest, key: &str) {
-    let session = Path::new(key)
+fn session_id(key: &str) -> &str {
+    Path::new(key)
         .file_stem()
         .unwrap()
         .to_str()
@@ -97,12 +104,16 @@ fn grow(manifest: &mut Manifest, key: &str) {
         .rsplit_once("-00-00-")
         .unwrap()
         .1
-        .to_owned();
+}
+
+/// Grow `key` by one closed turn; `lines(n)` is a prefix of `lines(n + 1)`.
+fn grow(manifest: &mut Manifest, key: &str) {
+    let session = session_id(key);
     let turns = manifest.turns.get_mut(key).unwrap();
-    let before = session_lines(&session, *turns).len();
+    let before = session_lines(session, *turns).len();
     *turns += 1;
     let mut file = fs::OpenOptions::new().append(true).open(key).unwrap();
-    for line in &session_lines(&session, *turns)[before..] {
+    for line in &session_lines(session, *turns)[before..] {
         writeln!(file, "{line}").unwrap();
     }
 }
@@ -122,8 +133,8 @@ fn scan_and_save(scanner: &E2ScanFixture, manifest: &Manifest, index: ScanIndex)
 }
 
 /// The committed head's revision, each session fact's version, and the
-/// prelude fact's bytes.
-fn stored(index: &ScanIndex, key: &str) -> (Format, Vec<u8>) {
+/// prelude fact's bytes, along with the restored reduction.
+fn stored(index: &ScanIndex, key: &str) -> (Format, Vec<u8>, SnapshotAccumulator) {
     let head = state_v2::load_head(index, key, Codex::REDUCTION_REVISION)
         .unwrap()
         .expect("committed Codex Tail head");
@@ -148,7 +159,7 @@ fn stored(index: &ScanIndex, key: &str) -> (Format, Vec<u8>) {
         revision: head.revision,
         facts,
     };
-    (format, prelude)
+    (format, prelude, accumulator)
 }
 
 /// The length-prefixed extension `key`'s committed prelude fact ends with,
@@ -216,8 +227,14 @@ fn write_codex_per_file_carry_fixture() {
         .tail_keys
         .iter()
         .map(|key| {
-            let (format, prelude) = stored(&index, key);
+            let (format, prelude, _) = stored(&index, key);
+            assert_eq!(format.revision, 2);
             assert_eq!(format.facts.get(&PRELUDE), Some(&2), "{format:?}");
+            assert_eq!(
+                format.facts.get(&9).copied(),
+                matches!(session_id(key), PROVEN | QUIET).then_some(1),
+                "{format:?}"
+            );
             assert!(
                 prelude.ends_with(&manifest.sealed[key]),
                 "the sealed start is stored"
@@ -259,7 +276,7 @@ fn verify_codex_per_file_carry_reupgrade() {
     // The previous release kept every sealed start, whether it held the file
     // or read it on.
     for key in &manifest.tail_keys {
-        let (format, prelude) = stored(&index, key);
+        let (format, prelude, _) = stored(&index, key);
         assert_eq!(
             format.facts.get(&PRELUDE),
             Some(&2),
@@ -335,8 +352,18 @@ fn verify_codex_per_file_carry_reupgrade() {
         );
     }
     for key in &manifest.tail_keys {
+        let (_, prelude, restored) = stored(&index, key);
+        let rows = session_lines(session_id(key), manifest.turns[key]);
+        let name = Path::new(key).file_name().unwrap().to_str().unwrap();
+        let (cold, _) = parse_lines(SOURCE, &rows, name);
+        let expected = cold.finish_view().0;
+        assert_eq!(
+            restored.accepted_usage_totals, expected.accepted_usage_totals,
+            "{key}"
+        );
+        assert_eq!(restored.codex_active, expected.codex_active, "{key}");
         assert!(
-            stored(&index, key).1.ends_with(&manifest.sealed[key]),
+            prelude.ends_with(&manifest.sealed[key]),
             "the target dropped a sealed Codex start"
         );
     }

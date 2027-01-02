@@ -973,7 +973,7 @@ fn indices(acc: &SnapshotAccumulator) -> Vec<Option<u64>> {
 }
 
 /// [behaviour] The counted requests, the alignment bit and every marker's
-/// index round-trip through the current head, and a marker noted after
+/// index round-trip through the revision-2 head, and a marker noted after
 /// the restart takes the restored bit. An index list that does not match
 /// the entries is corrupt.
 #[test]
@@ -986,7 +986,7 @@ fn codex_counted_alignment_round_trips_a_restart() {
             .expect("a byte-zero walk counts")
             .aligned = aligned;
         let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
-        assert_eq!(staged.revision, 3);
+        assert_eq!(staged.revision, 2);
         let (acc, _, _) = reduction.finish_view();
         assert_eq!(
             acc.counted_requests.map(|counted| counted.count()),
@@ -1141,17 +1141,11 @@ fn a_saved_state_with_320_compaction_sizes_keeps_its_newest_256() {
     let (_, report, scalars) = reduction.finish_view();
     let view = PreFinalization::new(&restored, report, scalars);
     let staged = stage_full::<Codex>(&view, &certificate, &identity());
-    let (_, (), (_, counted, _), _) = super::super::decode_envelope::<Codex, _, _>(
+    let (_, (), (_, counted), _) = super::super::decode_envelope::<Codex, _, _>(
         staged.revision,
         &staged.head,
         |_| Ok(()),
-        |d| {
-            Ok((
-                Trailer::take(d)?,
-                CountedTrailer::take(d)?,
-                <Option<ActiveClock> as Durable>::take(d)?,
-            ))
-        },
+        |d| Ok((Trailer::take(d)?, CountedTrailer::take(d)?)),
     )
     .expect("the staged head decodes");
     assert_eq!(counted.request_indices.len(), MAX_COMPACTION_TIMESTAMPS);
@@ -1233,7 +1227,6 @@ fn a_staged_head_trailer_writes_no_parent_proof_refusal() {
             (staged.revision >= 2)
                 .then(|| CountedTrailer::take(d))
                 .transpose()?;
-            <Option<ActiveClock> as Durable>::take(d)?;
             Ok(trailer)
         },
     )
@@ -1244,8 +1237,8 @@ fn a_staged_head_trailer_writes_no_parent_proof_refusal() {
 
 /// [behaviour] A released revision-1 head (real 0.1.261 writer bytes) holds
 /// no counted curve: it decodes to unknown, a Tail continuation does not
-/// invent one, and it round-trips still unknown. Only a
-/// byte-zero Full counts. A revision-1 reader holds the new head.
+/// invent one, and it round-trips through revision 2 still unknown. Only a
+/// byte-zero Full counts. A revision-1 reader holds the revision-2 head.
 #[test]
 fn codex_revision_one_tail_has_no_counted_curve() {
     let (mut acc, frozen_lines, decoded) =
@@ -1319,7 +1312,9 @@ fn codex_active_time_at_every_restart() {
     for split in 1..=rows.len() {
         let (prefix, certificate) = parse(&rows[..split]);
         let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
-        assert_eq!(staged.revision, 3);
+        assert_eq!(staged.revision, 2);
+        assert_eq!(staged.pages[&CLOCK][..2], [9, 1]);
+        assert_reencodes(&prefix, &certificate, &staged);
         let mut tail = loaded(&staged);
         assert_eq!(tail.codex_active, prefix.finish_view().0.codex_active);
         for row in &rows[split..] {
@@ -1333,11 +1328,63 @@ fn codex_active_time_at_every_restart() {
     }
 }
 
-fn as_revision_two(staged: &mut StagedFile, acc: &SnapshotAccumulator) {
-    let clock = Enc::count_write(usize::MAX, |e| acc.codex_active.put(e)).unwrap();
-    assert!(staged.head.ends_with(&clock));
-    staged.head.truncate(staged.head.len() - clock.len());
-    staged.revision = 2;
+const CLOCK: (Collection, u64) = (Collection::SessionFacts, 9);
+
+/// [format] The clock has a page even before the first prompt. Only a
+/// change to the clock restates it. Its presence leaves the head identical.
+#[test]
+fn codex_clock_page_tracks_the_saved_position() {
+    use super::super::seam::TailBase;
+    use crate::snapshots::state_v2::Change;
+
+    let (mut prefix, certificate) = parse(&active_rows()[..3]);
+    let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    assert_eq!(staged.pages[&CLOCK], [9, 1, 0, 0, 0]);
+    let mut base = TailBase::new(&staged.head);
+    for (&(collection, page), bytes) in &staged.pages {
+        base.observe::<Codex>(collection, page, bytes).unwrap();
+    }
+    let stage = |prefix: &CachedJsonlReduction| {
+        let (acc, report, scalars) = prefix.finish_view();
+        let view = PreFinalization::new(acc, report, scalars);
+        base.stage::<Codex>(&view, &certificate, &identity(), Change::Ordinary)
+            .unwrap()
+    };
+    assert!(stage(&prefix).is_none());
+    let clock = prefix.accumulator_for_test().codex_active.as_mut().unwrap();
+    clock.note(1);
+    clock.note(3);
+    let changed = stage(&prefix).unwrap();
+    assert_eq!(changed.head, staged.head);
+    assert_eq!(changed.pages.len(), 1);
+    assert_eq!(changed.pages[&CLOCK], [9, 1, 2, 1, 6, 2]);
+    prefix.accumulator_for_test().codex_active = None;
+    let unknown = stage(&prefix).unwrap();
+    assert!(unknown.obsolete.contains(&CLOCK));
+    assert!(unknown.pages.is_empty());
+}
+
+/// [behaviour] A clock outside its event span loses only the duration.
+#[test]
+fn codex_continues_with_an_impossible_clock_unknown() {
+    let (prefix, certificate) = parse(&active_rows());
+    let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    for payload in [
+        vec![0, 0, 1],
+        vec![4, 1, 2, 0],
+        vec![0, 1, 2, 2],
+        vec![0, 1, 2, 0],
+    ] {
+        staged.pages.insert(CLOCK, [vec![9, 1], payload].concat());
+        let restored = loaded(&staged);
+        assert_eq!(restored.codex_active, None);
+        assert_eq!(
+            restored.accepted_usage_totals,
+            prefix.finish_view().0.accepted_usage_totals
+        );
+    }
+    staged.pages.insert(CLOCK, vec![9, 2]);
+    assert_eq!(cause(&staged), Some(ReconstructCause::INCOMPATIBLE));
 }
 
 /// [behaviour] The skill result closes the saved read and advances a known clock.
@@ -1364,8 +1411,8 @@ fn codex_skill_read_and_active_time_at_every_restart() {
     assert_eq!(skills, ["paper-lantern"]);
     assert_eq!(cold.active_seconds, Some(24 * 60));
     for split in 1..=rows.len() {
-        let (prefix, certificate) = parse(&rows[..split]);
-        let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+        let (mut prefix, certificate) = parse(&rows[..split]);
+        let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
         let resume = |saved: &StagedFile| {
             let mut tail = loaded(saved);
             if split == open {
@@ -1387,9 +1434,12 @@ fn codex_skill_read_and_active_time_at_every_restart() {
         assert_eq!(resume(&staged), cold.active_seconds, "split {split}");
         if split == open {
             assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
-            as_revision_two(&mut staged, prefix.finish_view().0);
-            assert_eq!(loaded(&staged).codex_active, None);
-            assert_eq!(resume(&staged), None);
+            assert!(staged.pages.contains_key(&CLOCK));
+            prefix.accumulator_for_test().codex_active = None;
+            let skills_only = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+            assert_eq!(skills_only.head, staged.head);
+            assert!(!skills_only.pages.contains_key(&CLOCK));
+            assert_eq!(resume(&skills_only), None);
         }
     }
 }
@@ -1399,10 +1449,12 @@ fn codex_skill_read_and_active_time_at_every_restart() {
 #[test]
 fn codex_revision_two_continues_with_unknown_active_time() {
     let rows = active_rows();
-    let (prefix, certificate) = parse(&rows[..3]);
-    let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    let (mut prefix, certificate) = parse(&rows[..3]);
+    prefix.accumulator_for_test().codex_active = None;
+    let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    assert_eq!(staged.revision, 2);
+    assert!(!staged.pages.contains_key(&CLOCK));
     let acc = prefix.finish_view().0;
-    as_revision_two(&mut staged, acc);
     let mut tail = loaded(&staged);
     assert_eq!(tail.codex_active, None);
     assert_eq!(tail.counted_requests, acc.counted_requests);
@@ -1413,6 +1465,7 @@ fn codex_revision_two_continues_with_unknown_active_time() {
     let (_, report, scalars) = prefix.finish_view();
     let view = PreFinalization::new(&tail, report, scalars);
     let next = stage_full::<Codex>(&view, &certificate, &identity());
+    assert!(!next.pages.contains_key(&CLOCK));
     let item = active_item(loaded(&next));
     assert_eq!(item.active_seconds, None);
     let cold = active_item(parse(&rows).0.finish_view().0.clone());

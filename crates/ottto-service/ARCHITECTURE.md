@@ -404,9 +404,12 @@ the duration. No clock is saved for Claude Code.
 Codex starts at the first owned user message and advances on native usage
 records and tool results. The duration requires a complete owned native
 request stream from the start of the file. Independent branch joins omit it.
-Revision 3 saves the first and latest event times and the capped total with
-the read position. Revisions 1 and 2 continue with the duration unknown,
-without another read. Older readers hold a revision-3 file until updated.
+Codex session fact 9 (version 1) saves the first and latest event times and
+the capped total, including the empty clock before the first prompt. The
+head commits the page with the read position. A checkpoint without the page
+or with impossible clock values continues with time unknown. A reader that
+does not recognize the fact can inventory the revision 2 head and holds the
+file when it checks the fact tags.
 
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each

@@ -1,6 +1,7 @@
 //! Active time between session events, with at most five minutes per gap.
 
 const SECOND: u64 = 1_000_000_000;
+const MAX_GAP: u64 = 300 * SECOND;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::snapshots) struct ActiveClock {
@@ -24,7 +25,10 @@ impl ActiveClock {
     pub(in crate::snapshots) fn valid(&self) -> bool {
         match self.last_ns {
             None => *self == Self::default(),
-            Some(last) => last >= self.first_ns && self.total_ns <= last.abs_diff(self.first_ns),
+            Some(last) => {
+                let span = last.abs_diff(self.first_ns);
+                last >= self.first_ns && (span.min(MAX_GAP)..=span).contains(&self.total_ns)
+            }
         }
     }
 
@@ -33,7 +37,7 @@ impl ActiveClock {
             if at <= last {
                 return;
             }
-            self.total_ns += at.abs_diff(last).min(300 * SECOND);
+            self.total_ns += at.abs_diff(last).min(MAX_GAP);
         } else {
             self.first_ns = at;
         }

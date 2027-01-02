@@ -406,7 +406,7 @@ fn an_append_restates_only_the_open_pages() {
     })
     .unwrap();
     let stored = head.table.iter().map(|(c, m)| (*c, m.meta)).collect();
-    Claude::validate_loaded(&acc, &stored).unwrap();
+    Claude::validate_loaded(&mut acc, &stored).unwrap();
     assert_eq!(acc.claude_responses.values().len(), 301);
 }
 

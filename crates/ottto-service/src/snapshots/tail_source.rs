@@ -507,7 +507,7 @@ pub(in crate::snapshots) trait TailSource: NativeLines {
     /// After every page: each declared collection's stored geometry and
     /// element count against the decoded state, then the source's facts.
     fn validate_loaded(
-        acc: &SnapshotAccumulator,
+        acc: &mut SnapshotAccumulator,
         stored: &BTreeMap<Collection, CollectionMeta>,
     ) -> Result<(), ReconstructCause> {
         if stored.keys().any(|collection| {
@@ -531,6 +531,9 @@ pub(in crate::snapshots) trait TailSource: NativeLines {
                 return Err(ReconstructCause::Incomplete);
             }
         }
+        // Count the stored page before discarding an impossible duration.
+        // A bad clock alone must never force a transcript reconstruction.
+        acc.codex_active = acc.codex_active.filter(ActiveClock::valid);
         Self::facts(acc)
     }
 }
@@ -879,12 +882,13 @@ enum Fact {
     /// Presence is the evidence. An old head has no such page.
     EntrypointInherited = 7,
     SkillUse = 8,
+    CodexActive = 9,
 }
 
 impl SnapshotSource {
     fn session_facts(self) -> &'static [Fact] {
         use Fact::{
-            AgentLabel, CodexPrelude, EntrypointInherited, FirstPrompt, McpServers,
+            AgentLabel, CodexActive, CodexPrelude, EntrypointInherited, FirstPrompt, McpServers,
             OpeningSettings, SkillUse, Title, Workspace,
         };
         match self {
@@ -899,7 +903,18 @@ impl SnapshotSource {
                 EntrypointInherited,
                 SkillUse,
             ],
-            Self::Codex | Self::Pi => &[
+            Self::Codex => &[
+                Title,
+                FirstPrompt,
+                Workspace,
+                OpeningSettings,
+                AgentLabel,
+                CodexPrelude,
+                McpServers,
+                SkillUse,
+                CodexActive,
+            ],
+            Self::Pi => &[
                 Title,
                 FirstPrompt,
                 Workspace,
@@ -944,6 +959,7 @@ impl Fact {
             Self::CodexPrelude => acc.session_start.has_codex_prelude(),
             Self::McpServers => acc.session_start.has_mcp_roster(),
             Self::SkillUse => !acc.skill_use.is_empty(),
+            Self::CodexActive => acc.codex_active.is_some(),
             Self::EntrypointInherited => acc.origin.entrypoint_inherited == Some(true),
         }
     }
@@ -968,6 +984,7 @@ impl Fact {
         }
         match self {
             Self::SkillUse => acc.skill_use.put(e),
+            Self::CodexActive => acc.codex_active.expect("present clock").put(e),
             Self::EntrypointInherited => Ok(()),
             Self::Title => acc.title.put(e),
             Self::FirstPrompt => {
@@ -1051,6 +1068,7 @@ impl Fact {
         let mut d = Dec::new(bytes);
         let (fact, version) = Self::tag(into.source, page, &mut d)?;
         match fact {
+            Self::CodexActive => into.codex_active = Some(ActiveClock::take(&mut d)?),
             Self::SkillUse => {
                 if d.remaining() > scan::skill_use::MAX_PAGE {
                     return Err(ReconstructCause::Corrupt);

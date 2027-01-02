@@ -125,9 +125,9 @@ mod native_lines {
     }
 
     impl NativeLines for Codex {
-        /// Revision 2 adds counted requests, 3 the clock. Each missing
-        /// extension stays unknown as the file continues.
-        const REVISION: u32 = 3;
+        /// 2 appends the counted requests to the trailer. A revision-1 head reads
+        /// with them unknown, and they stay unknown as that file continues.
+        const REVISION: u32 = 2;
 
         type Open<'a> = Option<&'a CodexTitleMetadata>;
 

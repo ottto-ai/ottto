@@ -89,7 +89,12 @@ fn write_transcript(root: &Path, session: &str, workspace: Option<&Path>) {
             writeln!(file, "{line}").unwrap();
         }
     }
-    writeln!(file, "{}", response(session, 1)).unwrap();
+    let mut reply = response(session, 1);
+    if session == RICH {
+        reply["message"]["content"] = json!([{"type":"tool_use","id":"read","name":"Read",
+            "input":{"file_path":"skills/paper-lantern/SKILL.md"}}]);
+    }
+    writeln!(file, "{reply}").unwrap();
 }
 
 fn append(path: &Path, request: u32) {
@@ -176,6 +181,7 @@ fn write_per_file_carry_fixture() {
     let facts = &formats[&rich_key].facts;
     assert!((0..=3).all(|kind| facts.contains_key(&kind)), "{facts:?}");
     assert!(facts[&3] >= 2, "missing request-1 MCP fact");
+    assert_eq!(facts.get(&8), Some(&1), "pending skill read");
     with_session_db(&index, |db| db.clean_checkpoint().unwrap());
 
     append(&rich, 2);
