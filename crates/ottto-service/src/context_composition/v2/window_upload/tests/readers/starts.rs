@@ -10,15 +10,26 @@ fn native(turn: &str, id: &str, usage: [u64; 4], totals: [u64; 4]) -> Value {
         "usage":tokens(usage),"thread_token_usage":tokens(totals)})
 }
 
+fn message(role: &str, label: &str, text: &str) -> Value {
+    json!({
+        "type":"message","role":role,"content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_kinds":[label]}
+    })
+}
+
+fn tools() -> Value {
+    json!({"type":"additional_tools","tools":[{"type":"namespace","name":"kit",
+        "tools":[{"type":"function","name":"run","description":"Use."}]}]})
+}
+
+fn line(second: u32, kind: &str, payload: &Value) -> String {
+    format!(
+        r#"{{"timestamp":"1970-01-11T23:59:{second:02}Z","ordinal":{second},"type":"{kind}","payload":{payload}}}"#
+    )
+}
+
 fn sequence() -> Vec<String> {
-    let message = |role: &str, label: &str, text: &str| {
-        json!({
-            "type":"message","role":role,"content":[{"type":"input_text","text":text}],
-            "internal_chat_message_metadata_passthrough":{"content_item_kinds":[label]}
-        })
-    };
-    let tools = json!({"type":"additional_tools","tools":[{"type":"namespace","name":"kit",
-        "tools":[{"type":"function","name":"run","description":"Use."}]}]});
+    let tools = tools();
     let base = message("developer", "model.base_instructions", "Base");
     let listed = message(
         "developer",
@@ -29,11 +40,6 @@ fn sequence() -> Vec<String> {
     let receipt = native("1", "match", [90, 20, 15, 33], [90, 20, 15, 33]);
     let boundary = json!({"compaction_response_id":"match","latest_token_usage_record":receipt,
         "replacement_history":[tools,base,listed,prompt,{"type":"context_compaction"}]});
-    let line = |second, kind: &str, payload: &Value| {
-        format!(
-            r#"{{"timestamp":"1970-01-11T23:59:{second:02}Z","ordinal":{second},"type":"{kind}","payload":{payload}}}"#
-        )
-    };
     let started = |turn| json!({"type":"task_started","turn_id":turn});
     let last = native("2", "last", [7, 7, 0, 10], [220, 27, 15, 43]);
     vec![
@@ -574,6 +580,20 @@ fn starts_resume_across_pages_and_midnight() {
     }
 }
 
+fn assert_start_totals(whole: &DaySums, items: &DaySums, parts: &[Value]) {
+    assert_groups_add_up(items, parts);
+    for i in 0..11 {
+        assert_eq!(cell_sum(items, i), cell_sum(whole, i), "cell {i}");
+    }
+    let tokens = |sums: &DaySums, i: usize| -> u64 {
+        let rows = sums.types.iter().flat_map(|(_, rows)| rows);
+        rows.map(|(_, _, types)| types[i]).sum()
+    };
+    for i in 0..5 {
+        assert_eq!(tokens(items, i), tokens(whole, i), "type {i}");
+    }
+}
+
 /// [behaviour] In a session start, a function output that answers no call is
 /// an agent's message, also before the first task, and the parts add up to the
 /// whole start. With a call id, or of another kind, it leaves the start whole.
@@ -598,17 +618,7 @@ fn an_output_without_a_call_is_a_message_in_a_session_start() {
         let record = page_record(Source::Codex, &lines, split, |_, _, _| {});
         let whole = record.units[&10].1.clone();
         let (items, parts) = project(&record, &whole, true);
-        assert_groups_add_up(&items, &parts);
-        for i in 0..11 {
-            assert_eq!(cell_sum(&items, i), cell_sum(&whole, i), "cell {i}");
-        }
-        let tokens = |sums: &DaySums, i: usize| -> u64 {
-            let rows = sums.types.iter().flat_map(|(_, rows)| rows);
-            rows.map(|(_, _, types)| types[i]).sum()
-        };
-        for i in 0..5 {
-            assert_eq!(tokens(&items, i), tokens(&whole, i), "type {i}");
-        }
+        assert_start_totals(&whole, &items, &parts);
         (whole, items, parts)
     };
     let message = read("function_call_output", None, 0);
@@ -632,6 +642,94 @@ fn an_output_without_a_call_is_a_message_in_a_session_start() {
         let (whole, items, parts) = read(kind, call, 0);
         assert_eq!(row(&items, "opening"), row(&whole, "opening"), "{kind}");
         assert_eq!(parts, restart, "{kind}");
+    }
+}
+
+/// [behaviour] A fresh thread starts with its own setup and a message from
+/// the creating agent. Any inherited history keeps the same opening whole.
+#[test]
+fn a_fresh_agent_created_thread_divides_its_start() {
+    let header = json!({"thread_source":"agent_created_thread","history_mode":"paginated",
+        "id":"session","session_id":"session","source":"vscode","base_instructions":"Base"});
+    let developer = |second, label: &str, text: &str| {
+        line(second, "response_item", &message("developer", label, text))
+    };
+    let usage = [89, 20, 15, 1];
+    let mut lines = [
+        line(0, "session_meta", &header),
+        line(
+            1,
+            "event_msg",
+            &json!({"type":"task_started","turn_id":"1"}),
+        ),
+        line(2, "response_item", &tools()),
+        developer(3, "model.base_instructions", "Base"),
+        developer(4, "generic.developer", "Rules"),
+        developer(5, "memories.note", "Notes"),
+        developer(6, "plugins.notice", "Setup"),
+        line(7, "world_state", &json!({})),
+        line(8, "turn_context", &json!({"turn_id":"1","model":"model"})),
+        line(9, "event_msg", &json!({"type":"thread_settings_applied"})),
+        developer(10, "generic.developer", "Ready"),
+        line(
+            11,
+            "response_item",
+            &message("user", "agents_md.project", "Guide"),
+        ),
+        line(12, "world_state", &json!({})),
+        line(
+            13,
+            "response_item",
+            &json!({"type":"function_call_output",
+            "name":"create_thread","namespace":"tasks","output":"Check the build"}),
+        ),
+        line(14, "event_msg", &json!({"type":"item_completed"})),
+        line(
+            15,
+            "response_item",
+            &json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"Done"}]}),
+        ),
+        line(
+            16,
+            "token_usage_record",
+            &native("1", "first", usage, usage),
+        ),
+    ];
+    let read = |lines: &[String], split| {
+        let record = page_record(Source::Codex, lines, split, |_, state, _| {
+            state.agent_author = true;
+        });
+        let whole = &record.units[&10].1;
+        let (items, parts) = project(&record, whole, true);
+        assert_start_totals(whole, &items, &parts);
+        (whole.clone(), items, parts)
+    };
+    let fresh = read(&lines, 0);
+    let (whole, items, parts) = &fresh;
+    assert!(parts
+        .iter()
+        .any(|p| p[1] == "session_start" && p[3] == "tool_full"));
+    // The user block is setup. Only the create_thread output is agent text.
+    assert_eq!(row(items, "by_agent").2[1], 3);
+    for split in 1..lines.len() {
+        assert_eq!(read(&lines, split), fresh, "saved after {split}");
+    }
+    for (key, value) in [
+        ("forked_from_id", json!("parent")),
+        (
+            "history_base",
+            json!({"thread_id":"parent","end_ordinal_exclusive":4}),
+        ),
+        ("subagent_history_start_ordinal", json!(4)),
+    ] {
+        let mut inherited = header.clone();
+        inherited[key] = value;
+        lines[0] = line(0, "session_meta", &inherited);
+        let (original, projected, parts) = read(&lines, 0);
+        assert_eq!(&original, whole, "{key}");
+        assert_eq!(projected, original, "{key}");
+        assert!(parts.is_empty(), "{key}");
     }
 }
 

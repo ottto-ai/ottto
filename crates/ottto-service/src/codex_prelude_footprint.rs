@@ -446,12 +446,16 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
 }
 
 pub(crate) fn declares_fork(meta: &Value) -> bool {
-    let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
     meta.get("thread_source").and_then(Value::as_str) == Some("agent_created_thread")
-        || meta
-            .get("forked_from_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
+        || declares_inherited_history(meta)
+}
+
+/// A thread can be created by an agent with just a new prompt.
+pub(crate) fn declares_inherited_history(meta: &Value) -> bool {
+    let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
+    meta.get("forked_from_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
         || present("history_base")
         || present("subagent_history_start_ordinal")
 }
