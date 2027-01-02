@@ -1,5 +1,6 @@
 //! Retaining Claude usage records and resolving them into responses.
 
+use super::active_clock::ActiveClock;
 use super::{SelectorCapture, SnapshotAccumulator};
 use crate::snapshots::{
     cache_observations, claude_advisor_key, claude_advisor_selector, claude_cache_request_slot,
@@ -214,7 +215,7 @@ impl SnapshotAccumulator {
     pub(in crate::snapshots) fn finalize_claude_responses_e2(
         &mut self,
         money_context: Option<claude_request_money::e2::ReadContext<'_>>,
-    ) {
+    ) -> Option<u64> {
         let (mut responses, advisor_parts, selectors) =
             std::mem::take(&mut self.claude_responses).into_parts();
         responses.sort_by_key(|response| response.sequence);
@@ -309,7 +310,14 @@ impl SnapshotAccumulator {
         let mut last_cached: Option<u64> = None;
         // The whole retained book, in order: never a count from a Tail offset.
         self.counted_requests = Some(CountedRequests::default());
+        let mut active = ActiveClock::default();
+        // A complete book begins at sequence zero, including on a continued read.
+        let mut complete = first_sequence == Some(0)
+            && responses.len() as u64 == self.claude_response_sequence
+            && !self.claude_context_curve_owned_start_proven;
+        let mut needs_input_time = true;
         for response in responses {
+            complete &= response.is_ok();
             let (mut response, advisor_parts) = match response {
                 Ok(response) => response,
                 // With the `e2` gate on, a resolver conflict is counted
@@ -344,6 +352,33 @@ impl SnapshotAccumulator {
             // request before it. This is the one test for the detector, the
             // pause counts and the size counts.
             let counted = !response.usage.is_zero();
+            // Same one-minute copy slack as ClaudeFileBirth::observe_response_at.
+            complete &= self
+                .claude_file_birth
+                .copied_with_slack(at, time::Duration::minutes(1).whole_nanoseconds())
+                != Some(true);
+            if complete && counted {
+                // A typed message just after a tool call can count a pause twice, by up to five minutes.
+                if needs_input_time {
+                    if let Some(start) = response
+                        .preceding_user_timestamp
+                        .as_deref()
+                        .and_then(rfc3339_unix_nanos)
+                        .and_then(|t| i64::try_from(t).ok())
+                    {
+                        active.note(start);
+                    } else {
+                        complete = false;
+                    }
+                }
+                if let Some(end) = at.and_then(|t| i64::try_from(t).ok()) {
+                    active.note(end);
+                } else {
+                    complete = false;
+                }
+                complete &= response.event_clock_complete;
+                needs_input_time = !response.tool_uses.is_empty();
+            }
             if counted && !response.cache_slot.request_ref.is_empty() {
                 self.cache_requests.push(OwnedRequest {
                     slot: response.cache_slot.clone(),
@@ -568,6 +603,7 @@ impl SnapshotAccumulator {
             });
             self.claude_money = Some(Box::new(money));
         }
+        active.seconds().filter(|_| complete)
     }
 }
 

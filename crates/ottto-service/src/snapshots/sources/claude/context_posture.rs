@@ -195,6 +195,7 @@ pub(in crate::snapshots) fn clear_claude_context_posture(item: &mut SnapshotItem
     item.first_turn_context_tokens = None;
     item.last_turn_context_tokens = None;
     item.context_request_count = None;
+    item.active_seconds = None;
     item.compaction_count = None;
     item.compaction_timestamps.clear();
     item.compaction_events.clear();
@@ -243,6 +244,7 @@ where
     item.compaction_events = events;
     // Only an item a transcript walk counted carries positions: absent,
     // never 0, on any other item.
+    item.active_seconds = item.claude_active_seconds;
     item.context_request_count = item.claude_counted_request_candidates.map(|_| counted);
     if item.context_request_count.is_none() {
         crate::snapshots::clear_counted_request_positions(item);
