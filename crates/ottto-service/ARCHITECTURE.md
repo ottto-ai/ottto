@@ -109,7 +109,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   pending calls and one typed command, with call or cell ids, read kinds, output
   edges and what earlier partial results showed. It holds no command or result
   text. Older heads continue without the page. An older reader holds a file with
-  the page as newer state. At upload a pending read counts as inferred without
+  the page as newer state. When all places are taken, the
+  oldest call is settled as uncertain and its name stays. At upload a pending read counts as inferred without
   changing the page. The first eight skill facts and up to 32 names use the
   strongest spelling of each name, subject to the names policy. The summary
   lists the names in byte order, as the server hashes them. A name the server

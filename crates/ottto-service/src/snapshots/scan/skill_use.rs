@@ -18,8 +18,8 @@ mod result;
 #[cfg(test)]
 mod tests;
 
-/// Reads that wait for a result, and one place for the command a person typed.
-const MAX_OPEN: usize = 33;
+/// Calls that wait for a result. The command a person typed waits beside them.
+const MAX_OPEN: usize = 32;
 const MAX_ID: usize = 512;
 /// The longest call and the longest result that are looked at. What is longer
 /// can have shown a skill.
@@ -110,7 +110,7 @@ impl SkillUse {
 
     pub(in crate::snapshots) fn valid(&self) -> bool {
         let calls = self.open.iter();
-        self.open.len() <= MAX_OPEN
+        self.open.len() <= MAX_OPEN + 1
             && self.unsure.len() <= MAX_ACTIVITY_SKILLS + 1
             && calls.clone().all(|call| call.id.len() <= MAX_ID)
             && calls
@@ -227,14 +227,25 @@ impl SnapshotAccumulator {
     fn wait_for_skill(&mut self, call: SkillOpenCall) {
         // Only a name that the saved page takes back may wait.
         let kept = |name: &String| provider_name(name) && !crate::key_shapes::holds_key(name);
-        let typed = call.waits_for == Wait::NextUser;
-        if self.skill_use.open.len() < MAX_OPEN - usize::from(!typed)
-            && (typed || !call.id.is_empty())
-            && call.name.as_ref().is_none_or(kept)
-        {
-            self.skill_use.open.push(call);
-        } else {
+        let typed = |call: &SkillOpenCall| call.waits_for == Wait::NextUser;
+        if !typed(&call) && call.id.is_empty() || !call.name.as_ref().is_none_or(kept) {
             self.skill_detector_incomplete = true;
+            return;
+        }
+        let open = &mut self.skill_use.open;
+        if !typed(&call) && open.iter().filter(|call| !typed(call)).count() == MAX_OPEN {
+            let oldest = open.iter().position(|call| !typed(call));
+            let oldest = open.remove(oldest.expect("the places are taken"));
+            self.uncertain(oldest.name.as_deref());
+        }
+        self.skill_use.open.push(call);
+    }
+
+    /// Nothing more is looked at that could tell whether this skill was used.
+    fn uncertain(&mut self, name: Option<&str>) {
+        match name {
+            Some(name) => self.unsure(name),
+            None => self.skill_detector_incomplete = true,
         }
     }
 

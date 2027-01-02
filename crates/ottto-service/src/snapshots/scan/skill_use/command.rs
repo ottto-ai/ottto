@@ -77,8 +77,8 @@ impl Reads {
         acc.skill_detector_incomplete |= self.lost;
         let named = self.named.into_iter().map(|(n, r)| (Some(n), r));
         let mut calls: Vec<_> = named.chain(self.unnamed.map(|read| (None, read))).collect();
-        // The places go to the reads first.
-        calls.sort_by_key(|(_, read)| std::cmp::Reverse(*read));
+        // The oldest gives way, so a search comes before a read.
+        calls.sort_by_key(|(_, read)| *read);
         for (name, reads) in calls {
             acc.wait_for_skill(SkillOpenCall {
                 waits_for: Wait::Call,

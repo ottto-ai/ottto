@@ -79,13 +79,10 @@ fn names_from_braces_stop_at_the_limit_and_an_earlier_unnamed_reference_stays() 
         &mut acc,
         &format!("cat skills/{{{}}}/SKILL.md", list.join(",")),
     );
-    assert_eq!(acc.activity_skills.len(), MAX_ACTIVITY_SKILLS);
-    assert_eq!(
-        acc.activity_summary().unwrap().skills.len(),
-        MAX_ACTIVITY_SKILLS
-    );
-    // The names over the limit are dropped, and the list says so.
-    assert!(acc.skill_detector_incomplete);
+    // Thirty-two can wait for the result. The others stay as uncertain.
+    assert_eq!(acc.activity_skills.len(), 32);
+    assert_eq!(acc.skill_use.inferred().len(), 8);
+    assert!(!acc.skill_detector_incomplete);
 
     // One bad name at the end of a long list: nothing of it is kept.
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);

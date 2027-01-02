@@ -74,10 +74,7 @@ impl SnapshotAccumulator {
             } else if shown == Shown::Unclear
                 || read && matches!(shown, Shown::Nothing | Shown::Text)
             {
-                match &call.name {
-                    Some(name) => self.unsure(name),
-                    None => self.skill_detector_incomplete = true,
-                }
+                self.uncertain(call.name.as_deref());
             }
         }
         self.skill_use.open.extend(waiting);

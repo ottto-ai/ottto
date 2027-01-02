@@ -361,25 +361,53 @@ fn a_result_only_settles_its_own_call_and_evidence_only_grows() {
 }
 
 #[test]
-fn overflow_becomes_unsure_immediately() {
-    let mut acc = start(ClaudeCode);
-    for i in 0..65 {
+fn the_oldest_waiting_call_gives_way_and_its_skill_stays() {
+    for source in APPS {
+        // The last two answers prove "not used", but nobody waits for them.
+        for (answer, error) in [
+            (BODY, false),
+            (TOP, false),
+            ("No such file or directory", true),
+        ] {
+            let mut acc = start(source);
+            call(&mut acc, "first", CAT);
+            for i in 1..33 {
+                let read = format!("cat skills/stone-bridge-{i}/SKILL.md");
+                call(&mut acc, &format!("call-{i}"), &read);
+            }
+            assert_eq!(acc.skill_use.open.len(), 32);
+            assert!(acc.skill_use.valid());
+            for i in 1..33 {
+                result(&mut acc, &format!("call-{i}"), "Instructions", false);
+            }
+            result(&mut acc, "first", answer, error);
+            assert!(acc.skill_use.open.is_empty() && !acc.skill_detector_incomplete);
+            assert!(acc.skill_use.unsure.iter().eq([NAME]));
+            assert_eq!(acc.activity_skills.len(), 32);
+            // A later read that shows the skill still counts.
+            call(&mut acc, "again", CAT);
+            result(&mut acc, "again", BODY, false);
+            assert!(acc.skill_use.is_empty() && acc.activity_skills.contains(NAME));
+        }
+    }
+}
+
+#[test]
+fn a_search_gives_way_before_a_read_of_the_same_call() {
+    let files: Vec<_> = (0..40).map(|i| format!("skills/s{i}/SKILL.md")).collect();
+    for source in APPS {
+        let mut acc = start(source);
         call(
             &mut acc,
-            &format!("call-{i}"),
-            &format!("cat skills/paper-lantern-{i}/SKILL.md"),
+            "a",
+            &format!("{CAT}; rg word {}", files.join(" ")),
         );
+        assert_eq!(acc.skill_use.unsure.len(), 9);
+        result(&mut acc, "a", BODY, false);
+        assert!(acc.activity_skills.iter().eq([NAME]));
+        assert_eq!(acc.skill_use.unsure.len(), 9);
+        assert!(!acc.skill_detector_incomplete);
     }
-    assert_eq!(acc.skill_use.open.len(), 32);
-    assert!(acc.skill_use.valid());
-    assert!(acc.skill_detector_incomplete);
-    assert_eq!(names(&acc).len(), 32);
-    // A list that does not hold every skill cannot tell "not used".
-    let version = acc
-        .activity_summary()
-        .unwrap()
-        .capability_collection_version;
-    assert!(version.unwrap().ends_with(":v1"));
 }
 
 #[test]
