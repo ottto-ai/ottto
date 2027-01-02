@@ -62,20 +62,39 @@ fn braces_that_are_no_plain_list_name_nothing() {
 
 #[test]
 fn names_from_braces_stop_at_the_limit_and_an_earlier_unnamed_reference_stays() {
+    let read = |acc: &mut SnapshotAccumulator, command: &str| {
+        acc.claude_skill_call(
+            &serde_json::json!({"id":"read","input":{"command":command}}),
+            "Bash",
+        );
+        acc.claude_skill_line(
+            &serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"read","content":"Instructions"}
+            ]}}),
+        );
+    };
     let list: Vec<_> = (0..40).map(|i| format!("skill-{i:02}")).collect();
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
-    acc.note_activity_skills(&format!("cat s/{{{}}}/SKILL.md", list.join(",")));
-    assert_eq!(acc.activity_skills.len(), MAX_ACTIVITY_SKILLS + 1);
+    read(
+        &mut acc,
+        &format!("cat skills/{{{}}}/SKILL.md", list.join(",")),
+    );
+    // Thirty-two can wait for the result. The others stay as uncertain.
+    assert_eq!(acc.activity_skills.len(), 32);
+    assert_eq!(acc.skill_use.inferred().len(), 8);
     assert!(!acc.skill_detector_incomplete);
 
     // One bad name at the end of a long list: nothing of it is kept.
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
-    acc.note_activity_skills(&format!("cat s/{{{}..}}/SKILL.md", "one,".repeat(9_999)));
+    read(
+        &mut acc,
+        &format!("cat skills/{{{}..}}/SKILL.md", "one,".repeat(9_999)),
+    );
     assert!(acc.activity_skills.is_empty() && acc.skill_detector_incomplete);
 
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
     acc.skill_detector_incomplete = true; // saved before these lines
-    acc.note_activity_skills("cat s/{one,two}/SKILL.md");
+    read(&mut acc, "cat skills/{one,two}/SKILL.md");
     assert_eq!(
         acc.activity_skills.iter().collect::<Vec<_>>(),
         ["one", "two"]

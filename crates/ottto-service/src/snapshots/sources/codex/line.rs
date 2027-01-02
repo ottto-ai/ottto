@@ -628,6 +628,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
     // MCP call as an item when it finishes, and the item is what counts.
     let items = u64_at(value, &["ordinal"]).is_some();
     if string_eq_at(value, &["type"], "response_item") {
+        accumulator.codex_skill_item(&value["payload"]);
         let payload_type = string_at(value, &["payload", "type"]);
         if matches!(
             payload_type.as_deref(),
@@ -667,7 +668,6 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
                 .or_else(|| string_at(value, &["payload", "input"]))
             {
                 accumulator.note_activity_tools(&material, items);
-                accumulator.note_activity_skills(&material);
             }
         }
         if payload_type.as_deref() == Some("function_call_output") {

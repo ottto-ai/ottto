@@ -179,6 +179,24 @@ pub struct SessionAttributionContext {
     launch_events: crate::launch_events::LaunchEventInventory,
 }
 
+/// Both projections choose the strongest evidence and hash the spelling
+/// carried by that evidence, including the case of a directory name.
+pub(crate) fn skill_evidence<'a>(
+    started: &'a BTreeSet<String>,
+    opened: &'a BTreeSet<String>,
+    unsure: &'a BTreeSet<String>,
+) -> impl Iterator<Item = (&'a String, &'static str, &'static str)> {
+    let mut seen = BTreeSet::new();
+    [
+        (started, "provider_native", "direct"),
+        (opened, "provider_artifact", "direct"),
+        (unsure, "provider_artifact", "inferred"),
+    ]
+    .into_iter()
+    .flat_map(|(names, source, strength)| names.iter().map(move |name| (name, source, strength)))
+    .filter(move |(name, _, _)| seen.insert(name.to_ascii_lowercase()))
+}
+
 pub struct SessionAttributionGroupingInput<'a> {
     pub source: SnapshotSource,
     pub origin: Option<&'a SnapshotOrigin>,
@@ -330,6 +348,14 @@ impl SessionAttributionContext {
         &self,
         input: SessionAttributionGroupingInput<'_>,
     ) -> Vec<SessionAttributionFact> {
+        self.grouping_facts_with_unsure(input, &BTreeSet::new())
+    }
+
+    pub(crate) fn grouping_facts_with_unsure(
+        &self,
+        input: SessionAttributionGroupingInput<'_>,
+        unsure: &BTreeSet<String>,
+    ) -> Vec<SessionAttributionFact> {
         let mut facts = Vec::new();
         let evidence_context = EvidenceContext {
             source_session_id: input.source_session_id,
@@ -371,12 +397,10 @@ impl SessionAttributionContext {
             }
         }
 
-        // Keyed case-insensitively: provider names arrive lowercased, while
-        // SKILL.md directory names keep their case, and one skill must not
-        // take two fact slots. Each fact still hashes its own spelling, and
-        // `activity_summary` uploads those same spellings for promotion.
-        let mut emitted_skills = BTreeSet::new();
-        for skill in input.provider_skills.iter().take(MAX_SKILL_FACTS) {
+        for (skill, source, strength) in
+            skill_evidence(input.provider_skills, input.activity_skills, unsure)
+                .take(MAX_SKILL_FACTS)
+        {
             if let Some(value) = opaque_hmac_id(&self.key, "skill", skill) {
                 let display_label = skill_name_display_label(skill);
                 push_labeled_fact(
@@ -385,54 +409,10 @@ impl SessionAttributionContext {
                     &value,
                     display_label.as_deref(),
                     Some("skill_name"),
-                    "provider_native",
-                    "direct",
+                    source,
+                    strength,
                     &evidence_context,
                 );
-                emitted_skills.insert(skill.to_ascii_lowercase());
-            }
-        }
-        for skill in input.activity_skills {
-            if emitted_skills.len() >= MAX_SKILL_FACTS
-                || emitted_skills.contains(&skill.to_ascii_lowercase())
-            {
-                continue;
-            }
-            if let Some(value) = opaque_hmac_id(&self.key, "skill", skill) {
-                let display_label = skill_name_display_label(skill);
-                push_labeled_fact(
-                    &mut facts,
-                    "skill_id",
-                    &value,
-                    display_label.as_deref(),
-                    Some("skill_name"),
-                    "provider_artifact",
-                    "direct",
-                    &evidence_context,
-                );
-                emitted_skills.insert(skill.to_ascii_lowercase());
-            }
-        }
-        if let Some(skill) = input.first_prompt.and_then(slash_skill_name) {
-            if emitted_skills.len() < MAX_SKILL_FACTS
-                && !emitted_skills.contains(&skill.to_ascii_lowercase())
-            {
-                if let Some(value) = opaque_hmac_id(&self.key, "skill", &skill) {
-                    // Checked as typed: small letters can end the shape of a key.
-                    let typed = input.first_prompt.and_then(|p| p.split_whitespace().next());
-                    let display_label = skill_name_display_label(&skill)
-                        .filter(|_| !typed.is_some_and(crate::key_shapes::holds_key));
-                    push_labeled_fact(
-                        &mut facts,
-                        "skill_id",
-                        &value,
-                        display_label.as_deref(),
-                        Some("skill_name"),
-                        "local_template",
-                        "direct",
-                        &evidence_context,
-                    );
-                }
             }
         }
 
@@ -763,24 +743,6 @@ fn looks_volatile(token: &str) -> bool {
     let long_integer = ascii.len() >= 4 && ascii.iter().all(u8::is_ascii_digit);
     let long_hex = ascii.len() >= 16 && ascii.iter().all(u8::is_ascii_hexdigit);
     uuid_like || date_like || long_integer || long_hex
-}
-
-fn slash_skill_name(first_prompt: &str) -> Option<String> {
-    let token = first_prompt.split_whitespace().next()?;
-    let name = token.strip_prefix('/')?.trim_end_matches([':', ',', '.']);
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        || matches!(
-            name.to_ascii_lowercase().as_str(),
-            "compact" | "help" | "login" | "logout" | "model" | "review" | "status"
-        )
-    {
-        return None;
-    }
-    Some(name.to_ascii_lowercase())
 }
 
 fn prompt_prefix_display_label(raw: &str) -> Option<String> {
@@ -2067,11 +2029,11 @@ mod tests {
     }
 
     #[test]
-    fn a_slash_command_with_a_key_shape_keeps_its_id_without_a_label() {
+    fn a_slash_command_alone_is_not_skill_evidence() {
         // Made here, so that the repository holds no such text.
         let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
         let context = launch_context(Vec::new());
-        for (command, label) in [("Release", Some("release")), (shaped.as_str(), None)] {
+        for command in ["Release", shaped.as_str()] {
             let facts = context.grouping_facts(SessionAttributionGroupingInput {
                 source: SnapshotSource::ClaudeCode,
                 origin: None,
@@ -2085,10 +2047,60 @@ mod tests {
                 source_started_at: None,
                 transcript_path: Path::new("/missing"),
             });
-            let fact = facts.iter().find(|fact| fact.field == "skill_id").unwrap();
-            let id = opaque_hmac_id(&context.key, "skill", &command.to_ascii_lowercase());
-            assert_eq!(Some(&fact.value), id.as_ref());
-            assert_eq!(fact.display_label.as_deref(), label);
+            assert!(!facts.iter().any(|fact| fact.field == "skill_id"));
+        }
+    }
+
+    #[test]
+    fn skill_facts_choose_one_spelling_in_order_of_evidence() {
+        let context = launch_context(Vec::new());
+        for count in [1, 12] {
+            let started = (0..count)
+                .map(|i| format!("lights:paper-lantern-{i:02}"))
+                .collect();
+            let opened = BTreeSet::from(["Lights:Paper-Lantern-00".into(), "Stone-Bridge".into()]);
+            let unsure = BTreeSet::from(["stone-bridge".into(), "Paper-Lantern".into()]);
+            let facts = context.grouping_facts_with_unsure(
+                SessionAttributionGroupingInput {
+                    source: SnapshotSource::ClaudeCode,
+                    origin: None,
+                    source_session_id: "session-opaque",
+                    observed_at: "2026-07-19T00:00:00Z",
+                    source_version: "claude_jsonl:v1",
+                    first_prompt: None,
+                    provider_skills: &started,
+                    activity_skills: &opened,
+                    repository_hash: None,
+                    source_started_at: None,
+                    transcript_path: Path::new("/missing"),
+                },
+                &unsure,
+            );
+            let skills: Vec<_> = facts
+                .iter()
+                .filter(|fact| fact.field == "skill_id")
+                .map(|f| {
+                    let name = f.display_label.as_deref().unwrap();
+                    assert_eq!(
+                        f.value,
+                        opaque_hmac_id(&context.key, "skill", name).unwrap()
+                    );
+                    (name, f.evidence.kind.as_str(), f.evidence.strength.as_str())
+                })
+                .collect();
+            if count == 1 {
+                assert_eq!(
+                    skills,
+                    [
+                        ("lights:paper-lantern-00", "provider_native", "direct"),
+                        ("Stone-Bridge", "provider_artifact", "direct"),
+                        ("Paper-Lantern", "provider_artifact", "inferred"),
+                    ]
+                );
+            } else {
+                assert_eq!(skills.len(), 8);
+                assert!(skills.iter().all(|(_, k, _)| *k == "provider_native"));
+            }
         }
     }
 

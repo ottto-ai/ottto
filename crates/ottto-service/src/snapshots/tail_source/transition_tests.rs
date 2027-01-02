@@ -1174,3 +1174,29 @@ fn a_touched_codex_rollout_continues_like_claude_under_an_equal_count() {
         money_oracle::assert_equivalent(&codex_cold(&route, paths), &stored);
     }
 }
+
+fn skill_lists_at_their_old_limit<S: FixtureSource>() {
+    let route = route_for(S::INDEX);
+    let path = route.dir.join(S::name());
+    rewrite(&path, &S::lines(3));
+    for (started, opened, cut) in [(8, 32, false), (9, 0, true), (0, 33, true), (10, 34, false)] {
+        let names = |n: usize| (0..n).map(|i| format!("made-up-{i}")).collect();
+        let (mut tail, _native) = complete::<S>(&route, &path, None, |acc| {
+            acc.provider_skills = names(started);
+            acc.activity_skills = names(opened);
+            acc.skill_detector_incomplete = false;
+        });
+        let staged = tail.take_staged_for_test();
+        let mut loaded = SnapshotAccumulator::new(S::SOURCE);
+        S::decode_head(staged.revision, &staged.head, &mut loaded).unwrap();
+        assert_eq!(loaded.skill_detector_incomplete, cut, "{started} {opened}");
+    }
+}
+
+/// [behaviour] An earlier build dropped skills over its limit without a note.
+/// A list that stands at that limit cannot prove that a skill was not used.
+#[test]
+fn a_skill_list_at_its_old_limit_is_incomplete() {
+    skill_lists_at_their_old_limit::<Claude>();
+    skill_lists_at_their_old_limit::<Codex>();
+}

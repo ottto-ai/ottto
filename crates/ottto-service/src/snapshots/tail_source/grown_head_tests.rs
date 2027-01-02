@@ -282,6 +282,7 @@ fn claude_layout() -> String {
         // Stored in the opening-settings fact (v2, v3), never in a head.
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
@@ -306,10 +307,13 @@ fn codex_layout() -> String {
     // fact: none stores bytes in any head. The clock has its own trailer shape.
     s.text()
         .replace("I codex_active: Option<ActiveClock>;", "")
+        // Skill evidence has its own optional page and byte contract.
+        .replace("fact-kind=8;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
@@ -388,10 +392,13 @@ fn pi_layout() -> String {
     // Live markers and fact-only fields store no bytes in any head.
     s.text()
         .replace("I codex_active: Option<ActiveClock>;", "")
+        // Skill evidence has its own optional page and byte contract.
+        .replace("fact-kind=8;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")

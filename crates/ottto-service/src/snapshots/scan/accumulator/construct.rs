@@ -102,6 +102,7 @@ impl SnapshotAccumulator {
             activity_capability_buckets: BTreeMap::new(),
             seen_claude_capability_tool_uses: crate::owned_heap::OwnedMap::new(),
             activity_skills: BTreeSet::new(),
+            skill_use: Default::default(),
             skill_detector_incomplete: false,
             activity_changed_file_hashes: BTreeSet::new(),
             activity_patch_operations: 0,

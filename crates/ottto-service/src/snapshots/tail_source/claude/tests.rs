@@ -36,6 +36,14 @@ pub(in crate::snapshots) fn lines(responses: usize) -> Vec<String> {
                         "cache_read_input_tokens":0,"output_tokens":5}}})
             .to_string(),
         );
+        if i == 0 {
+            lines.push(
+                json!({"type":"user","sessionId":SESSION,"timestamp":at(i),
+                "message":{"role":"user","content":[{"type":"tool_result",
+                "tool_use_id":"toolu_skill","content":"Started"}]}})
+                .to_string(),
+            );
+        }
         if i % 4 == 3 {
             lines.push(
                 json!({"type":"system","subtype":"compact_boundary","sessionId":SESSION,
@@ -361,4 +369,40 @@ fn claude_head_stores_no_counted_requests() {
     assert!(again.head == staged.head, "the head stores no count");
     assert!(again.pages == staged.pages);
     assert!(again.collections == staged.collections);
+}
+
+#[test]
+fn a_skill_call_survives_a_restart_and_its_result_retires_the_page() {
+    let (mut reduction, certificate) = parse(&lines(2));
+    let old = stage(&reduction, &certificate);
+    let page = (Collection::SessionFacts, 8);
+    assert!(!old.pages.contains_key(&page));
+    let acc = reduction.accumulator_for_test();
+    acc.claude_skill_call(
+        &json!({"id":"a","input":{"command":"cat skills/paper-lantern/SKILL.md"}}),
+        "Bash",
+    );
+    let waiting = stage(&reduction, &certificate);
+    assert_eq!(waiting.head, old.head);
+    assert_eq!(waiting.revision, old.revision);
+    assert_eq!(
+        waiting.pages[&page],
+        b"\x08\x01\x00\x01\x00\x01a\x01\x0dpaper-lantern\x00\x01\x01\x00"
+    );
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    load::<Claude>(&old, &mut acc).unwrap();
+    assert!(acc.skill_use.is_empty());
+    let head = load::<Claude>(&waiting, &mut acc).unwrap();
+    assert!(acc.provider_skills.contains(SKILL));
+    assert_eq!(acc.activity_summary().unwrap().skills, ["paper-lantern"]);
+    assert!(acc.activity_skills.is_empty());
+    acc.claude_skill_line(&json!({"type":"user","message":{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"a","content":"Fold a square."}
+    ]}}));
+    let view = PreFinalization::new(&acc, &head.report, head.scalars);
+    let settled = stage_full::<Claude>(&view, &head.certificate, &identity("session.jsonl", false));
+    assert!(!settled.pages.contains_key(&page));
+    load::<Claude>(&settled, &mut acc).unwrap();
+    assert!(acc.skill_use.is_empty());
+    assert!(acc.activity_skills.contains("paper-lantern"));
 }

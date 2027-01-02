@@ -135,21 +135,23 @@ fn fable_context_buckets_survive_restart_and_growth() {
 
     let mut route = route();
     let mut transcript = lines(2);
-    for line in &mut transcript[1..=2] {
+    // The skill result follows the first response.
+    for index in [1, 3] {
+        let line = &mut transcript[index];
         let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
         event["message"]["model"] = "claude-fable-5-2".into();
         event["message"]["usage"]["cache_read_input_tokens"] = 199_990.into();
         *line = event.to_string();
     }
     // The first response has 10 uncached tokens, the second has 11.
-    let (path, key) = super::super::tests::committed_lines(&mut route, "a.jsonl", &transcript[..2]);
+    let (path, key) = super::super::tests::committed_lines(&mut route, "a.jsonl", &transcript[..3]);
     let sealed = len(&path);
     route.index = ScanIndex::load(&route.path).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap();
-    writeln!(file, "{}", transcript[2]).unwrap();
+    writeln!(file, "{}", transcript[3]).unwrap();
     let (_, warm, mode, bytes) = stored(&route, &path, &key);
     assert!(matches!(mode, ReadMode::Tail));
     assert_eq!(bytes, len(&path) - sealed);
