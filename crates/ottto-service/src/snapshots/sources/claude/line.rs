@@ -849,7 +849,10 @@ fn note_claude_capability_calls(
             continue;
         };
         scan::host_dispatch::conductor::call(accumulator, block, timestamp);
-        accumulator.claude_skill_call(block, &name);
+        // The app's log of a request repeats calls that have their result.
+        if string_eq_at(value, &["type"], "assistant") {
+            accumulator.claude_skill_call(block, &name);
+        }
         let Some((capability_id, raw_origin)) = claude_capability_from_tool_name(&name) else {
             continue;
         };

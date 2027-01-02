@@ -429,6 +429,39 @@ fn claude_command_needs_the_following_meta_text() {
     }
 }
 
+/// Claude Code logs what it sends, so a call comes again after its result.
+#[test]
+fn a_logged_request_is_no_new_call() {
+    let bash = |id: &str, command: &str| json!({"type":"tool_use","id":id,"name":"Bash","input":{"command":command}});
+    let calls = json!([
+        bash("looked", "head -4 .agents/skills/paper-lantern/SKILL.md"),
+        bash("read", "cat .agents/skills/stone-bridge/SKILL.md"),
+        {"type":"tool_use","id":"started","name":"Skill","input":{"skill":"river-boat"}},
+    ]);
+    let results = json!([
+        {"type":"tool_result","tool_use_id":"looked","content":TOP},
+        {"type":"tool_result","tool_use_id":"read","is_error":true,
+            "content":"Exit code 1\ncat: .agents/skills/stone-bridge/SKILL.md: No such file or directory"},
+        {"type":"tool_result","tool_use_id":"started","content":"Launching skill: river-boat"},
+    ]);
+    let mut acc = start(ClaudeCode);
+    for (kind, role, content) in [
+        ("assistant", "assistant", &calls),
+        ("user", "user", &results),
+        ("api-request-blob", "assistant", &calls),
+        ("api-request-blob", "user", &results),
+        ("api-request-blob", "assistant", &calls),
+    ] {
+        apply_claude_code_line(
+            &json!({"type":kind,"message":{"role":role,"content":content}}),
+            &mut acc,
+        );
+    }
+    assert!(acc.provider_skills.iter().eq(["river-boat"]));
+    assert!(acc.activity_skills.is_empty());
+    assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+}
+
 /// The desktop app marks the command row as meta too, and can add a skill of
 /// its own this way.
 #[test]
