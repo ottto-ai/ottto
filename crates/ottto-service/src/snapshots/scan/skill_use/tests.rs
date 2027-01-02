@@ -1,4 +1,5 @@
 use super::*;
+use crate::durable_tail_codec::{Dec, Durable, Enc};
 use crate::snapshots::{apply_claude_code_line, apply_codex_line, apply_pi_line, SnapshotSource};
 use serde_json::json;
 use SnapshotSource::{ClaudeCode, Codex, Pi};
@@ -1243,7 +1244,7 @@ fn one_call_or_result_keeps_a_bounded_number_of_names() {
             format!("cat skills/{{{}}}/SKILL.md", many.join(",")),
         ] {
             let acc = run(source, &command, &blocks);
-            assert!(acc.activity_skills.len() <= 33 && acc.skill_detector_incomplete);
+            assert!(acc.activity_skills.len() <= 64 && acc.skill_detector_incomplete);
             assert!(acc.skill_use.valid());
         }
         let mut acc = start(source);
@@ -1252,6 +1253,32 @@ fn one_call_or_result_keeps_a_bounded_number_of_names() {
         acc.skill_use.unsure.insert("n".repeat(129));
         assert!(!acc.skill_use.valid());
     }
+}
+
+/// A page that is too large counts as damaged, and the file is read again.
+#[test]
+fn the_largest_state_fits_its_saved_page() {
+    let long = |i: usize| format!("{i:0>128}");
+    let mut state = SkillUse {
+        unsure: (0..=MAX_ACTIVITY_SKILLS).map(long).collect(),
+        open: Vec::new(),
+    };
+    for i in 0..=MAX_OPEN {
+        state.open.push(SkillOpenCall {
+            waits_for: Wait::Cell,
+            id: "i".repeat(MAX_ID),
+            name: Some(long(i)),
+            reads: Read::File,
+            first: true,
+            last: true,
+            shown: Shown::Unclear,
+        });
+    }
+    assert!(state.valid());
+    let page = Enc::count_write(MAX_PAGE, |e| state.put(e)).unwrap();
+    let back = SkillUse::take(&mut Dec::new(&page)).unwrap();
+    assert!(back.valid());
+    assert_eq!((back.unsure.len(), back.open.len()), (257, 33));
 }
 
 #[test]

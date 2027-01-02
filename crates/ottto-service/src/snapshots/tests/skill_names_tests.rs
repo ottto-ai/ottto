@@ -145,10 +145,10 @@ fn lines(source: SnapshotSource, way: &str) -> Vec<Value> {
         }),
         "pending" => each(&|name| vec![command(source, &format!("open-{name}"), &read(name))]),
         // More names than an upload takes, of every strength, last ones first.
-        _ => (0..60)
+        _ => (0..300)
             .rev()
             .flat_map(|i| {
-                let name = format!("skill-{}", i * 7 % 60);
+                let name = format!("skill-{}", i * 7 % 300);
                 match i % 3 {
                     0 => started(source, &name),
                     1 => opened(source, &name),
@@ -217,7 +217,7 @@ fn odd_skill_names_are_sent_as_the_receiver_takes_them() {
                 skills.is_sorted_by(|a, b| a < b),
                 "{case}: sorted, and no name twice: {skills:?}"
             );
-            assert!(skills.len() <= 32, "{case}");
+            assert!(skills.len() <= 256, "{case}");
             bodies.insert(case, body);
         }
     }

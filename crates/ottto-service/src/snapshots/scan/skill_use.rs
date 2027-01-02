@@ -24,8 +24,8 @@ const MAX_ID: usize = 512;
 /// The longest call and the longest result that are looked at. What is longer
 /// can have shown a skill.
 const MAX_TEXT: usize = 1024 * 1024;
-/// More than 33 names and 33 calls can take.
-pub(in crate::snapshots) const MAX_PAGE: usize = 32 * 1024;
+/// More than all names and all waiting calls can take.
+pub(in crate::snapshots) const MAX_PAGE: usize = 64 * 1024;
 
 #[derive(Clone, Default)]
 pub(in crate::snapshots) struct SkillUse {

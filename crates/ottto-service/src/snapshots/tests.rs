@@ -775,12 +775,12 @@ fn claude_skill_evidence_separates_invocations_from_references() {
 
     // Bounded: one name past the wire cap is kept, so truncation shows.
     let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
-    for index in 0..40 {
+    for index in 0..300 {
         apply_claude_code_line(
             &tool_use(
                 &format!("r{index}"),
                 "Read",
-                json!({"file_path": format!("/skills/skill-{index:02}/SKILL.md")}),
+                json!({"file_path": format!("/skills/skill-{index:03}/SKILL.md")}),
             ),
             &mut accumulator,
         );
@@ -790,7 +790,7 @@ fn claude_skill_evidence_separates_invocations_from_references() {
             ]}}),
             &mut accumulator,
         );
-        accumulator.note_provider_skill(Some(format!("invoked-{index:02}")));
+        accumulator.note_provider_skill(Some(format!("invoked-{index:03}")));
     }
     assert_eq!(accumulator.activity_skills.len(), MAX_ACTIVITY_SKILLS + 1);
     assert_eq!(accumulator.provider_skills.len(), MAX_ACTIVITY_SKILLS + 1);
