@@ -5,10 +5,9 @@ use super::{ActivityCallTool, SnapshotAccumulator};
 use crate::composition_kinds::names::{ends_as_codex_item, named_by_id};
 use crate::snapshots::{
     activity_bucket_from_timestamp, bounded_activity_counts, bounded_activity_label,
-    bounded_tool_usage_name, codex_dictionary_slots, for_each_skill_md_reference,
-    nested_unified_exec_tools, timestamp_is_after, timestamp_is_before, SessionArtifact,
-    SnapshotActivitySummary, SnapshotCapabilityBucket, SnapshotCapabilityCount, SnapshotSource,
-    MAX_ACTIVITY_SKILLS, MAX_SESSION_ARTIFACTS,
+    bounded_tool_usage_name, codex_dictionary_slots, nested_unified_exec_tools, timestamp_is_after,
+    timestamp_is_before, SessionArtifact, SnapshotActivitySummary, SnapshotCapabilityBucket,
+    SnapshotCapabilityCount, SnapshotSource, MAX_ACTIVITY_SKILLS, MAX_SESSION_ARTIFACTS,
 };
 use std::collections::BTreeMap;
 
@@ -60,11 +59,7 @@ impl SnapshotAccumulator {
         );
         self.activity_changed_file_hashes
             .extend(std::mem::take(&mut other.activity_changed_file_hashes));
-        self.activity_skills
-            .extend(std::mem::take(&mut other.activity_skills));
-        self.provider_skills
-            .extend(std::mem::take(&mut other.provider_skills));
-        self.skill_detector_incomplete |= other.skill_detector_incomplete;
+        self.merge_skill_use(other);
         self.tool_usage_truncated |= other.tool_usage_truncated;
         self.add_artifacts(std::mem::take(&mut other.artifacts));
         Some(())
@@ -126,22 +121,6 @@ impl SnapshotAccumulator {
         }
     }
 
-    /// SKILL.md references in tool input (Codex arguments, Claude Read/Bash).
-    /// Keeps one name past the wire cap so the backend still sees truncation.
-    /// The first spelling wins: `Foo/SKILL.md` and `foo/SKILL.md` are one
-    /// skill, and the backend keys uploaded names by their exact bytes.
-    pub(in crate::snapshots) fn note_activity_skills(&mut self, material: &str) {
-        let skills = &mut self.activity_skills;
-        let named_all = for_each_skill_md_reference(material, |name| {
-            if skills.len() <= MAX_ACTIVITY_SKILLS
-                && !skills.iter().any(|seen| seen.eq_ignore_ascii_case(&name))
-            {
-                skills.insert(name);
-            }
-        });
-        self.skill_detector_incomplete |= !named_all;
-    }
-
     pub(in crate::snapshots) fn note_capability_call(
         &mut self,
         timestamp: Option<&str>,
@@ -201,14 +180,29 @@ impl SnapshotAccumulator {
         } else {
             0
         };
-        // v2: v1's capability counts plus a skill detector that named every
-        // SKILL.md reference it saw. Only v2 may later back "no skill used".
-        // A folder named like an id is not in the list, so it is not named.
+        let unsure = self.skill_use.inferred();
+        let mut incomplete = self.skill_detector_incomplete || self.skill_use.unnamed();
+        let mut skills = Vec::new();
+        for (name, _, _) in crate::session_attribution::skill_evidence(
+            &self.provider_skills,
+            &self.activity_skills,
+            &unsure,
+        ) {
+            // The server takes only these names. Another one refuses the upload.
+            if named_by_id(name) || bounded_activity_label(name).as_ref() != Some(name) {
+                incomplete = true;
+            } else if skills.len() < MAX_ACTIVITY_SKILLS {
+                skills.push(name.clone());
+            } else {
+                incomplete = true;
+            }
+        }
+        // The strongest names are kept, in the order the server hashes them.
+        skills.sort_unstable();
+        // Only a session that named every read can support "no skill used".
         let capability_collection_version =
             self.source.emits_capability_collection_version().then(|| {
-                if self.skill_detector_incomplete
-                    || self.activity_skills.iter().any(|name| named_by_id(name))
-                {
+                if incomplete {
                     "agent_capability_usage:v1"
                 } else {
                     "agent_capability_usage:v2"
@@ -220,7 +214,7 @@ impl SnapshotAccumulator {
             || self.activity_patch_operations > 0
             || self.activity_web_searches > 0
             || self.activity_subagent_spawns > 0
-            || !self.activity_skills.is_empty();
+            || !skills.is_empty();
         has_activity.then(|| SnapshotActivitySummary {
             capability_collection_version,
             tool_calls,
@@ -240,21 +234,7 @@ impl SnapshotAccumulator {
             mcp_tool_counts: bounded_activity_counts(&self.activity_mcp_tool_counts, 32),
             capability_counts,
             capability_buckets,
-            // A reference to an invoked skill uploads the invocation's
-            // (lowercased) spelling, the one its `skill_id` fact hashes, so
-            // backend promotion of these names finds that fact.
-            skills: self
-                .activity_skills
-                .iter()
-                .filter(|name| !named_by_id(name))
-                .take(MAX_ACTIVITY_SKILLS)
-                .map(|skill| {
-                    self.provider_skills
-                        .get(&skill.to_ascii_lowercase())
-                        .unwrap_or(skill)
-                        .clone()
-                })
-                .collect(),
+            skills,
         })
     }
 

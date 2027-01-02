@@ -591,7 +591,7 @@ pub(in crate::snapshots) fn apply_claude_code_line(
         accumulator.origin.is_sidechain =
             Some(accumulator.origin.is_sidechain.unwrap_or(false) || sidechain);
     }
-    accumulator.note_provider_skill(string_at(value, &["attributionSkill"]));
+    accumulator.claude_skill_line(value);
     let timestamp = string_at(value, &["timestamp"])
         .or_else(|| string_at(value, &["created_at"]))
         .or_else(|| string_at(value, &["message", "created_at"]));
@@ -827,34 +827,6 @@ pub(in crate::snapshots) fn claude_response_tool_uses(value: &Value) -> BTreeMap
         .collect()
 }
 
-/// Skill evidence from one Claude tool call: a `Skill` invocation (provider
-/// native, like the `attributionSkill` marker) or a SKILL.md reference read by
-/// `Read`/`Bash` (provider artifact). Never counts tools: Claude's tool totals
-/// come from its own classifier.
-fn note_claude_skill_signal(
-    name: &str,
-    input: Option<&Value>,
-    accumulator: &mut SnapshotAccumulator,
-) {
-    let Some(input) = input else {
-        return;
-    };
-    match name {
-        "Skill" => accumulator.note_provider_skill(string_at(input, &["skill"])),
-        "Read" => {
-            if let Some(path) = input.get("file_path").and_then(Value::as_str) {
-                accumulator.note_activity_skills(path);
-            }
-        }
-        "Bash" => {
-            if let Some(command) = input.get("command").and_then(Value::as_str) {
-                accumulator.note_activity_skills(command);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn note_claude_capability_calls(
     value: &Value,
     timestamp: Option<&str>,
@@ -877,7 +849,10 @@ fn note_claude_capability_calls(
             continue;
         };
         scan::host_dispatch::conductor::call(accumulator, block, timestamp);
-        note_claude_skill_signal(&name, block.get("input"), accumulator);
+        // The app's log of a request repeats calls that have their result.
+        if string_eq_at(value, &["type"], "assistant") {
+            accumulator.claude_skill_call(block, &name);
+        }
         let Some((capability_id, raw_origin)) = claude_capability_from_tool_name(&name) else {
             continue;
         };

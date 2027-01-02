@@ -581,7 +581,11 @@ fn decode_envelope<S: TailSource, L, T>(
     let report = JsonlReadReport::take(&mut d)?;
     let scalars = <(usize, usize, bool)>::take(&mut d)?;
     let lead = lead(&mut d)?;
-    let acc = take_fields(&mut d)?;
+    let mut acc = take_fields(&mut d)?;
+    // Heads from before the one limit kept 9 started and 33 opened skills and
+    // did not note that more were left out.
+    acc.skill_detector_incomplete |=
+        acc.provider_skills.len() == 9 || acc.activity_skills.len() == 33;
     let trailer = trailer(&mut d)?;
     d.finish()?;
     let head = DecodedHead {
@@ -873,23 +877,37 @@ enum Fact {
     McpServers = 6,
     /// Presence is the evidence. An old head has no such page.
     EntrypointInherited = 7,
+    SkillUse = 8,
 }
-const FACTS: [Fact; 8] = [
-    Fact::Title,
-    Fact::FirstPrompt,
-    Fact::Workspace,
-    Fact::OpeningSettings,
-    Fact::AgentLabel,
-    Fact::CodexPrelude,
-    Fact::McpServers,
-    Fact::EntrypointInherited,
-];
 
 impl SnapshotSource {
     fn session_facts(self) -> &'static [Fact] {
+        use Fact::{
+            AgentLabel, CodexPrelude, EntrypointInherited, FirstPrompt, McpServers,
+            OpeningSettings, SkillUse, Title, Workspace,
+        };
         match self {
-            Self::ClaudeCode => &FACTS,
-            Self::Codex | Self::Pi => &FACTS[..Fact::EntrypointInherited as usize],
+            Self::ClaudeCode => &[
+                Title,
+                FirstPrompt,
+                Workspace,
+                OpeningSettings,
+                AgentLabel,
+                CodexPrelude,
+                McpServers,
+                EntrypointInherited,
+                SkillUse,
+            ],
+            Self::Codex | Self::Pi => &[
+                Title,
+                FirstPrompt,
+                Workspace,
+                OpeningSettings,
+                AgentLabel,
+                CodexPrelude,
+                McpServers,
+                SkillUse,
+            ],
         }
     }
 }
@@ -924,6 +942,7 @@ impl Fact {
             Self::AgentLabel => acc.codex_agent_label.is_some(),
             Self::CodexPrelude => acc.session_start.has_codex_prelude(),
             Self::McpServers => acc.session_start.has_mcp_roster(),
+            Self::SkillUse => !acc.skill_use.is_empty(),
             Self::EntrypointInherited => acc.origin.entrypoint_inherited == Some(true),
         }
     }
@@ -947,6 +966,7 @@ impl Fact {
             e.varint(version)?;
         }
         match self {
+            Self::SkillUse => acc.skill_use.put(e),
             Self::EntrypointInherited => Ok(()),
             Self::Title => acc.title.put(e),
             Self::FirstPrompt => {
@@ -989,9 +1009,11 @@ impl Fact {
         page: u64,
         d: &mut Dec<'_>,
     ) -> Result<(Self, u64), ReconstructCause> {
-        let fact = usize::try_from(page)
-            .ok()
-            .and_then(|at| source.session_facts().get(at).copied())
+        let fact = source
+            .session_facts()
+            .iter()
+            .copied()
+            .find(|fact| *fact as u64 == page)
             .ok_or(ReconstructCause::INCOMPATIBLE)?;
         if d.varint()? != page {
             return Err(ReconstructCause::Corrupt);
@@ -1028,6 +1050,15 @@ impl Fact {
         let mut d = Dec::new(bytes);
         let (fact, version) = Self::tag(into.source, page, &mut d)?;
         match fact {
+            Self::SkillUse => {
+                if d.remaining() > scan::skill_use::MAX_PAGE {
+                    return Err(ReconstructCause::Corrupt);
+                }
+                into.skill_use = scan::skill_use::SkillUse::take(&mut d)?;
+                if !into.skill_use.valid() {
+                    return Err(ReconstructCause::Corrupt);
+                }
+            }
             Self::EntrypointInherited => {
                 if into.origin.entrypoint.is_none() {
                     return Err(ReconstructCause::Corrupt);
@@ -1294,6 +1325,7 @@ head_fields! {
         I activity_capability_buckets: BTreeMap<(String, String, String), u64>,
         I seen_claude_capability_tool_uses: crate::owned_heap::OwnedMap<String, ()>,
         N activity_skills: BTreeSet<String>,
+        I skill_use: scan::skill_use::SkillUse,
         N skill_detector_incomplete: bool,
         I activity_changed_file_hashes: BTreeSet<String>,
         N activity_patch_operations: u64,

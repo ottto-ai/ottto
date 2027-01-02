@@ -184,8 +184,8 @@ impl SnapshotSource {
     /// Codex counts all ordinary tool calls it recognizes by name plus MCP
     /// calls and reports web searches and subagent starts separately.
     /// Claude Code's capability classifier covers only an allowlisted subset,
-    /// so Claude Code reports zero to avoid a partial total, while Pi omits
-    /// the summary.
+    /// so Claude Code reports zero to avoid a partial total. Pi reports
+    /// only skill names.
     pub(super) const fn has_complete_tool_total(self) -> bool {
         match self {
             Self::Codex => true,
@@ -195,8 +195,7 @@ impl SnapshotSource {
 
     /// Whether this source reports a capability collection version.
     /// Codex and Claude Code run a capability and skill detector and report
-    /// its version even when it counts nothing. Pi collects no capability
-    /// calls or skills.
+    /// its version even when it counts nothing. Pi collects no capability calls.
     pub(super) const fn emits_capability_collection_version(self) -> bool {
         match self {
             Self::Codex | Self::ClaudeCode => true,
