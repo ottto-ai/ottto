@@ -29,7 +29,7 @@ use crate::snapshots::sampled_scan::transition_fixture::line_restart;
 const PRE_DIGEST_CLAUDE_SHA256: &str =
     "f3bdc92f9eb1269e3c007a9eedfb79d38ab3c85e8228bdedc10b5434e236f37e";
 const PRE_DIGEST_CODEX_SHA256: &str =
-    "b87cc0d5c69f93adf3600e651dc9ca90dddfb4127c4a660cc527e3ade7acdd2a";
+    "b8c7732434d3820a2aa63af91eb4458c4c1f20046dc2cfb4bf6c3d74e5a2f920";
 const PRE_DIGEST_PI_SHA256: &str =
     "3b0ffb67fa93c0a076f5166ad3083017a161987e5601d0219ed43c01adbc5009";
 

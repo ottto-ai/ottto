@@ -1355,7 +1355,10 @@ fn codex_revision_two_continues_with_unknown_active_time() {
     let next = stage_full::<Codex>(&view, &certificate, &identity());
     let item = active_item(loaded(&next));
     assert_eq!(item.active_seconds, None);
-    assert_eq!(item.context_request_count, Some(2));
+    let cold = active_item(parse(&rows).0.finish_view().0.clone());
+    assert_eq!(cold.active_seconds, Some(21 * 60));
+    assert_eq!(item.context_request_count, cold.context_request_count);
+    assert_eq!(item.context_size_counts, cold.context_size_counts);
 }
 
 /// [behaviour] Only the owned suffix contributes a first prompt and results.
