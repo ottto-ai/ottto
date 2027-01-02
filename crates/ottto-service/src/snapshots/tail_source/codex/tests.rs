@@ -1333,6 +1333,67 @@ fn codex_active_time_at_every_restart() {
     }
 }
 
+fn as_revision_two(staged: &mut StagedFile, acc: &SnapshotAccumulator) {
+    let clock = Enc::count_write(usize::MAX, |e| acc.codex_active.put(e)).unwrap();
+    assert!(staged.head.ends_with(&clock));
+    staged.head.truncate(staged.head.len() - clock.len());
+    staged.revision = 2;
+}
+
+/// [behaviour] The skill result closes the saved read and advances a known clock.
+#[test]
+fn codex_skill_read_and_active_time_at_every_restart() {
+    let mut rows = active_rows();
+    rows.push(
+        json!({"timestamp":at(35),"type":"response_item","payload":{
+            "type":"function_call","name":"exec_command","call_id":"read",
+            "arguments":json!({"cmd":"cat skills/paper-lantern/SKILL.md"}).to_string()
+        }})
+        .to_string(),
+    );
+    let open = rows.len();
+    rows.push(
+        json!({"timestamp":at(37),"type":"response_item","payload":{
+            "type":"function_call_output","call_id":"read","output":"Fold a square."
+        }})
+        .to_string(),
+    );
+
+    let cold = active_item(parse(&rows).0.finish_view().0.clone());
+    let skills = cold.activity_summary.unwrap().skills;
+    assert_eq!(skills, ["paper-lantern"]);
+    assert_eq!(cold.active_seconds, Some(24 * 60));
+    for split in 1..=rows.len() {
+        let (prefix, certificate) = parse(&rows[..split]);
+        let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+        let resume = |saved: &StagedFile| {
+            let mut tail = loaded(saved);
+            if split == open {
+                assert!(!tail.skill_use.is_empty());
+            }
+            for row in &rows[split..] {
+                apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+            }
+            assert!(tail.skill_use.is_empty());
+            assert!(tail.activity_skills.contains("paper-lantern"));
+            let item = active_item(tail);
+            assert_eq!(
+                item.activity_summary.unwrap().skills,
+                skills,
+                "split {split}"
+            );
+            item.active_seconds
+        };
+        assert_eq!(resume(&staged), cold.active_seconds, "split {split}");
+        if split == open {
+            assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
+            as_revision_two(&mut staged, prefix.finish_view().0);
+            assert_eq!(loaded(&staged).codex_active, None);
+            assert_eq!(resume(&staged), None);
+        }
+    }
+}
+
 /// [behaviour] A saved position before the first prompt can resume with
 /// counted requests and no clock, including across the next save.
 #[test]
@@ -1341,10 +1402,7 @@ fn codex_revision_two_continues_with_unknown_active_time() {
     let (prefix, certificate) = parse(&rows[..3]);
     let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
     let acc = prefix.finish_view().0;
-    let clock = Enc::count_write(usize::MAX, |e| acc.codex_active.put(e)).unwrap();
-    assert!(staged.head.ends_with(&clock));
-    staged.head.truncate(staged.head.len() - clock.len());
-    staged.revision = 2;
+    as_revision_two(&mut staged, acc);
     let mut tail = loaded(&staged);
     assert_eq!(tail.codex_active, None);
     assert_eq!(tail.counted_requests, acc.counted_requests);
