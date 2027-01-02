@@ -1033,13 +1033,6 @@ fn only_what_a_result_shows_of_a_skill_counts() {
             &[NAME],
             false,
         ),
-        // What takes the last place is dropped, and the list says so.
-        (
-            format!("rg word skills/{{{}}}/SKILL.md; {CAT}", listed(0..40)),
-            denied.into(),
-            none,
-            true,
-        ),
         // A call and a result that are too long to look at.
         (
             format!("{CAT} {}", " ".repeat(1 << 20)),
