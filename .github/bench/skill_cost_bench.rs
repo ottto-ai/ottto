@@ -193,6 +193,32 @@ fn status(field: &str) -> u64 {
         .parse()
         .unwrap()
 }
+/// Loads the whole program file, so that no later peak counts its pages.
+fn load_program() {
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_str().unwrap();
+    let mut loaded = 0;
+    for line in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {
+        if !line.ends_with(exe) || !line.split_whitespace().nth(1).unwrap().starts_with('r') {
+            continue;
+        }
+        let (from, to) = line
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let at = |hex| usize::from_str_radix(hex, 16).unwrap();
+        let (from, to) = (at(from), at(to));
+        // SAFETY: the range is a readable mapping of this process; 22 is
+        // MADV_POPULATE_READ, which only loads pages.
+        let done = unsafe { libc::madvise(from as *mut libc::c_void, to - from, 22) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        loaded += to - from;
+    }
+    assert!(loaded > 0);
+    println!("SKILL_COST program_kb={}", loaded / 1024);
+}
 /// What `work` costs: milliseconds, and kilobytes above what was held before.
 fn measured<T>(label: &str, work: impl FnOnce() -> T) -> T {
     std::fs::write("/proc/self/clear_refs", "5").unwrap();
@@ -222,6 +248,7 @@ fn run<S: Lines>(app: &str, name: &str) {
         "SKILL_COST {app} {name} file_kb={}",
         path.metadata().unwrap().len() / 1024
     );
+    load_program();
     let key = measured(&format!("{app} {name} start"), || {
         let (tail, native) = complete::<S>(&route, &path, None, |_| {});
         let key = tail.key.clone();

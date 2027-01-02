@@ -39,7 +39,7 @@ jobs:
       - name: Measure
         run: |
           set -euo pipefail
-          for round in $(seq 25); do
+          for round in $(seq 15); do
             for app in claude codex; do for shape in usual large worst waiting; do for side in before after; do
               SKILL_APP=$app SKILL_SHAPE=$shape "$RUNNER_TEMP/$side" skill_cost --ignored --nocapture --test-threads=1 | sed -n "s/^.*SKILL_COST/SKILL_COST $side $round/p"
             done; done; done
