@@ -18,6 +18,14 @@ crate::durable_tail_codec::durable_struct!(ActiveClock {
 });
 
 impl ActiveClock {
+    /// A present but undecodable page still counts toward the head's fact
+    /// count. This impossible unstarted clock is discarded at validation.
+    pub(in crate::snapshots) const DAMAGED: Self = Self {
+        first_ns: 0,
+        last_ns: None,
+        total_ns: 1,
+    };
+
     pub(in crate::snapshots) fn started(&self) -> bool {
         self.last_ns.is_some()
     }

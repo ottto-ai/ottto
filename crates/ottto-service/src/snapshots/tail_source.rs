@@ -263,8 +263,8 @@ pub(in crate::snapshots) struct CollectionSpec {
     /// Staged with its table entry even when empty, so a load can tell an
     /// empty collection from a missing one.
     pub(in crate::snapshots) required: bool,
-    /// Its pages hold private strings: a rewrite or removal of a committed
-    /// page stages `Change::DropsPrivate`, so the old value is purged.
+    /// The collection can hold private strings. Replacing one or removing
+    /// a committed page stages `Change::DropsPrivate` to purge the old value.
     pub(in crate::snapshots) private: bool,
 }
 
@@ -1068,7 +1068,15 @@ impl Fact {
         let mut d = Dec::new(bytes);
         let (fact, version) = Self::tag(into.source, page, &mut d)?;
         match fact {
-            Self::CodexActive => into.codex_active = Some(ActiveClock::take(&mut d)?),
+            Self::CodexActive => {
+                // Only the display payload is optional. The tag, version and
+                // the store's page membership must still match.
+                let clock = ActiveClock::take(&mut d)
+                    .ok()
+                    .filter(|_| d.finish().is_ok());
+                into.codex_active = Some(clock.unwrap_or(ActiveClock::DAMAGED));
+                return Ok(());
+            }
             Self::SkillUse => {
                 if d.remaining() > scan::skill_use::MAX_PAGE {
                     return Err(ReconstructCause::Corrupt);

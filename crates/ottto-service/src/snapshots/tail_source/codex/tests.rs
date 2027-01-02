@@ -1338,6 +1338,7 @@ fn codex_clock_page_tracks_the_saved_position() {
     use crate::snapshots::state_v2::Change;
 
     let (mut prefix, certificate) = parse(&active_rows()[..3]);
+    prefix.accumulator_for_test().title = Some("First".into());
     let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
     assert_eq!(staged.pages[&CLOCK], [9, 1, 0, 0, 0]);
     let mut base = TailBase::new(&staged.head);
@@ -1358,18 +1359,26 @@ fn codex_clock_page_tracks_the_saved_position() {
     assert_eq!(changed.head, staged.head);
     assert_eq!(changed.pages.len(), 1);
     assert_eq!(changed.pages[&CLOCK], [9, 1, 2, 1, 6, 2]);
+    assert_eq!(changed.change, Change::Ordinary);
+    prefix.accumulator_for_test().title = Some("Second".into());
+    assert_eq!(stage(&prefix).unwrap().change, Change::DropsPrivate);
+    prefix.accumulator_for_test().title = Some("First".into());
     prefix.accumulator_for_test().codex_active = None;
     let unknown = stage(&prefix).unwrap();
+    assert_eq!(unknown.change, Change::DropsPrivate);
     assert!(unknown.obsolete.contains(&CLOCK));
     assert!(unknown.pages.is_empty());
 }
 
-/// [behaviour] A clock outside its event span loses only the duration.
+/// [behaviour] A damaged clock payload loses only the duration.
 #[test]
-fn codex_continues_with_an_impossible_clock_unknown() {
+fn codex_continues_with_unknown_time_for_a_damaged_clock() {
     let (prefix, certificate) = parse(&active_rows());
     let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
     for payload in [
+        vec![],
+        vec![0, 1],
+        vec![0, 0, 0, 1],
         vec![0, 0, 1],
         vec![4, 1, 2, 0],
         vec![0, 1, 2, 2],

@@ -25,6 +25,8 @@ fn previous_release_workspace_fact_and_per_kind_versions() {
         SnapshotSource::Pi,
     ] {
         let mut acc = SnapshotAccumulator::new(source);
+        // The historical checkpoint carries only its workspace fact.
+        acc.codex_active = None;
         read_fact_page(2, PREVIOUS, &mut acc).unwrap();
         assert_eq!(
             acc.workspace_path.as_deref(),
