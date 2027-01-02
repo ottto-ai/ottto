@@ -2167,8 +2167,10 @@ fn active_time_follows_a_continuous_codex_group() {
         &second,
     );
     let (_, scan) = scan(&root, ScanIndex::default(), 10);
-    assert_eq!(scan.snapshots.len(), 1);
-    assert_eq!(scan.snapshots[0].active_seconds, Some(180));
+    assert_eq!(scan.snapshots.len(), 2, "one alias per physical member");
+    for item in scan.snapshots {
+        assert_eq!(item.active_seconds, Some(180));
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
