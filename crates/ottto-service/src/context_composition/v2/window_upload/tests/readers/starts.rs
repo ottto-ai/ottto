@@ -716,6 +716,8 @@ fn a_fresh_agent_created_thread_divides_its_start() {
         assert_eq!(read(&lines, split), fresh, "saved after {split}");
     }
     for (key, value) in [
+        ("forked_from_id", json!("")),
+        ("forked_from_id", json!(123)),
         ("forked_from_id", json!("parent")),
         (
             "history_base",
