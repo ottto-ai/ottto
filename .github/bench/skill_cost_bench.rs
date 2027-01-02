@@ -58,10 +58,16 @@ fn shape(name: &str) -> Shape {
     }
 }
 
+/// The longest name that is kept, where every call reads many skills.
+fn skill(s: &Shape, i: usize) -> String {
+    let width = if s.names > 1 { 120 } else { 1 };
+    format!("made-up-{i:0>width$}")
+}
+
 fn command(s: &Shape, i: usize) -> String {
     if i % s.skill_every == 0 {
         let files: Vec<String> = (0..s.names)
-            .map(|n| format!(".agents/skills/made-up-{}/SKILL.md", i + n))
+            .map(|n| format!(".agents/skills/{}/SKILL.md", skill(s, i + n)))
             .collect();
         return format!(
             "cd /tmp/made-up && cat {} | head -400; git status --short",
@@ -76,8 +82,8 @@ fn answer(s: &Shape, i: usize) -> String {
     if i % s.skill_every == 0 {
         for n in 0..s.names {
             text += &format!(
-                "---\nname: made-up-{}\ndescription: A made-up skill.\n---\n\n# Made up\n\n",
-                i + n
+                "---\nname: {}\ndescription: A made-up skill.\n---\n\n# Made up\n\n",
+                skill(s, i + n)
             );
             for line in 0..20 {
                 text += &format!("{BODY}{line}\n");
