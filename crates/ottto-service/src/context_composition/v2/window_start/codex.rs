@@ -6,8 +6,8 @@ use super::super::file::{loaded_name, tool_entries, Source};
 use super::saved::Origin;
 use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
 use crate::codex_prelude_footprint::{
-    base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
-    HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
+    base_instructions, declares_inherited_history, response_item_kind, ResponseItem,
+    BASE_INSTRUCTIONS_KIND, HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
 };
 use crate::composition_kinds::{
     self as kinds, names, ContentLabel, LineCtx, Part, Request1, Verdict,
@@ -63,7 +63,7 @@ impl Pending {
     /// Only the outer header can open a fresh start. An inherited prefix
     /// cannot be reconstructed from the child's own lines.
     pub(in super::super) fn first(meta: &Value) -> Option<Self> {
-        if declares_fork(meta) {
+        if declares_inherited_history(meta) {
             return None;
         }
         let mut start = Self::new();

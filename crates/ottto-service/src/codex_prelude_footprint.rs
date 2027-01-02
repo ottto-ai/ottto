@@ -445,15 +445,26 @@ fn note_session_meta(prelude: &mut CodexPrelude, session_id: &mut Option<String>
     prelude.base_instructions_chars = base_instructions(meta).map_or(0, char_count);
 }
 
-pub(crate) fn declares_fork(meta: &Value) -> bool {
-    let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
+fn agent_created(meta: &Value) -> bool {
     meta.get("thread_source").and_then(Value::as_str) == Some("agent_created_thread")
-        || meta
-            .get("forked_from_id")
+}
+
+pub(crate) fn declares_fork(meta: &Value) -> bool {
+    agent_created(meta) || declares_inherited_history(meta)
+}
+
+/// Whether the header indicates copied or referenced history.
+pub(crate) fn declares_inherited_history(meta: &Value) -> bool {
+    let present = |key: &str| meta.get(key).is_some_and(|value| !value.is_null());
+    // A created thread needs an absent parent marker even if the id is malformed.
+    let forked = if agent_created(meta) {
+        present("forked_from_id")
+    } else {
+        meta.get("forked_from_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
-        || present("history_base")
-        || present("subagent_history_start_ordinal")
+    };
+    forked || present("history_base") || present("subagent_history_start_ordinal")
 }
 
 pub(crate) fn base_instructions(meta: &Value) -> Option<&str> {
