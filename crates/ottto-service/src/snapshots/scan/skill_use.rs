@@ -110,7 +110,10 @@ impl SkillUse {
 
     pub(in crate::snapshots) fn valid(&self) -> bool {
         let calls = self.open.iter();
-        self.open.len() <= MAX_OPEN + 1
+        let typed = |call: &&SkillOpenCall| call.waits_for == Wait::NextUser;
+        let typed = calls.clone().filter(typed).count();
+        typed <= 1
+            && self.open.len() - typed <= MAX_OPEN
             && self.unsure.len() <= MAX_ACTIVITY_SKILLS + 1
             && calls.clone().all(|call| call.id.len() <= MAX_ID)
             && calls

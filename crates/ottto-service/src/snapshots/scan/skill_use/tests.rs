@@ -1265,7 +1265,7 @@ fn the_largest_state_fits_its_saved_page() {
     };
     for i in 0..=MAX_OPEN {
         state.open.push(SkillOpenCall {
-            waits_for: Wait::Cell,
+            waits_for: if i == 0 { Wait::NextUser } else { Wait::Cell },
             id: "i".repeat(MAX_ID),
             name: Some(long(i)),
             reads: Read::File,
@@ -1279,6 +1279,9 @@ fn the_largest_state_fits_its_saved_page() {
     let back = SkillUse::take(&mut Dec::new(&page)).unwrap();
     assert!(back.valid());
     assert_eq!((back.unsure.len(), back.open.len()), (257, 33));
+    // The place of the typed command is no place for another call.
+    state.open[0].waits_for = Wait::Cell;
+    assert!(!state.valid());
 }
 
 #[test]
