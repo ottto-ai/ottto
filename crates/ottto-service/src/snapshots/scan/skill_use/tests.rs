@@ -429,6 +429,27 @@ fn claude_command_needs_the_following_meta_text() {
     }
 }
 
+/// The desktop app marks the command row as meta too, and can add a skill of
+/// its own this way.
+#[test]
+fn a_command_row_that_is_meta_starts_its_skill() {
+    let mut acc = start(ClaudeCode);
+    for content in [
+        json!([{"type":"text","text":"[Image: source: made-up.png]"}]),
+        json!("<command-message>paper-lantern</command-message>\n<command-name>paper-lantern</command-name>\n<skill-format>true</skill-format>"),
+        json!([{"type":"text","text":"# Paper lantern\n\nFold a square."}]),
+    ] {
+        assert!(acc.provider_skills.is_empty());
+        apply_claude_code_line(
+            &json!({"type":"user","isMeta":true,"entrypoint":"claude-desktop","turnCompanion":true,
+                "message":{"role":"user","content":content}}),
+            &mut acc,
+        );
+    }
+    assert!(acc.provider_skills.iter().eq([NAME]));
+    assert!(acc.skill_use.is_empty() && !acc.skill_detector_incomplete);
+}
+
 #[test]
 fn native_skill_text_starts_a_skill_and_a_list_does_not() {
     for source in APPS {
