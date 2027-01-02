@@ -581,7 +581,11 @@ fn decode_envelope<S: TailSource, L, T>(
     let report = JsonlReadReport::take(&mut d)?;
     let scalars = <(usize, usize, bool)>::take(&mut d)?;
     let lead = lead(&mut d)?;
-    let acc = take_fields(&mut d)?;
+    let mut acc = take_fields(&mut d)?;
+    // Heads from before the one limit kept 9 started and 33 opened skills and
+    // did not note that more were left out.
+    acc.skill_detector_incomplete |=
+        acc.provider_skills.len() == 9 || acc.activity_skills.len() == 33;
     let trailer = trailer(&mut d)?;
     d.finish()?;
     let head = DecodedHead {
