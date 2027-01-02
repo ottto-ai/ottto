@@ -286,3 +286,36 @@ impl SnapshotAccumulator {
         at
     }
 }
+
+/// [behaviour] Sharing the parsed time keeps both endpoint comparisons,
+/// including their handling of invalid text and equal instants.
+#[test]
+fn session_endpoints_follow_timestamp_order() {
+    use crate::snapshots::{timestamp_is_after, timestamp_is_before};
+    let stamps = [
+        "x",
+        "y",
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T01:00:00+01:00",
+        "2026-01-02T00:00:00Z",
+    ];
+    for first in stamps {
+        for next in stamps {
+            let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
+            acc.note_time(Some(first.into()));
+            acc.note_time(Some(next.into()));
+            let start = if timestamp_is_before(next, first) {
+                next
+            } else {
+                first
+            };
+            let end = if timestamp_is_after(next, first) {
+                next
+            } else {
+                first
+            };
+            assert_eq!(acc.started_at.as_deref(), Some(start));
+            assert_eq!(acc.last_activity_at.as_deref(), Some(end));
+        }
+    }
+}

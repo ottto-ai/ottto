@@ -119,10 +119,11 @@ impl SnapshotAccumulator {
             .as_deref()
             .map(str::to_string)
             .or_else(|| codex_session_id_from_path(path));
-        let mut session_account_evidence = (self.source == SnapshotSource::Codex
+        let codex_origin_proven = self.source == SnapshotSource::Codex
             && !self.codex_creator_evidence_conflicted
             && self.codex_creator_header_id.as_deref() == Some(source_session_id.as_str())
-            && expected_path_id.as_deref() == Some(source_session_id.as_str())
+            && expected_path_id.as_deref() == Some(source_session_id.as_str());
+        let mut session_account_evidence = (codex_origin_proven
             // Native ordinal forks have their own creation-time creator pair.
             // The first physical header/file/time gates prove its origin;
             // the independently validated boundary still owns usage, not identity.
@@ -582,10 +583,7 @@ impl SnapshotAccumulator {
                 .codex_active
                 .filter(|_| {
                     native_count.is_some()
-                        && self.codex_creator_header_id.as_deref()
-                            == Some(source_session_id.as_str())
-                        && expected_path_id.as_ref().is_none_or(|id| id == &source_session_id)
-                        && !self.codex_creator_evidence_conflicted
+                        && codex_origin_proven
                         && self.codex_ordinal_sequence_valid
                         // A fork needs a proven start for its own stream.
                         && (!self.codex_is_fork

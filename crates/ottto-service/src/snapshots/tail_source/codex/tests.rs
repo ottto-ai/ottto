@@ -1303,7 +1303,9 @@ fn active_rows() -> Vec<String> {
 }
 
 fn active_item(acc: SnapshotAccumulator) -> crate::snapshots::SnapshotItem {
-    acc.into_items(owned_rollout(), &at(400), "fp".into(), None)
+    // Without a sidecar, use the unambiguous rollout name.
+    let path = format!("rollout-{SESSION}.jsonl");
+    acc.into_items(Path::new(&path), &at(400), "fp".into(), None)
         .remove(0)
 }
 
@@ -1388,6 +1390,14 @@ fn codex_fork_active_time_starts_with_its_own_prompt() {
 /// each withhold the duration.
 #[test]
 fn codex_active_time_needs_the_complete_stream() {
+    let (full, _) = parse(&active_rows());
+    let copy = full.finish_view().0.clone().into_items(
+        Path::new("copy.jsonl"),
+        &at(400),
+        "fp".into(),
+        None,
+    );
+    assert_eq!(copy[0].active_seconds, None);
     let mut missing = active_rows();
     missing.remove(3);
     let mut untimed = active_rows();
