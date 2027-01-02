@@ -96,6 +96,27 @@ file-system hint / periodic listing → select file → read new bytes from save
   Unsampled native reads without a plan (including some protected/forced paths) remain unbounded and out of scope.
 - **Reduction.** One reducer per source turns lines into usage and keeps a running result. Old
   evidence is read only for the session group a change affects.
+- **Skill use.** Each reducer matches calls to their results. A provider start
+  takes precedence over a file read, and a confirmed read takes precedence over
+  an uncertain one. A read counts as "not used" only with a proof: nothing came
+  back but names and descriptions, the app marked the call as failed, or every
+  line is a known failure. Anything else is uncertain. A search or mention
+  needs the file's opening block and instructions in the result. Whatever a
+  limit drops, and a skill read next to another file of its name, marks the
+  list incomplete. A call or result over 1 MB is not looked at and counts as
+  uncertain. The head keeps started and opened names and the incomplete marker.
+  Optional session fact 8 (version 1) holds the uncertain names, up to 32
+  pending calls and one typed command, with call or cell ids, read kinds,
+  output edges and what earlier partial results showed. It holds no command or
+  result text. Older heads continue without the page. An older reader holds a
+  file with the page as newer state. When all places are taken, the oldest call
+  is settled as uncertain and its name stays. At upload a pending read counts
+  as inferred without changing the page. The first eight skill facts and up to
+  256 names use the strongest spelling of each name, subject to the names
+  policy. The summary lists the names in byte order, as the server hashes them.
+  A name the server would refuse is left out and the marker says incomplete: it
+  would cost the session its whole upload. New names alone select no read and
+  no upload.
 - **Codex counting.** Every new parse uses V2. An accepted old-formula file keeps its
   accepted body until its physical content stamp changes, including during retry
   and cursor resume. A changed file is recounted to cold V2 exactly, even when
@@ -379,6 +400,18 @@ reply's end and the last input before a reply following tool use. Earlier events
 add nothing. Each gap contributes at most five minutes, with the sum rounded
 down to seconds. A copied or unresolved reply or missing event time withholds
 the duration. No clock is saved for Claude Code.
+
+Codex starts at the first owned user message and advances on native usage
+records and tool results. The duration requires a complete owned native
+request stream from the start of the file. Independent branch joins omit it.
+Codex session fact 9 (version 1) saves the first and latest event times and
+the capped total, including the empty clock before the first prompt. The
+head commits the page with the read position. A missing fact or invalid
+clock payload leaves time unknown on continuation. The store still verifies
+the page membership and digest. Updating the clock replaces only integers,
+so it does not schedule private text erasure. A reader that does not
+recognize the fact can inventory the revision 2 head and holds the file
+when it checks the fact tags.
 
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each

@@ -56,6 +56,7 @@ pub(in crate::snapshots) fn decode(
     let view = PreFinalization::new(&acc, &decoded.report, decoded.scalars);
     // Revision 1 bytes stay exact; the re-encode only appends revision 2's
     // extension, here with every counted position unknown.
+    assert_eq!(acc.codex_active, None);
     assert_eq!(acc.counted_requests, None);
     assert!(acc
         .codex_compaction_sizes

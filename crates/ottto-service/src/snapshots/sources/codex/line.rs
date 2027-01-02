@@ -261,6 +261,42 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator, 
     }
 }
 
+/// Only owned rows reach this point. An absent clock is never restarted.
+fn note_active_event(acc: &mut SnapshotAccumulator, value: &Value, at: Option<i128>) {
+    let Some(clock) = acc.codex_active.as_mut() else {
+        return;
+    };
+    let kind = value.get("type").and_then(Value::as_str);
+    let payload = value.get("payload");
+    let event = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
+    let reply_or_result = kind == Some("token_usage_record")
+        || (kind == Some("response_item")
+            && matches!(
+                event,
+                Some(
+                    "function_call_output" | "custom_tool_call_output" | "local_shell_call_output"
+                )
+            ));
+    if !clock.started() {
+        let user = kind == Some("user_message")
+            || event == Some("user_message")
+            || (event == Some("message") && string_eq_at(value, &["payload", "role"], "user"));
+        if !user {
+            if reply_or_result {
+                acc.codex_active = None;
+            }
+            return;
+        }
+    } else if !reply_or_result {
+        return;
+    }
+    if let Some(at) = at.and_then(|n| i64::try_from(n).ok()) {
+        clock.note(at);
+    } else {
+        acc.codex_active = None;
+    }
+}
+
 fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, raw: Option<&str>) {
     let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
     if accumulator.origin.originator.as_deref() == Some("codex_sdk_ts") {
@@ -362,7 +398,8 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
                 .or_else(|| string_at(value, &["payload", "agent_role"]));
     }
     let timestamp = codex_line_timestamp(value);
-    accumulator.note_time(timestamp.clone());
+    let at = accumulator.note_time(timestamp.clone());
+    note_active_event(accumulator, value, at);
     codex_prompt_content(value, accumulator);
     accumulator.set_model(
         string_at(value, &["turn_context", "payload", "model"])
@@ -591,6 +628,7 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
     // MCP call as an item when it finishes, and the item is what counts.
     let items = u64_at(value, &["ordinal"]).is_some();
     if string_eq_at(value, &["type"], "response_item") {
+        accumulator.codex_skill_item(&value["payload"]);
         let payload_type = string_at(value, &["payload", "type"]);
         if matches!(
             payload_type.as_deref(),
@@ -630,7 +668,6 @@ fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, r
                 .or_else(|| string_at(value, &["payload", "input"]))
             {
                 accumulator.note_activity_tools(&material, items);
-                accumulator.note_activity_skills(&material);
             }
         }
         if payload_type.as_deref() == Some("function_call_output") {

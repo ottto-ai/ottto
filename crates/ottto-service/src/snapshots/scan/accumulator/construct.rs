@@ -102,6 +102,7 @@ impl SnapshotAccumulator {
             activity_capability_buckets: BTreeMap::new(),
             seen_claude_capability_tool_uses: crate::owned_heap::OwnedMap::new(),
             activity_skills: BTreeSet::new(),
+            skill_use: Default::default(),
             skill_detector_incomplete: false,
             activity_changed_file_hashes: BTreeSet::new(),
             activity_patch_operations: 0,
@@ -154,6 +155,7 @@ impl SnapshotAccumulator {
             compaction_timestamps: crate::owned_heap::OwnedVec::new(),
             codex_compaction_sizes: CodexCompactionSizes::default(),
             // A new Codex parser reads from byte zero: its count starts known.
+            codex_active: (source == SnapshotSource::Codex).then(Default::default),
             counted_requests: (source == SnapshotSource::Codex).then(CountedRequests::default),
             local_context_points: LocalContextPoints::default(),
             claude_compaction_observations: crate::owned_heap::OwnedVec::new(),

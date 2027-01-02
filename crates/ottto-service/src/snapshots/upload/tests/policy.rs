@@ -831,7 +831,15 @@ fn a_skill_in_braces_with_a_key_shape_is_left_out() {
         if invoked {
             read.note_provider_skill(Some(shaped.clone()));
         }
-        read.note_activity_skills(&format!("cat skills/{{first,{shaped}}}/SKILL.md"));
+        read.claude_skill_call(
+            &serde_json::json!({"id":"read","input":{
+                "command":format!("cat skills/{{first,{shaped}}}/SKILL.md")
+            }}),
+            "Bash",
+        );
+        assert!(read.skill_detector_incomplete);
+        // Also cover a name kept by an older head.
+        read.activity_skills.insert(shaped.clone());
         let mut item = seeded();
         item.activity_summary = read.activity_summary();
         assert_eq!(item.activity_summary.as_ref().unwrap().skills.len(), 2);

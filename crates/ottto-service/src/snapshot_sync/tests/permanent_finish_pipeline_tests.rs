@@ -1461,7 +1461,7 @@ fn labelled_skill_home(tool: &str, input: serde_json::Value) -> (AckScriptedServ
     let content = serde_json::json!([
         {"type": "tool_use", "id": "toolu_1", "name": tool, "input": input},
         {"type": "tool_use", "id": "toolu_2", "name": "Read",
-            "input": {"file_path": "/s/pdf/SKILL.md"}},
+            "input": {"file_path": "/skills/pdf/SKILL.md"}},
     ]);
     rewrite_transcript(&home, "\n", |line, value| {
         if line == 2 {
@@ -1469,6 +1469,18 @@ fn labelled_skill_home(tool: &str, input: serde_json::Value) -> (AckScriptedServ
             value["message"]["content"] = content.clone();
         }
     });
+    let path = home
+        .fixture
+        .home
+        .join(".claude/projects/-synthetic-repo")
+        .join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let results = serde_json::json!({"type":"user","sessionId":IDENTITY_PIPELINE_ROOT,
+    "message":{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_1","content":"Instructions"},
+        {"type":"tool_result","tool_use_id":"toolu_2","content":"Instructions"}
+    ]}});
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{text}{results}\n")).unwrap();
     (server, home)
 }
 
@@ -1530,7 +1542,7 @@ fn an_invoked_skill_with_an_id_in_its_name_goes_up_without_a_label() {
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn a_skill_folder_named_like_an_id_is_not_in_the_list_of_skills() {
-    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let input = serde_json::json!({"file_path": format!("/skills/{SKILL_ID}/SKILL.md")});
     let (server, mut home) = labelled_skill_home("Read", input);
     let body = posted_once(&server, &mut home);
     assert!(!body.to_string().contains(SKILL_ID));
@@ -1585,7 +1597,10 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
             [Some("weekly-report"), Some("pdf")]
         );
         let summary = &offered[0]["activity_summary"];
-        assert_eq!(summary["skills"], serde_json::json!(["pdf"]));
+        assert_eq!(
+            summary["skills"],
+            serde_json::json!(["pdf", "weekly-report"])
+        );
         assert_eq!(
             summary["capability_collection_version"],
             "agent_capability_usage:v2"
@@ -1599,7 +1614,7 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn a_changed_session_goes_up_once_at_the_next_full_read() {
-    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let input = serde_json::json!({"file_path": format!("/skills/{SKILL_ID}/SKILL.md")});
     let (server, mut home) = labelled_skill_home("Read", input);
     let (preparation, index, mut scan) = home.prepare("first");
     let item = &mut scan.snapshots[0];

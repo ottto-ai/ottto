@@ -110,6 +110,7 @@ fn pre_digest<S: TailSource>(family: Collection, positive: usize, expected: &str
             view.positive_usage_evidence,
         );
         assert_eq!(scalars, (0, positive, true));
+        let mut staged = seam::tests::stage_full::<S>(&view, &certificate, &id);
         if S::SOURCE == SnapshotSource::Codex {
             let (events, pending) = view
                 .accumulator
@@ -119,8 +120,17 @@ fn pre_digest<S: TailSource>(family: Collection, positive: usize, expected: &str
                 .open_turn_ui_pending()
                 .unwrap();
             assert_eq!((events, pending.input_tokens), (1, 20));
+            // Pin the unstarted clock separately from the revision 2 fixture.
+            assert_eq!(
+                staged.pages.remove(&(Collection::SessionFacts, 9)).unwrap(),
+                [9, 1, 0, 0, 0]
+            );
+            staged
+                .collections
+                .get_mut(&Collection::SessionFacts)
+                .unwrap()
+                .elements -= 1;
         }
-        let staged = seam::tests::stage_full::<S>(&view, &certificate, &id);
         assert!(staged
             .pages
             .iter()

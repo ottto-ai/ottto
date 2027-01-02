@@ -1257,6 +1257,7 @@ fn codex_revision_one_tail_has_no_counted_curve() {
     assert!(staged.revision > 1, "a revision-1 reader holds this head");
     let restored = loaded(&staged);
     assert_eq!(restored.counted_requests, None);
+    assert_eq!(restored.codex_active, None);
     assert_eq!(indices(&restored), [None; 4]);
     let (full, _) = parse(&grown);
     let (full, _, _) = full.finish_view();
@@ -1265,6 +1266,280 @@ fn codex_revision_one_tail_has_no_counted_curve() {
         Some(16)
     );
     assert_eq!(indices(full), [Some(4), Some(8), Some(12), Some(16)]);
+}
+
+fn active_rows() -> Vec<String> {
+    let usage = |minute, n| {
+        json!({"timestamp":at(minute),"type":"token_usage_record","payload":{
+        "thread_id":SESSION,"turn_id":"t","response_id":format!("r{n}"),
+        "usage":tokens(1),"thread_token_usage":tokens(n)}})
+        .to_string()
+    };
+    let result = |minute, kind: &str| {
+        json!({"timestamp":at(minute),"type":"response_item",
+        "payload":{"type":kind,"call_id":kind,"output":"ok"}})
+        .to_string()
+    };
+    vec![
+        header(),
+        event(0, json!({"type":"task_started","turn_id":"t"})),
+        json!({"timestamp":at(0),"type":"turn_context","payload":{"turn_id":"t","model":"gpt-5"}})
+            .to_string(),
+        event(1, json!({"type":"user_message","message":"go"})),
+        usage(2, 1),
+        event(6, json!({"type":"user_message","message":"continue"})),
+        result(10, "function_call_output"),
+        result(18, "custom_tool_call_output"),
+        result(26, "local_shell_call_output"),
+        usage(34, 2),
+    ]
+}
+
+fn active_item(acc: SnapshotAccumulator) -> crate::snapshots::SnapshotItem {
+    // Without a sidecar, use the unambiguous rollout name.
+    let path = format!("rollout-{SESSION}.jsonl");
+    acc.into_items(Path::new(&path), &at(400), "fp".into(), None)
+        .remove(0)
+}
+
+/// [behaviour] The first wait and four capped gaps survive every restart.
+/// A later prompt inside one of those gaps does not split it.
+#[test]
+fn codex_active_time_at_every_restart() {
+    let rows = active_rows();
+    let full = active_item(parse(&rows).0.finish_view().0.clone());
+    assert_eq!(full.active_seconds, Some(21 * 60));
+    for split in 1..=rows.len() {
+        let (prefix, certificate) = parse(&rows[..split]);
+        let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+        assert_eq!(staged.revision, 2);
+        assert_eq!(staged.pages[&CLOCK][..2], [9, 1]);
+        assert_reencodes(&prefix, &certificate, &staged);
+        let mut tail = loaded(&staged);
+        assert_eq!(tail.codex_active, prefix.finish_view().0.codex_active);
+        for row in &rows[split..] {
+            apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+        }
+        assert_eq!(
+            active_item(tail).active_seconds,
+            full.active_seconds,
+            "split {split}"
+        );
+    }
+}
+
+const CLOCK: (Collection, u64) = (Collection::SessionFacts, 9);
+
+/// [format] The clock has a page even before the first prompt. Only a
+/// change to the clock restates it. Its presence leaves the head identical.
+#[test]
+fn codex_clock_page_tracks_the_saved_position() {
+    use super::super::seam::TailBase;
+    use crate::snapshots::state_v2::Change;
+
+    let (mut prefix, certificate) = parse(&active_rows()[..3]);
+    prefix.accumulator_for_test().title = Some("First".into());
+    let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    assert_eq!(staged.pages[&CLOCK], [9, 1, 0, 0, 0]);
+    let mut base = TailBase::new(&staged.head);
+    for (&(collection, page), bytes) in &staged.pages {
+        base.observe::<Codex>(collection, page, bytes).unwrap();
+    }
+    let stage = |prefix: &CachedJsonlReduction| {
+        let (acc, report, scalars) = prefix.finish_view();
+        let view = PreFinalization::new(acc, report, scalars);
+        base.stage::<Codex>(&view, &certificate, &identity(), Change::Ordinary)
+            .unwrap()
+    };
+    assert!(stage(&prefix).is_none());
+    let clock = prefix.accumulator_for_test().codex_active.as_mut().unwrap();
+    clock.note(1);
+    clock.note(3);
+    let changed = stage(&prefix).unwrap();
+    assert_eq!(changed.head, staged.head);
+    assert_eq!(changed.pages.len(), 1);
+    assert_eq!(changed.pages[&CLOCK], [9, 1, 2, 1, 6, 2]);
+    assert_eq!(changed.change, Change::Ordinary);
+    prefix.accumulator_for_test().title = Some("Second".into());
+    assert_eq!(stage(&prefix).unwrap().change, Change::DropsPrivate);
+    prefix.accumulator_for_test().title = Some("First".into());
+    prefix.accumulator_for_test().codex_active = None;
+    let unknown = stage(&prefix).unwrap();
+    assert_eq!(unknown.change, Change::DropsPrivate);
+    assert!(unknown.obsolete.contains(&CLOCK));
+    assert!(unknown.pages.is_empty());
+}
+
+/// [behaviour] A damaged clock payload loses only the duration.
+#[test]
+fn codex_continues_with_unknown_time_for_a_damaged_clock() {
+    let (prefix, certificate) = parse(&active_rows());
+    let mut staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    for payload in [
+        vec![],
+        vec![0, 1],
+        vec![0, 0, 0, 1],
+        vec![0, 0, 1],
+        vec![4, 1, 2, 0],
+        vec![0, 1, 2, 2],
+        vec![0, 1, 2, 0],
+    ] {
+        staged.pages.insert(CLOCK, [vec![9, 1], payload].concat());
+        let restored = loaded(&staged);
+        assert_eq!(restored.codex_active, None);
+        assert_eq!(
+            restored.accepted_usage_totals,
+            prefix.finish_view().0.accepted_usage_totals
+        );
+    }
+    staged.pages.insert(CLOCK, vec![9, 2]);
+    assert_eq!(cause(&staged), Some(ReconstructCause::INCOMPATIBLE));
+}
+
+/// [behaviour] The skill result closes the saved read and advances a known clock.
+#[test]
+fn codex_skill_read_and_active_time_at_every_restart() {
+    let mut rows = active_rows();
+    rows.push(
+        json!({"timestamp":at(35),"type":"response_item","payload":{
+            "type":"function_call","name":"exec_command","call_id":"read",
+            "arguments":json!({"cmd":"cat skills/paper-lantern/SKILL.md"}).to_string()
+        }})
+        .to_string(),
+    );
+    let open = rows.len();
+    rows.push(
+        json!({"timestamp":at(37),"type":"response_item","payload":{
+            "type":"function_call_output","call_id":"read","output":"Fold a square."
+        }})
+        .to_string(),
+    );
+
+    let cold = active_item(parse(&rows).0.finish_view().0.clone());
+    let skills = cold.activity_summary.unwrap().skills;
+    assert_eq!(skills, ["paper-lantern"]);
+    assert_eq!(cold.active_seconds, Some(24 * 60));
+    for split in 1..=rows.len() {
+        let (mut prefix, certificate) = parse(&rows[..split]);
+        let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+        let resume = |saved: &StagedFile| {
+            let mut tail = loaded(saved);
+            if split == open {
+                assert!(!tail.skill_use.is_empty());
+            }
+            for row in &rows[split..] {
+                apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+            }
+            assert!(tail.skill_use.is_empty());
+            assert!(tail.activity_skills.contains("paper-lantern"));
+            let item = active_item(tail);
+            assert_eq!(
+                item.activity_summary.unwrap().skills,
+                skills,
+                "split {split}"
+            );
+            item.active_seconds
+        };
+        assert_eq!(resume(&staged), cold.active_seconds, "split {split}");
+        if split == open {
+            assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
+            assert!(staged.pages.contains_key(&CLOCK));
+            prefix.accumulator_for_test().codex_active = None;
+            let skills_only = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+            assert_eq!(skills_only.head, staged.head);
+            assert!(!skills_only.pages.contains_key(&CLOCK));
+            assert_eq!(resume(&skills_only), None);
+        }
+    }
+}
+
+/// [behaviour] A saved position before the first prompt can resume with
+/// counted requests and no clock, including across the next save.
+#[test]
+fn codex_revision_two_continues_with_unknown_active_time() {
+    let rows = active_rows();
+    let (mut prefix, certificate) = parse(&rows[..3]);
+    prefix.accumulator_for_test().codex_active = None;
+    let staged = stage_reduction::<Codex>(&prefix, &certificate, &identity());
+    assert_eq!(staged.revision, 2);
+    assert!(!staged.pages.contains_key(&CLOCK));
+    let acc = prefix.finish_view().0;
+    let mut tail = loaded(&staged);
+    assert_eq!(tail.codex_active, None);
+    assert_eq!(tail.counted_requests, acc.counted_requests);
+    for row in &rows[3..] {
+        apply_codex_line(&serde_json::from_str(row).unwrap(), &mut tail);
+    }
+    assert_eq!(tail.codex_active, None);
+    let (_, report, scalars) = prefix.finish_view();
+    let view = PreFinalization::new(&tail, report, scalars);
+    let next = stage_full::<Codex>(&view, &certificate, &identity());
+    assert!(!next.pages.contains_key(&CLOCK));
+    let item = active_item(loaded(&next));
+    assert_eq!(item.active_seconds, None);
+    let cold = active_item(parse(&rows).0.finish_view().0.clone());
+    assert_eq!(cold.active_seconds, Some(21 * 60));
+    assert_eq!(item.context_request_count, cold.context_request_count);
+    assert_eq!(item.context_size_counts, cold.context_size_counts);
+}
+
+/// [behaviour] Only the owned suffix contributes a first prompt and results.
+#[test]
+fn codex_fork_active_time_starts_with_its_own_prompt() {
+    let mut rows = active_rows();
+    rows.splice(..1, [
+        json!({"timestamp":at(0),"type":"session_meta","payload":{"id":SESSION,
+            "forked_from_id":"root","thread_source":"subagent","history_mode":"paginated",
+            "subagent_history_start_ordinal":3}}).to_string(),
+        event(0, json!({"type":"user_message","message":"parent"})),
+        json!({"timestamp":at(30),"type":"response_item","payload":{"type":"function_call_output"}}).to_string(),
+    ]);
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        let mut value: serde_json::Value = serde_json::from_str(row).unwrap();
+        value["ordinal"] = json!(ordinal);
+        *row = value.to_string();
+    }
+    let (full, _) = parse(&rows);
+    assert_eq!(
+        active_item(full.finish_view().0.clone()).active_seconds,
+        Some(21 * 60)
+    );
+}
+
+/// [behaviour] Missing start, incomplete time and mixed request evidence
+/// each withhold the duration.
+#[test]
+fn codex_active_time_needs_the_complete_stream() {
+    let (full, _) = parse(&active_rows());
+    let copy = full.finish_view().0.clone().into_items(
+        Path::new("copy.jsonl"),
+        &at(400),
+        "fp".into(),
+        None,
+    );
+    assert_eq!(copy[0].active_seconds, None);
+    let mut missing = active_rows();
+    missing.remove(3);
+    let mut untimed = active_rows();
+    untimed[6] =
+        json!({"type":"response_item","payload":{"type":"function_call_output"}}).to_string();
+    let mut mixed = active_rows();
+    mixed.push(mixed.last().unwrap().clone());
+    let mut late = active_rows();
+    late.insert(
+        0,
+        event(0, json!({"type":"user_message","message":"earlier"})),
+    );
+    let mut fork = active_rows();
+    fork[0] = json!({"timestamp":at(0),"type":"session_meta","payload":{
+        "id":SESSION,"forked_from_id":"parent"}})
+    .to_string();
+    for rows in [missing, untimed, mixed, late, fork] {
+        assert_eq!(
+            active_item(parse(&rows).0.finish_view().0.clone()).active_seconds,
+            None
+        );
+    }
 }
 
 /// [money] Restore a native turn in progress. The saved slots and authority
@@ -1403,4 +1678,28 @@ fn stopped_turns_preserve_cache_order_and_pause_across_restart() {
             u64::from(warm)
         );
     }
+}
+
+#[test]
+fn a_wait_after_restart_receives_the_running_cells_skill_output() {
+    let (mut reduction, certificate) = parse(&lines(1));
+    let acc = reduction.accumulator_for_test();
+    acc.codex_skill_item(
+        &json!({"type":"custom_tool_call","name":"exec","call_id":"start",
+        "input":"await tools.exec_command({cmd:'cat skills/paper-lantern/SKILL.md'})"}),
+    );
+    acc.codex_skill_item(&json!({"type":"custom_tool_call_output","call_id":"start",
+        "output":"Script running with cell ID 41\nOutput:"}));
+    let staged = stage_reduction::<Codex>(&reduction, &certificate, &identity());
+    assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
+    let mut acc = loaded(&staged);
+    acc.codex_skill_item(
+        &json!({"type":"function_call","name":"wait","call_id":"later",
+        "arguments":json!({"cell_id":41}).to_string()}),
+    );
+    acc.codex_skill_item(&json!({"type":"function_call_output","call_id":"later",
+        "output":[{"type":"text","text":"Script completed\nOutput:"},
+            {"type":"text","text":"Fold a square."}]}));
+    assert!(acc.skill_use.is_empty());
+    assert!(acc.activity_skills.contains("paper-lantern"));
 }

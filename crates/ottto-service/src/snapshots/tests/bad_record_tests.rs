@@ -549,7 +549,8 @@ fn paused_compatibility_suffix_completes_once_from_saved_head() {
     let mut route = route_for(Source::Claude);
     let path = route.dir.join(Claude::name());
     let mut rows = claude_lines(3);
-    let last = rows.remove(3); // Third assistant response; retain the title.
+    // The prompt and the first tool result precede the third response.
+    let last = rows.remove(4);
     write(&path, &rows);
     let (tail, seed) = full::<Claude>(&route, &path);
     assert_eq!(

@@ -266,3 +266,22 @@ fn pi_counted_curve_is_absent() {
     assert!(again.head == staged.head, "the head stores no count");
     assert!(again.pages == staged.pages);
 }
+
+#[test]
+fn pi_unsure_skills_use_the_shared_page_without_the_claude_page() {
+    let (mut reduction, certificate) = parse(&lines(1, 0, None));
+    let acc = reduction.accumulator_for_test();
+    acc.pi_skill_message(&json!({"role":"assistant","content":[
+        {"type":"toolCall","id":"a","name":"read","arguments":{"path":"skills/stone-bridge/SKILL.md"}}
+    ]}));
+    acc.pi_skill_message(
+        &json!({"role":"toolResult","toolCallId":"a","content":"tokens truncated"}),
+    );
+    let staged = stage(&reduction, &certificate);
+    assert!(!staged.pages.contains_key(&(Collection::SessionFacts, 7)));
+    assert!(staged.pages.contains_key(&(Collection::SessionFacts, 8)));
+    let mut acc = SnapshotAccumulator::new(SnapshotSource::Pi);
+    load::<Pi>(&staged, &mut acc).unwrap();
+    assert_eq!(acc.activity_summary().unwrap().skills, ["stone-bridge"]);
+    assert!(acc.activity_skills.is_empty());
+}

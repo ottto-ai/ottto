@@ -271,6 +271,7 @@ fn claude_layout() -> String {
     // These ignored Codex-only markers store no Claude bytes. Keep the
     // Claude descriptor (and its pin) identical to main's shared shape.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
         .replace(
             "I codex_dictionary_slots: crate::snapshots::codex_dictionary_slots::CodexDictionarySlots;",
             "",
@@ -281,6 +282,7 @@ fn claude_layout() -> String {
         // Stored in the opening-settings fact (v2, v3), never in a head.
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
@@ -304,10 +306,15 @@ fn codex_layout() -> String {
     // the opening-settings fact and a sealed Codex start kept in the prelude
     // fact: none stores bytes in any head.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
+        // The clock and skill evidence have their own page byte contracts.
+        .replace("fact-kind=9;", "")
+        .replace("fact-kind=8;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
@@ -385,10 +392,14 @@ fn pi_layout() -> String {
     }
     // Live markers and fact-only fields store no bytes in any head.
     s.text()
+        .replace("I codex_active: Option<ActiveClock>;", "")
+        // Skill evidence has its own optional page and byte contract.
+        .replace("fact-kind=8;", "")
         .replace("I claude_desktop_scheduled_task: bool;", "")
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I skill_use: scan::skill_use::SkillUse;", "")
         .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")

@@ -971,6 +971,7 @@ fn codex_revision_two_head_holds_a_revision_one_reader() {
     assert_eq!(head.revision, 2);
     let mut acc = SnapshotAccumulator::new(SnapshotSource::Codex);
     Codex::decode_head(head.revision, &head.body, &mut acc).unwrap();
+    assert_eq!(acc.codex_active, None);
     assert_eq!(acc.counted_requests, None);
     let mut older = SnapshotAccumulator::new(SnapshotSource::Codex);
     assert!(Codex::decode_head(1, &head.body, &mut older).is_err());

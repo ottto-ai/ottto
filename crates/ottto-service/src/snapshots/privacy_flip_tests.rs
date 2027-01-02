@@ -4,6 +4,8 @@ use super::*;
 use crate::snapshots::privacy_flip_modes::{all, link, Flip, Mode, FLIPS};
 use serde_json::Value;
 
+#[path = "tests/skill_names_tests.rs"]
+mod skill_names;
 #[path = "tests/privacy_flip_tail_tests.rs"]
 mod tail_rows;
 
@@ -89,6 +91,15 @@ impl Fixture {
         policy: SnapshotUploadPolicy,
         attribution: Option<&crate::session_attribution::SessionAttributionContext>,
     ) -> Walked {
+        self.walk_as(policy, attribution, |_| {})
+    }
+    /// `flip_walk` of a version whose items differ by `edit`.
+    fn walk_as(
+        &mut self,
+        policy: SnapshotUploadPolicy,
+        attribution: Option<&crate::session_attribution::SessionAttributionContext>,
+        edit: impl Fn(&mut SnapshotItem),
+    ) -> Walked {
         // A source with a Tail codec continues from its state database route.
         let index = crate::snapshots::e2_pipeline_scan_fixture::route_for_test(
             self.source,
@@ -136,6 +147,7 @@ impl Fixture {
                             json!(BTreeMap::from(fields))
                         })
                         .collect();
+                    scan.snapshots.iter_mut().for_each(&edit);
                     apply_upload_policy(self.source, &mut scan.snapshots, policy);
                     finalize_scan_after_policy(self.source, &mut scan, &mut self.index);
                     return Walked {

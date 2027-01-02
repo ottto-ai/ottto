@@ -425,7 +425,7 @@ pub(in crate::snapshots) fn nested_unified_exec_tools(material: &str) -> Vec<Str
     names
 }
 
-pub(in crate::snapshots) const MAX_ACTIVITY_SKILLS: usize = 32;
+pub(in crate::snapshots) const MAX_ACTIVITY_SKILLS: usize = 256;
 
 const SKILL_MD: &str = "SKILL.md";
 

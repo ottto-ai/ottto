@@ -2148,6 +2148,32 @@ mod independent {
     include!("independent_tests.rs");
 }
 
+/// [behaviour] A continuous group has one clock across the file boundary.
+#[test]
+fn active_time_follows_a_continuous_codex_group() {
+    let root = temp_root("active-time");
+    let sessions = root.join("sessions");
+    let mut first = member(OWNER, "r-a", 100, 100);
+    first.insert(
+        3,
+        json!({"type":"event_msg","timestamp":"2026-10-01T10:00:00Z",
+        "payload":{"type":"user_message","message":"go"}}),
+    );
+    let mut second = member(OWNER, "r-b", 200, 300);
+    second[3]["timestamp"] = json!("2026-10-01T10:03:00Z");
+    write_rows(&sessions.join(rollout(OWNER)), &first);
+    write_rows(
+        &sessions.join(rollout(OWNER).replace("T10-00", "T10-01")),
+        &second,
+    );
+    let (_, scan) = scan(&root, ScanIndex::default(), 10);
+    assert_eq!(scan.snapshots.len(), 2, "one alias per physical member");
+    for item in scan.snapshots {
+        assert_eq!(item.active_seconds, Some(180));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// [money] A job can publish usage from its frozen extent even after
 /// growth. Only a complete file certifies the native size cells.
 #[test]

@@ -13,8 +13,8 @@
 //! accumulator's sets keep no arrival order), filling the last committed page
 //! while it has room. A full encode writes each `Log` sorted. A committed page
 //! of another shape that the new encode no longer holds is obsolete. A
-//! rewritten or obsolete page of a private collection (the session facts)
-//! stages `DropsPrivate`, so its old value is purged. Without a base (a Full
+//! rewritten private string or obsolete session fact stages `DropsPrivate`,
+//! so its old value is purged. Without a base (a Full
 //! read, or a retry of a set-aside file) the stage is an empty base's, a
 //! `Reset` that replaces every stored row. A finish-only or live field set at
 //! PRE is refused as an `E` field is: that file alone is set aside.
@@ -363,7 +363,12 @@ impl TailBase {
                 collection_bytes = collection_bytes.saturating_add(bytes.len() as u64);
                 match self.committed((spec.collection, page)) {
                     Some(digest) if *digest == page_digest(&bytes) => continue,
-                    Some(_) => rewritten = true,
+                    // The clock only replaces integers. Keep the erasure
+                    // signal for every other fact and for all removals.
+                    Some(_) => {
+                        rewritten |= (spec.collection, page)
+                            != (Collection::SessionFacts, super::Fact::CodexActive as u64);
+                    }
                     None => {}
                 }
                 staged.pages.insert((spec.collection, page), bytes);

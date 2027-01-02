@@ -119,10 +119,11 @@ impl SnapshotAccumulator {
             .as_deref()
             .map(str::to_string)
             .or_else(|| codex_session_id_from_path(path));
-        let mut session_account_evidence = (self.source == SnapshotSource::Codex
+        let codex_origin_proven = self.source == SnapshotSource::Codex
             && !self.codex_creator_evidence_conflicted
             && self.codex_creator_header_id.as_deref() == Some(source_session_id.as_str())
-            && expected_path_id.as_deref() == Some(source_session_id.as_str())
+            && expected_path_id.as_deref() == Some(source_session_id.as_str());
+        let mut session_account_evidence = (codex_origin_proven
             // Native ordinal forks have their own creation-time creator pair.
             // The first physical header/file/time gates prove its origin;
             // the independently validated boundary still owns usage, not identity.
@@ -303,7 +304,7 @@ impl SnapshotAccumulator {
             attribution_facts.extend(launch_facts);
         }
         if let Some(context) = attribution_context {
-            let mut grouping_facts = context.grouping_facts(
+            let mut grouping_facts = context.grouping_facts_with_unsure(
                 crate::session_attribution::SessionAttributionGroupingInput {
                     source: self.source,
                     origin: Some(&self.origin),
@@ -319,6 +320,7 @@ impl SnapshotAccumulator {
                     source_started_at: self.started_at.as_deref(),
                     transcript_path: path,
                 },
+                &self.skill_use.inferred(),
             );
             crate::session_attribution::drop_superseded_scheduler_match(
                 &attribution_facts,
@@ -576,7 +578,20 @@ impl SnapshotAccumulator {
                 None
             },
             context_request_count,
-            active_seconds: None,
+            // A complete native request book rules out mixed or missing
+            // replies. The first physical header must identify this file.
+            active_seconds: self
+                .codex_active
+                .filter(|_| {
+                    native_count.is_some()
+                        && codex_origin_proven
+                        && self.codex_ordinal_sequence_valid
+                        // A fork needs a proven start for its own stream.
+                        && (!self.codex_is_fork
+                            || self.codex_ordinal_expected.is_some()
+                            || self.codex_legacy_trigger_seen)
+                })
+                .and_then(|clock| clock.seconds()),
             claude_active_seconds: facts.active_seconds,
             claude_counted_request_candidates,
             // Emit each window only beside its own emitted watermark.

@@ -13,4 +13,5 @@ pub(super) mod lines;
 pub(super) mod owned_scan;
 pub(crate) mod ownership_diagnostics;
 pub(crate) mod read_cause;
+pub(super) mod skill_use;
 pub(super) mod source_session_id;
